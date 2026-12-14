@@ -10,7 +10,7 @@
 // #32: see docs/agent/models.md for the record rules.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
@@ -80,11 +80,62 @@ pub struct Scan {
     pub rows: BTreeMap<Option<String>, Row>,
 }
 
+/// Token counts one model request reported.
+#[derive(Debug, Clone, Copy, Default)]
+struct Usage {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_creation: Option<u64>,
+}
+
+impl Usage {
+    fn of(u: &Value) -> Usage {
+        Usage {
+            input: u["input_tokens"].as_u64(),
+            output: u["output_tokens"].as_u64(),
+            cache_read: u["cache_read_input_tokens"].as_u64(),
+            cache_creation: u["cache_creation_input_tokens"].as_u64(),
+        }
+    }
+}
+
+/// One model request: its row and the usage of its latest record.
+struct Request {
+    model: String,
+    usage: Usage,
+}
+
 /// Global de-duplication: a resumed session can copy earlier records into a new file.
 #[derive(Default)]
 struct Seen {
-    requests: HashSet<u64>,
+    /// Request key to its index in `list`.
+    requests: HashMap<u64, usize>,
+    list: Vec<Request>,
     prompts: HashSet<u64>,
+}
+
+/// Adds each request's final usage to its row.
+fn finish(out: &mut Scan, seen: Seen) {
+    for r in seen.list {
+        let row = out.rows.entry(Some(r.model)).or_default();
+        let u = r.usage;
+        match (u.input, u.output) {
+            (Some(i), Some(o)) => {
+                row.input = row.input.saturating_add(i);
+                row.output = row.output.saturating_add(o);
+            }
+            _ => row.without_usage += 1,
+        }
+        for (n, slot) in [
+            (u.cache_read, &mut row.cache_read),
+            (u.cache_creation, &mut row.cache_creation),
+        ] {
+            if let Some(n) = n {
+                *slot = Some(slot.unwrap_or(0).saturating_add(n));
+            }
+        }
+    }
 }
 
 fn hash_of(parts: &[Option<&str>]) -> u64 {
@@ -130,6 +181,7 @@ pub fn scan(dir: &Path) -> Scan {
             Err(_) => out.unreadable += 1,
         }
     }
+    finish(&mut out, seen);
     out
 }
 
@@ -274,30 +326,28 @@ fn request(v: &Value, ts: Option<&str>, out: &mut Scan, seen: &mut Seen, pending
     } else {
         v["uuid"].as_str().map(|u| hash_of(&[None, None, Some(u)]))
     };
-    if key.is_some_and(|k| !seen.requests.insert(k)) {
+    let usage = Usage::of(&m["usage"]);
+    // #32: a streamed request repeats on one record per content block; early records
+    // can carry a placeholder `output_tokens`, so the latest record's usage wins.
+    if let Some(&i) = key.and_then(|k| seen.requests.get(&k)) {
+        let r = &mut seen.list[i];
+        r.usage = usage;
+        out.rows.entry(Some(r.model.clone())).or_default().seen(ts);
         return;
     }
-    let row = out.rows.entry(Some(clean(model))).or_default();
+    let model = clean(model);
+    if let Some(k) = key {
+        seen.requests.insert(k, seen.list.len());
+    }
+    seen.list.push(Request {
+        model: model.clone(),
+        usage,
+    });
+    let row = out.rows.entry(Some(model)).or_default();
     row.requests += 1;
     row.seen(ts);
     if pending.prompts > 0 {
         merge_pending(row, pending);
-    }
-    let u = &m["usage"];
-    match (u["input_tokens"].as_u64(), u["output_tokens"].as_u64()) {
-        (Some(i), Some(o)) => {
-            row.input = row.input.saturating_add(i);
-            row.output = row.output.saturating_add(o);
-        }
-        _ => row.without_usage += 1,
-    }
-    for (field, slot) in [
-        ("cache_read_input_tokens", &mut row.cache_read),
-        ("cache_creation_input_tokens", &mut row.cache_creation),
-    ] {
-        if let Some(n) = u[field].as_u64() {
-            *slot = Some(slot.unwrap_or(0).saturating_add(n));
-        }
     }
 }
 
@@ -363,6 +413,7 @@ mod tests {
         let mut seen = Seen::default();
         let text = lines.join("\n");
         read_file(text.as_bytes(), &mut out, &mut seen).unwrap();
+        finish(&mut out, seen);
         out
     }
 
@@ -453,6 +504,19 @@ mod tests {
         assert_eq!(row.first.as_deref(), Some("2026-12-14T12:00:02Z"));
         assert_eq!(row.last.as_deref(), Some("2026-12-14T12:00:03Z"));
         assert_eq!(out.rows.len(), 1);
+    }
+
+    /// #32: early streaming records carry a placeholder `output_tokens`; the last
+    /// record's usage is the one counted.
+    #[test]
+    fn streamed_request_counts_final_usage() {
+        let out = run(&[
+            &assistant("m1", "r1", "m", r#"{"input_tokens":10,"output_tokens":1}"#),
+            &assistant("m1", "r1", "m", r#"{"input_tokens":10,"output_tokens":7}"#),
+            &assistant("m1", "r1", "m", r#"{"input_tokens":10,"output_tokens":40}"#),
+        ]);
+        let row = &out.rows[&Some("m".to_string())];
+        assert_eq!((row.requests, row.input, row.output), (1, 10, 40));
     }
 
     /// A request without usage is counted but leaves its tokens unknown, not zero.
