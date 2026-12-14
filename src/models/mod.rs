@@ -29,6 +29,8 @@ pub const OLLAMA_PORT: u16 = 11434;
 pub const LLAMA_SERVER_PORT: u16 = 8080;
 /// Longest model name kept, in characters.
 const MAX_NAME: usize = 200;
+/// Why Codex rows are partial when compressed session files were not read.
+const COMPRESSED_REASON: &str = "compressed sessions not read";
 /// Default window: transcripts modified in the last this many days.
 pub const WINDOW_DAYS: u64 = 7;
 
@@ -237,6 +239,8 @@ impl Report {
         let codex_read = self.codex.found();
         if codex_read {
             let (d, c) = (&self.codex.dir, &self.codex);
+            // #33 ruling A: compressed sessions are not read in V1 (follow-up #36); say so.
+            let reason = (c.compressed > 0).then_some(COMPRESSED_REASON);
             out.push(json!({
                 "source": "codex",
                 "status": d.status,
@@ -249,6 +253,7 @@ impl Report {
                 "unreadable_files": d.unreadable,
                 "unattributed_usage": c.unattributed,
                 "truncated": d.truncated,
+                "partial_reason": reason,
             }));
         }
         match &self.clients {
@@ -439,6 +444,14 @@ impl Report {
                 cell(&src["source"]),
                 cell(&src["status"])
             );
+            // #33 ruling A: name why the rows are partial and how many files were not read.
+            if let Some(reason) = src.get("partial_reason").and_then(Value::as_str) {
+                let _ = writeln!(
+                    s,
+                    "{:<33} rows partial: {reason} ({} files not read)",
+                    "", src["compressed_files"]
+                );
+            }
         }
         s.push_str(
             "\nMODEL                          SOURCE        STATE      PROMPTS  REQUESTS  INPUT       OUTPUT      CACHE_READ  CACHE_WRITE  LAST_SEEN\n",

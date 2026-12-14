@@ -84,7 +84,7 @@ Codex `input_tokens` include `cached_input_tokens`, which Agentdog reports as `c
 
 A session with no usage record has unknown tokens: its prompts land in the `null` row. Usage that comes before any `turn_context` and names no model is counted in the source's `unattributed_usage` and makes every Codex row `partial`.
 
-Codex compresses older sessions to `*.jsonl.zst`. Agentdog does not decompress them. A compressed file in the window is counted in `compressed_files`, and its usage is missing, so every Codex row is `partial`.
+Codex compresses older sessions to `*.jsonl.zst`. V1 does not read them; reading them is follow-up [#36](https://github.com/bobmatnyc/agentdog/issues/36). A compressed file in the window is counted in `compressed_files`, and its usage is missing, so every Codex row is `partial`. The `codex` source then carries `"partial_reason": "compressed sessions not read"` (otherwise `null`), and `--text` prints a line under the source: `rows partial: compressed sessions not read (N files not read)`.
 
 ## Unknown is not zero
 
@@ -111,7 +111,7 @@ A cache or reasoning token field is `null` when no request in the row reported i
     {"source": "llama-server", "status": "absent", "endpoint": "127.0.0.1:8080"},
     {"source": "codex", "status": "read", "path": "/Users/me/.codex", "files": 1,
      "files_outside_window": 0, "compressed_files": 0, "malformed_lines": 0, "oversize_lines": 0,
-     "unreadable_files": 0, "unattributed_usage": 0, "truncated": false}
+     "unreadable_files": 0, "unattributed_usage": 0, "truncated": false, "partial_reason": null}
   ],
   "models": [
     {"model": "fixture-model", "source": "claude-code", "state": null,

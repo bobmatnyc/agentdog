@@ -788,8 +788,20 @@ fn codex_compressed_window_and_empty() {
     std::fs::write(day.join("rollout-old.jsonl.zst"), b"\x28\xb5\x2f\xfd").unwrap();
     let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
     assert_eq!(source(&v, "codex")["compressed_files"], 1);
+    // #33 ruling A: the source names the reason the rows are partial.
+    assert_eq!(
+        source(&v, "codex")["partial_reason"],
+        "compressed sessions not read"
+    );
     assert_eq!(rows(&v, "codex")[0]["counts"], "partial");
+    let (_, text, _) = models(&t, dead_port(), dead_port(), &["--text"]);
+    assert!(
+        text.contains("rows partial: compressed sessions not read (1 files not read)"),
+        "{text}"
+    );
     std::fs::remove_file(day.join("rollout-old.jsonl.zst")).unwrap();
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    assert!(source(&v, "codex")["partial_reason"].is_null(), "{v}");
 
     let f = std::fs::File::options()
         .write(true)
