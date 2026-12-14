@@ -1,13 +1,15 @@
 <section class="install-intro"><p class="kicker">INSTALL AGENTDOG</p>
 <h1>Start on your laptop.</h1><p>Download the CLI, verify it, and run your first local health check.</p>
-<a class="button" href="https://github.com/bobmatnyc/agentdog/releases/download/cli-preview-74c9251/AgentDog-macOS-universal.zip">Download for Mac ↓</a>
+<a class="button" href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-macOS-universal.zip">Download 0.8.0 for Mac ↓</a>
+<p>The download includes optional Bedrock Ergo support. For an entirely local installation, choose the <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-local-macOS-universal.zip">local-only edition</a> and its <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-local-macOS-universal.zip.sha256">matching checksum</a>.</p>
 <p>Apple silicon and Intel · Developer ID signed · Awaiting notarization. On a managed Mac, follow your IT installation policy.</p></section>
 <details class="install-panel" open><summary>Install the macOS preview</summary>
-<p>Save the ZIP and <a href="https://github.com/bobmatnyc/agentdog/releases/download/cli-preview-74c9251/SHA256SUMS">checksum file</a> together. In Terminal, open that folder and run:</p>
-<pre><code>shasum -a 256 -c SHA256SUMS</code></pre>
-<p>After the checksum shows OK, extract the ZIP. From the extracted AgentDog folder:</p>
+<p>Save the ZIP and <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-macOS-universal.zip.sha256">checksum file</a> together. In Terminal, open that folder and run:</p>
+<pre><code>shasum -a 256 -c AgentDog-macOS-universal.zip.sha256</code></pre>
+<p>For the local-only edition, use <code>shasum -a 256 -c AgentDog-local-macOS-universal.zip.sha256</code>. After the checksum shows OK, extract the ZIP. From the extracted AgentDog folder:</p>
 <pre><code>mkdir -p "$HOME/.local/bin"
 install -m 755 ./agentdog "$HOME/.local/bin/agentdog"
+"$HOME/.local/bin/agentdog" version
 "$HOME/.local/bin/agentdog" health --text
 "$HOME/.local/bin/agentdog" inventory</code></pre>
 <p>Health and inventory work offline. For Linux, <a href="https://github.com/bobmatnyc/agentdog#build-from-source">build the CLI from source</a>.</p></details>

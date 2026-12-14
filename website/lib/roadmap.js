@@ -25,10 +25,11 @@ export async function roadmap() {
       (milestone ? '<p>' + esc(milestone.state) + ' · ' + closed + ' of ' + members.length + ' issues closed</p>' : '') +
       '<ul>' + members.map(i => '<li><a href="' + repo + '/issues/' + i.number + '"><small>#' + i.number + '</small> ' + esc(i.title.replace(/^(feat|docs|research|fix):\s*/i, '').replace(/\s*\(phase [a-d](?:, after #\d+)?\)$/i, '')) + '</a><small>' + esc(i.state) + '</small></li>').join('') + '</ul></section>';
   }
+  const downloads = releases.filter(r => !r.draft && (/^v\d+\.\d+\.\d+$/.test(r.tag_name) || r.tag_name.startsWith('milestone-')));
   return milestones.sort((a,b) => a.number-b.number).map(m => group(m.title, issues.filter(i => i.milestone?.number === m.number), m)).join('') +
     group('Issues without a milestone', issues.filter(i => !i.milestone)) +
-    '<section id="builds" class="group"><h2>Milestone builds</h2>' +
-    (releases.some(r => !r.draft && r.tag_name.startsWith('milestone-')) ?
-      '<ul>' + releases.filter(r => !r.draft && r.tag_name.startsWith('milestone-')).map(r => '<li><a href="' + repo + '/releases/tag/' + encodeURIComponent(r.tag_name) + '">' + esc(r.name || r.tag_name) + '</a></li>').join('') + '</ul>' :
+    '<section id="builds" class="group"><h2>Release builds</h2>' +
+    (downloads.length ?
+      '<ul>' + downloads.map(r => '<li><a href="' + repo + '/releases/tag/' + encodeURIComponent(r.tag_name) + '">' + esc(r.name || r.tag_name) + '</a></li>').join('') + '</ul>' :
       '<p>Preview downloads for macOS and Linux will appear here when available.</p>') + '</section>';
 }
