@@ -9,3 +9,26 @@ The [product requirements document](docs/PRD.md) contains the research, first-re
 ## Engineering handoff
 
 Start with the [handoff guide](docs/HANDOFF.md) and [first implementation issue](https://github.com/bobmatnyc/agentdog/issues/1). The guide maps the five work items to their dependencies, acceptance evidence and outstanding decisions.
+
+## Build from source
+
+Prerequisites:
+
+- Rust 1.85 or newer, installed with [rustup](https://rustup.rs).
+- The system linker that Rust uses: Xcode Command Line Tools on macOS (`xcode-select --install`), or `gcc` or `clang` on Linux. Nothing else is compiled from C.
+
+Build from a clean checkout with one command:
+
+```sh
+cargo build --release --locked
+```
+
+The executable is `target/release/agentdog`. Run it:
+
+```sh
+./target/release/agentdog version        # version and build commit
+./target/release/agentdog health         # read-only host health as JSON
+./target/release/agentdog health --text  # the same report as a table
+```
+
+`health` only reads the host. It exits 0 when at least one measurement was read and 1 when none could be. A measurement it cannot read is listed under `unavailable` with a reason, and `coverage` becomes `degraded`.
