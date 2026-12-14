@@ -27,6 +27,7 @@ The executable is `target/release/agentdog`. Run it:
 ./target/release/agentdog health --text  # the same report as a table
 ./target/release/agentdog inventory      # installed skills, global npm packages, agent CLIs
 ./target/release/agentdog explain --incident fixtures/incidents/disk-reserve.json  # evidence; explanation when configured
+./target/release/agentdog account bedrock --aws-profile NAME  # read-only usage and billed cost
 ```
 
 `health` only reads the host. It exits 0 when at least one measurement was read and 1 when none could be. A measurement it cannot read is listed under `unavailable` with a reason, and `coverage` becomes `degraded`.
@@ -34,3 +35,5 @@ The executable is `target/release/agentdog`. Run it:
 `inventory` lists installed agent skills, global npm packages and agent CLI launchers from manifests only; it never runs or sources anything it finds. See [docs/agent/inventory.md](docs/agent/inventory.md).
 
 `explain` is off by default: it prints an incident's redacted evidence and, only when a provider is configured, asks it for an explanation. See [docs/agent/explain-config.md](docs/agent/explain-config.md).
+
+`account bedrock` and `account vertex` read model usage and billed cost through the `aws` or `gcloud` CLI, read-only, and only for a profile or project you name. See [docs/agent/account.md](docs/agent/account.md).
