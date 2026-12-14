@@ -24,6 +24,8 @@ struct TestHost {
     vars: HashMap<String, String>,
     keychain: Option<String>,
     reads: RefCell<Vec<String>>,
+    /// Managed-policy paths the claude pre-flight checks; none by default. See #3.
+    policy: Vec<policy::PolicyFile>,
 }
 
 impl TestHost {
@@ -34,6 +36,7 @@ impl TestHost {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             keychain: None,
+            policy: Vec::new(),
             reads: RefCell::new(Vec::new()),
         }
     }
@@ -64,6 +67,10 @@ impl Host for TestHost {
     fn keychain(&self, service: &str) -> Result<String, String> {
         self.reads.borrow_mut().push(format!("keychain:{service}"));
         self.keychain.clone().ok_or_else(|| "no item".into())
+    }
+
+    fn managed_policy(&self) -> Vec<policy::PolicyFile> {
+        self.policy.clone()
     }
 }
 
@@ -288,6 +295,7 @@ fn http_providers_return_schema_checked_explanation() {
             "--config\n-",
             "--max-time\n5",
             "--proto\n=https",
+            "--globoff",
         ] {
             assert!(argv.contains(flag), "{provider} argv lacks {flag}: {argv}");
         }
@@ -404,34 +412,67 @@ fn canary_secret_never_on_argv_or_receipt() {
     }
 }
 
-/// Item 8: a credential-shaped string planted in evidence never reaches curl's stdin.
+/// Item 8: a credential-shaped string planted in evidence never reaches curl's stdin,
+/// for each provider and its own key shape (#3: Fireworks `fw_`, Bedrock `ABSK` and
+/// `bedrock-api-key-`).
 #[test]
 fn planted_credential_never_reaches_curl_stdin() {
-    let planted = ["gh", "p_", "Q7xK2mP9vL4nR8sT1wY6zA3bC5dE0fG"].concat();
-    let t = Tmp::new("planted");
-    let curl = fake_curl(&t);
-    respond(&t, 200, &openai_body(&good_answer()), 0);
-    let incident = INCIDENT.replacen(
-        "\"excerpt\": \"",
-        &format!("\"excerpt\": \"token {planted} "),
-        1,
-    );
-    assert!(incident.contains(&planted));
-    let opts = Options {
-        incident: t.write("incident.json", &incident),
-        provider: None,
-        config: Some(t.write("agentdog.toml", &http_config("openrouter", &curl))),
-        text: false,
-    };
-    let r = run(&opts, &TestHost::with_canary(), &Limiter::default()).unwrap();
-    assert_eq!(r.status(), "ok");
-    let stdin = t.read("stdin");
-    assert!(!stdin.contains(&planted) && stdin.contains("[REDACTED:github_token]"));
-    assert!(!r.to_json().contains(&planted));
-    assert_eq!(
-        receipt_json(&r)["incident"]["redactions"],
-        json!(["github_token"])
-    );
+    let filler = "Q7xK2mP9vL4nR8sT1wY6zA3bC5dE0fG";
+    let cases = [
+        ("openrouter", ["gh", "p_", filler].concat(), "github_token"),
+        (
+            "fireworks",
+            ["f", "w_", filler].concat(),
+            "fireworks_api_key",
+        ),
+        (
+            "bedrock",
+            ["AB", "SK", "QmVkcm9ja0FQSUtleS1", filler, "+/Zx=="].concat(),
+            "bedrock_api_key",
+        ),
+        (
+            "bedrock",
+            [
+                "bedrock-api-",
+                "key-",
+                "YmVkcm9jay5hbWF6b25hd3MuY29t",
+                filler,
+                "&Version=1",
+            ]
+            .concat(),
+            "bedrock_api_key",
+        ),
+    ];
+    for (provider, planted, rule) in cases {
+        let t = Tmp::new("planted");
+        let curl = fake_curl(&t);
+        let body = if provider == "bedrock" {
+            bedrock_body(&good_answer())
+        } else {
+            openai_body(&good_answer())
+        };
+        respond(&t, 200, &body, 0);
+        let incident = INCIDENT.replacen(
+            "\"excerpt\": \"",
+            &format!("\"excerpt\": \"token {planted} "),
+            1,
+        );
+        assert!(incident.contains(&planted));
+        let opts = Options {
+            incident: t.write("incident.json", &incident),
+            provider: None,
+            config: Some(t.write("agentdog.toml", &http_config(provider, &curl))),
+            text: false,
+        };
+        let r = run(&opts, &TestHost::with_canary(), &Limiter::default()).unwrap();
+        assert_eq!(r.status(), "ok", "{provider}");
+        let stdin = t.read("stdin");
+        assert!(!stdin.is_empty(), "{provider}: curl got no stdin");
+        assert!(!stdin.contains(&planted), "{provider}: {rule} reached curl");
+        assert!(stdin.contains(&format!("[REDACTED:{rule}]")), "{provider}");
+        assert!(!r.to_json().contains(&planted));
+        assert_eq!(receipt_json(&r)["incident"]["redactions"], json!([rule]));
+    }
 }
 
 /// Item 7: the per-run budget and single-flight lock refuse a call before any spawn.
@@ -476,10 +517,24 @@ pwd > {d}/pwd
     )
 }
 
-fn claude_result(answer: &str) -> String {
+/// A clean stream-json init event: no tools, MCP servers or plugins.
+const CLAUDE_INIT: &str =
+    r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[],"plugins":[],"model":"m"}"#;
+
+/// The final stream-json result event.
+fn claude_result_event(answer: &str) -> String {
     json!({"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":answer,
         "permission_denials":[],"modelUsage":{"claude-fake-1":{}}})
     .to_string()
+}
+
+/// A clean stream: init, a discarded partial event, then the result.
+fn claude_result(answer: &str) -> String {
+    let partial = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{"}}}"#;
+    format!(
+        "{CLAUDE_INIT}\n{partial}\n{}\n",
+        claude_result_event(answer)
+    )
 }
 
 /// Item 5: claude runs with the conditioning flags, in an empty temp dir, with a
@@ -508,7 +563,8 @@ fn claude_runs_conditioned_and_records_version() {
             .map(|i| argv[i + 1].clone())
     };
     assert_eq!(after("--tools").as_deref(), Some(""));
-    assert_eq!(after("--output-format").as_deref(), Some("json"));
+    assert_eq!(after("--output-format").as_deref(), Some("stream-json"));
+    assert_eq!(v["managed_policy"], json!([]));
     assert!(argv.iter().any(|a| a == "--system-prompt"));
     for flag in claude::base_args().iter().filter(|a| a.starts_with('-')) {
         assert!(argv.contains(flag), "missing {flag}");
@@ -544,7 +600,7 @@ fn claude_tool_activity_and_timeout_are_typed() {
     let tool = json!({"type":"result","subtype":"success","is_error":false,"num_turns":2,
         "result":good_answer(),"permission_denials":[{"tool_name":"Bash"}]})
     .to_string();
-    t.write("response", &tool);
+    t.write("response", &format!("{CLAUDE_INIT}\n{tool}\n"));
     let exe = fake_claude(&t, &format!("/bin/cat {}/response", t.0.display()));
     let config = format!(
         "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = 1\n",
@@ -622,5 +678,117 @@ fn parse_accepts_documented_forms_only() {
         &["--bogus"],
     ] {
         assert!(parse(&a(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// Runs the fake claude whose post-`--version` body is `tail` with `host`.
+fn claude_run(t: &Tmp, tail: &str, host: &TestHost) -> Value {
+    let exe = fake_claude(t, tail);
+    let config = format!(
+        "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = 10\n",
+        exe.display()
+    );
+    receipt_json(&explain_with(t, &config, host, None))
+}
+
+/// #3: the stream must open with a clean init; a hook or tool event kills the group
+/// before the fake writes its next line, and a missing init is unavailable.
+#[test]
+fn claude_stream_fails_closed() {
+    let host = TestHost::with_canary();
+    // Clean init then result: ok.
+    let t = Tmp::new("stream-ok");
+    t.write("response", &claude_result(&good_answer()));
+    let v = claude_run(&t, &format!("/bin/cat {}/response", t.0.display()), &host);
+    assert_eq!(v["status"], "ok", "{v}");
+
+    let tool_use = r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Bash","input":{}}}}"#;
+    let hook = r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}"#;
+    let tools_init = CLAUDE_INIT.replace(r#""tools":[]"#, r#""tools":["Bash","Read"]"#);
+    let result = claude_result_event(&good_answer());
+    let cases = [
+        (
+            vec![tools_init.as_str(), &result],
+            "unavailable",
+            "lists 2 tools",
+        ),
+        (vec![CLAUDE_INIT, hook], "unavailable", "hook event"),
+        (
+            vec![CLAUDE_INIT, tool_use],
+            "tool_activity",
+            "tool activity",
+        ),
+        (vec![result.as_str()], "unavailable", "not system/init"),
+    ];
+    for (lines, want, detail) in cases {
+        let t = Tmp::new("stream");
+        let d = t.0.display();
+        let mut body = String::new();
+        for (i, l) in lines.iter().enumerate() {
+            t.write(&format!("l{i}"), &format!("{l}\n"));
+            body += &format!("/bin/cat {d}/l{i}\n");
+        }
+        // After the last planted line: pause, leave a marker, then print a result.
+        t.write("late", &format!("{result}\n"));
+        body += &format!("/bin/sleep 1\n/usr/bin/touch {d}/post\n/bin/cat {d}/late\n");
+        let start = std::time::Instant::now();
+        let v = claude_run(&t, &body, &host);
+        assert_eq!(v["status"], want, "{lines:?}: {v}");
+        let got = v["error"]["detail"].as_str().unwrap();
+        assert!(got.contains(detail), "{got}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(
+            !t.0.join("post").exists(),
+            "{want}: claude ran on after the stop"
+        );
+    }
+}
+
+/// #3: a managed-policy file that names hooks, plugins, marketplaces or MCP servers, or
+/// cannot be parsed, is unavailable before claude starts; absent and clean files pass.
+/// Every checked path is in the receipt.
+#[test]
+fn claude_managed_policy_preflight() {
+    let t = Tmp::new("policy");
+    t.write("response", &claude_result(&good_answer()));
+    let tail = format!("/bin/cat {}/response", t.0.display());
+    let json_file = |name: &str| policy::PolicyFile {
+        path: t.0.join(name),
+        format: policy::Format::Json,
+    };
+    t.write("clean.json", r#"{"permissions":{"deny":["WebFetch"]}}"#);
+    let mut host = TestHost::with_canary();
+    host.policy = vec![json_file("absent.json"), json_file("clean.json")];
+    let v = claude_run(&t, &tail, &host);
+    assert_eq!(v["status"], "ok", "{v}");
+    let rows = v["managed_policy"].as_array().unwrap();
+    assert_eq!(rows[0]["state"], "absent");
+    assert_eq!(rows[1]["state"], "present_clean");
+    assert!(rows[0]["path"].as_str().unwrap().ends_with("absent.json"));
+
+    for (text, why) in [
+        (r#"{"hooks":{"Stop":[]}}"#, "names hooks"),
+        (r#"{"enabledPlugins":{"x@y":true}}"#, "names enabledPlugins"),
+        (
+            r#"{"extraKnownMarketplaces":{}}"#,
+            "names extraKnownMarketplaces",
+        ),
+        (r#"{"mcpServers":{}}"#, "names mcpServers"),
+        ("{broken", "not parseable"),
+    ] {
+        let _ = std::fs::remove_file(t.0.join("argv"));
+        t.write("managed.json", text);
+        host.policy = vec![json_file("clean.json"), json_file("managed.json")];
+        let v = claude_run(&t, &tail, &host);
+        assert_eq!(v["status"], "unavailable", "{text}");
+        let detail = v["error"]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with(policy::REASON) && detail.contains(why),
+            "{detail}"
+        );
+        assert_eq!(v["managed_policy"][1]["state"], "present_blocking");
+        assert!(v["transport"].is_null());
+        assert!(!t.0.join("argv").exists(), "claude was started");
     }
 }

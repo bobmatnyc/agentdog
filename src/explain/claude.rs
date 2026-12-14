@@ -3,8 +3,11 @@
 //! Why: the CLI uses its own login, so Agentdog handles no credential, but the CLI is an
 //! agent and must be conditioned: no tools, no MCP servers, no settings sources, no
 //! customizations, no session file, an empty working directory, a scrubbed environment,
-//! the prompt on stdin, and a killed process group on timeout. Any sign of tool activity
-//! fails the call. Flags were checked against `claude --help` 2.1.346.
+//! the prompt on stdin, and a killed process group on timeout. Admin-managed policy and
+//! managed-plugin hooks survive `--safe-mode`, so the call fails closed: a static policy
+//! pre-flight runs before any spawn, the stream must prove a tool-less session, and a
+//! hook or tool event kills the group at once. Flags were checked against `claude --help`
+//! 2.1.346.
 // See #3
 
 use std::path::{Path, PathBuf};
@@ -13,11 +16,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use std::sync::{Arc, Mutex};
+
 use super::child::{self, ChildError};
 use super::config::Config;
 use super::incident::{self, Incident};
 use super::prompt::Prompt;
-use super::{Call, Failure, Host, Kind, Transport, scrub};
+use super::stream::Monitor;
+use super::{Call, Failure, Host, Kind, Transport, policy, scrub};
 
 /// Variables copied from the host; everything else is cleared. The CLI needs these to
 /// find its own login and locale; no Agentdog credential is among them.
@@ -39,12 +45,16 @@ const SET_ENV: [(&str, &str); 2] = [
 ];
 const OUTPUT_MAX: usize = 1024 * 1024;
 
-/// The conditioning flags, in order. Every flag appears in `claude --help` 2.1.346.
+/// The conditioning flags, in order. Every flag appears in `claude --help` 2.1.346,
+/// including `--include-hook-events` and `--include-partial-messages`. See #3.
 pub fn base_args() -> Vec<String> {
     [
         "-p",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
+        "--include-hook-events",
+        "--include-partial-messages",
         "--tools",
         "",
         "--strict-mcp-config",
@@ -142,11 +152,12 @@ fn error_kind(text: &str) -> Kind {
     }
 }
 
-/// Parses the `--output-format json` result object.
+/// Parses the stream's final `result` event.
 ///
-/// What: any `tool_use` token, more than one turn, or a permission denial is
-/// `tool_activity`; an error result is classified; otherwise the `result` text is
-/// schema-checked. Returns the reported model when `modelUsage` names one.
+/// What: a missing `num_turns` is `invalid_response`; any `tool_use` token, more than one
+/// turn, or a permission denial is `tool_activity`; an error result is classified;
+/// otherwise the `result` text is schema-checked. Returns the reported model when
+/// `modelUsage` names one.
 /// Test: `parse_result_detects_tool_activity_and_errors`.
 fn parse_result(
     raw: &str,
@@ -165,7 +176,16 @@ fn parse_result(
         .as_object()
         .and_then(|m| m.keys().next())
         .map(|k| scrub(k, None));
-    let turns = v["num_turns"].as_u64().unwrap_or(1);
+    // See #3: no default; a result without a turn count is not trusted.
+    let Some(turns) = v["num_turns"].as_u64() else {
+        return (
+            model,
+            Err(Failure::new(
+                Kind::InvalidResponse,
+                "result has no num_turns",
+            )),
+        );
+    };
     let denials = v["permission_denials"]
         .as_array()
         .is_some_and(|a| !a.is_empty());
@@ -186,15 +206,21 @@ fn parse_result(
 
 /// One explanation call through `claude -p`.
 ///
-/// What: finds the executable, records `claude --version`, then runs it with the
-/// conditioning flags, the fixed system prompt, and the user prompt on stdin, in a new
-/// empty directory with a scrubbed environment, killing the process group at `timeout_s`.
+/// What: finds the executable, then checks the managed-policy files and returns
+/// `unavailable` without starting `claude` when one blocks. Otherwise records
+/// `claude --version` and runs it with the conditioning flags, the fixed system prompt,
+/// and the user prompt on stdin, in a new empty directory with a scrubbed environment.
+/// Each stream line goes through [`Monitor`]: a missing or non-empty init, a hook event or
+/// tool activity kills the process group at once; so does `timeout_s`.
 /// Test: (src/explain/tests.rs) `claude_runs_conditioned_and_records_version`,
-/// `claude_tool_activity_and_timeout_are_typed`.
+/// `claude_tool_activity_and_timeout_are_typed`, `claude_stream_fails_closed`,
+/// `claude_managed_policy_preflight`.
+// See #3
 pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Host) -> Call {
     let mut call = Call {
         model: cfg.model.clone(),
         transport: None,
+        policy: None,
         result: Err(Failure::new(Kind::ProviderError, "not attempted")),
     };
     let Some(exe) = discover(cfg, host) else {
@@ -204,6 +230,13 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
         ));
         return call;
     };
+    let checks = policy::check(&host.managed_policy());
+    let blocked = policy::blocked(&checks);
+    call.policy = Some(checks);
+    if let Some(detail) = blocked {
+        call.result = Err(Failure::new(Kind::Unavailable, detail));
+        return call;
+    }
     let dir = match WorkDir::new() {
         Ok(d) => d,
         Err(e) => {
@@ -238,7 +271,19 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
         cmd.arg("--max-budget-usd").arg(b);
     }
     let timeout = Duration::from_secs(cfg.timeout_s);
-    call.result = match child::run(cmd, prompt.user.as_bytes(), timeout, OUTPUT_MAX) {
+    let monitor = Arc::new(Mutex::new(Monitor::default()));
+    let watch = monitor.clone();
+    let on_line: child::LineFn =
+        Box::new(move |l| watch.lock().map(|mut m| m.line(l)).unwrap_or(false));
+    let ran = child::run_lines(cmd, prompt.user.as_bytes(), timeout, OUTPUT_MAX, on_line);
+    let Ok(monitor) = monitor.lock() else {
+        call.result = Err(Failure::new(Kind::ProviderError, "stream monitor poisoned"));
+        return call;
+    };
+    call.result = match ran {
+        Err(ChildError::Stopped) => Err(monitor.stop.clone().unwrap_or_else(|| {
+            Failure::new(Kind::Unavailable, "stream stopped; isolation unproven")
+        })),
         Err(ChildError::Timeout) => Err(Failure::new(
             Kind::Timeout,
             "claude exceeded the time limit; process group killed",
@@ -251,22 +296,23 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
             Kind::TransportUnavailable,
             format!("claude did not start: {k}"),
         )),
-        Ok(done) => {
-            let raw = String::from_utf8_lossy(&done.stdout);
-            if done.code != Some(0) && serde_json::from_str::<Value>(raw.trim()).is_err() {
-                let err = String::from_utf8_lossy(&done.stderr);
-                Err(Failure::new(
-                    error_kind(&err),
-                    format!("claude exit {}: {}", done.code.unwrap_or(-1), err),
-                ))
-            } else {
-                let (model, result) = parse_result(&raw, incident);
+        Ok(done) => match monitor.finish() {
+            Ok(raw) => {
+                let (model, result) = parse_result(raw, incident);
                 if model.is_some() {
                     call.model = model;
                 }
                 result
             }
-        }
+            Err(_) if done.code != Some(0) => {
+                let err = String::from_utf8_lossy(&done.stderr);
+                Err(Failure::new(
+                    error_kind(&err),
+                    format!("claude exit {}: {}", done.code.unwrap_or(-1), err),
+                ))
+            }
+            Err(f) => Err(f),
+        },
     };
     call
 }
@@ -301,6 +347,7 @@ mod tests {
                 Kind::AuthDenied,
             ),
             (ok.replace(answer, "not json"), Kind::InvalidResponse),
+            (ok.replace("\"num_turns\":1,", ""), Kind::InvalidResponse),
             ("garbage".to_string(), Kind::InvalidResponse),
         ];
         for (raw, want) in cases {
@@ -313,9 +360,13 @@ mod tests {
         let a = base_args();
         let after = |flag: &str| a.iter().position(|x| x == flag).map(|i| a[i + 1].as_str());
         assert_eq!(after("--tools"), Some(""));
+        assert_eq!(after("--output-format"), Some("stream-json"));
         assert_eq!(after("--setting-sources"), Some(""));
         assert_eq!(after("--mcp-config"), Some(r#"{"mcpServers":{}}"#));
         for flag in [
+            "--verbose",
+            "--include-hook-events",
+            "--include-partial-messages",
             "--strict-mcp-config",
             "--no-session-persistence",
             "--safe-mode",

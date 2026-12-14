@@ -9,9 +9,11 @@
 type Matcher = fn(&[u8], usize) -> Option<usize>;
 
 /// Rule ids and matchers, in priority order.
-const RULES: [(&str, Matcher); 9] = [
+const RULES: [(&str, Matcher); 11] = [
     ("private_key", private_key),
     ("aws_access_key", aws_key),
+    ("bedrock_api_key", bedrock_key),
+    ("fireworks_api_key", fireworks_key),
     ("github_token", github_token),
     ("sk_api_key", sk_key),
     ("slack_token", slack_token),
@@ -47,6 +49,46 @@ fn aws_key(s: &[u8], i: usize) -> Option<usize> {
     }
     let n = run(s, i + 4, |b| b.is_ascii_uppercase() || b.is_ascii_digit());
     (n >= 16).then_some(4 + n)
+}
+
+fn is_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='
+}
+
+/// Amazon Bedrock API keys. See #3.
+///
+/// What: long-term `ABSK` + base64 (gitleaks `aws-amazon-bedrock-api-key-long-lived`:
+/// 109-269 chars; 40 here), and short-term `bedrock-api-key-` + base64 presigned URL +
+/// `&Version=N` (aws-bedrock-token-generator README).
+fn bedrock_key(s: &[u8], i: usize) -> Option<usize> {
+    if !word_start(s, i) {
+        return None;
+    }
+    let (prefix, min): (&[u8], usize) = if s[i..].starts_with(b"ABSK") {
+        (b"ABSK", 40)
+    } else if s[i..].starts_with(b"bedrock-api-key-") {
+        (b"bedrock-api-key-", 20)
+    } else {
+        return None;
+    };
+    let n = run(s, i + prefix.len(), is_base64_byte);
+    if n < min {
+        return None;
+    }
+    let mut end = i + prefix.len() + n;
+    if s[end..].starts_with(b"&Version=") {
+        end += 9 + run(s, end + 9, |b| b.is_ascii_digit());
+    }
+    Some(end - i)
+}
+
+/// Fireworks AI API keys: `fw_` + at least 20 token characters. See #3.
+fn fireworks_key(s: &[u8], i: usize) -> Option<usize> {
+    if !s[i..].starts_with(b"fw_") || !word_start(s, i) {
+        return None;
+    }
+    let n = run(s, i + 3, |b| b.is_ascii_alphanumeric());
+    (n >= 20).then_some(3 + n)
 }
 
 fn github_token(s: &[u8], i: usize) -> Option<usize> {
@@ -209,15 +251,31 @@ pub fn redact(text: &str) -> (String, Vec<&'static str>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Synthetic credential shapes, assembled from pieces so none is contiguous in the repo.
-    fn samples() -> Vec<(&'static str, String)> {
+    pub(crate) fn samples() -> Vec<(&'static str, String)> {
         let filler = "Q7xK2mP9vL4nR8sT1wY6zA3bC5dE0fG";
         vec![
             ("aws_access_key", ["AK", "IA", "Z7Q2M4N6P8R0T1V3"].concat()),
             ("github_token", ["gh", "p_", filler].concat()),
+            ("fireworks_api_key", ["f", "w_", filler].concat()),
+            (
+                "bedrock_api_key",
+                ["AB", "SK", "QmVkcm9ja0FQSUtleS1", filler, "+/Zx=="].concat(),
+            ),
+            (
+                "bedrock_api_key",
+                [
+                    "bedrock-api-",
+                    "key-",
+                    "YmVkcm9jay5hbWF6b25hd3MuY29t",
+                    filler,
+                    "&Version=1",
+                ]
+                .concat(),
+            ),
             ("github_token", ["github", "_pat_", filler].concat()),
             ("sk_api_key", ["s", "k-ant-", filler].concat()),
             ("slack_token", ["xo", "xb-", "1234567890-abcdef"].concat()),
@@ -259,7 +317,8 @@ mod tests {
 
     #[test]
     fn redact_leaves_plain_text_alone() {
-        let plain = "cargo test -p agentdog; skipped 2 tests; key: short; sk-short; caf\u{e9}";
+        let plain = "cargo test -p agentdog; skipped 2 tests; key: short; sk-short; fw_short; \
+                     ABSKshort; bedrock-api-key-short; dfw_Q7xK2mP9vL4nR8sT1wY6zA; caf\u{e9}";
         assert_eq!(redact(plain), (plain.to_string(), vec![]));
     }
 }

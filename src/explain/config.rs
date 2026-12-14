@@ -432,4 +432,15 @@ endpoint = "https://example.invalid/v1/chat/completions"
             assert!(parse(&text).is_err(), "accepted: {text}");
         }
     }
+
+    /// #3: the credential refusal uses the redactor's rules, so every shape it knows,
+    /// including the Fireworks and Bedrock keys, is refused as a config value.
+    #[test]
+    fn parse_refuses_every_redactor_shape() {
+        for (rule, secret) in crate::redact::tests::samples() {
+            let text = format!("model = \"{}\"", secret.replace('\n', " "));
+            let err = parse(&text).unwrap_err();
+            assert!(err.contains("looks like a credential"), "{rule}: {err}");
+        }
+    }
 }

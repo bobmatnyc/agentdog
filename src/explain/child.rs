@@ -8,8 +8,8 @@
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,34 +34,73 @@ pub enum ChildError {
     Timeout,
     /// Stdout passed `max_out`; the process group was killed.
     OutputTooLarge,
+    /// The line callback asked to stop; the process group was killed.
+    Stopped,
 }
 
-/// Reads up to `max` bytes, then sets `over` and stops reading (closing the pipe).
+/// Called with each stdout line (without its newline); `false` stops the child.
+pub type LineFn = Box<dyn FnMut(&[u8]) -> bool + Send>;
+
+/// Least time left for collecting reader output after the group is killed.
+const COLLECT_MIN: Duration = Duration::from_millis(200);
+
+/// Reads up to `max` bytes on a thread and sends what it kept on the returned channel.
+///
+/// What: past `max` it sets `over` (when given) and stops reading, closing the pipe. With
+/// `lines`, each complete line (and a final partial one) goes to the callback and no
+/// bytes are kept; a `false` from the callback sets `stopped`, kills group `pgid` at once
+/// and stops reading. See #3.
 fn capped_reader(
     mut src: impl Read + Send + 'static,
     max: usize,
     over: Option<Arc<AtomicBool>>,
-) -> thread::JoinHandle<Vec<u8>> {
+    mut lines: Option<(LineFn, Arc<AtomicBool>, u32)>,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut total = 0usize;
         let mut chunk = [0u8; 8192];
+        let mut stop = false;
         loop {
-            match src.read(&mut chunk) {
+            let n = match src.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = max.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..n.min(room)]);
-                    if n > room {
-                        if let Some(flag) = &over {
-                            flag.store(true, Ordering::SeqCst);
-                            break;
-                        }
+                Ok(n) => n,
+            };
+            let room = max.saturating_sub(total);
+            total += n.min(room);
+            buf.extend_from_slice(&chunk[..n.min(room)]);
+            if let Some((on_line, stopped, pgid)) = lines.as_mut() {
+                while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=nl).collect();
+                    if !on_line(&line[..nl]) {
+                        stopped.store(true, Ordering::SeqCst);
+                        kill_group(*pgid);
+                        stop = true;
+                        break;
                     }
                 }
             }
+            if stop {
+                break;
+            }
+            if n > room {
+                if let Some(flag) = &over {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
         }
-        buf
-    })
+        if let Some((mut on_line, stopped, pgid)) = lines {
+            if !stop && !buf.is_empty() && !on_line(&buf) {
+                stopped.store(true, Ordering::SeqCst);
+                kill_group(pgid);
+            }
+            buf.clear();
+        }
+        let _ = tx.send(buf);
+    });
+    rx
 }
 
 /// Sends SIGKILL to every process in group `pgid`; a group already gone is fine.
@@ -76,14 +115,39 @@ fn kill_group(pgid: u32) {
 ///
 /// What: stdout is read up to `max_out` bytes; over that, or past `timeout`, the whole group
 /// is killed. After a normal exit the group is killed too, so a backgrounded grandchild
-/// cannot outlive the call.
+/// cannot outlive the call. A descendant that left the group and still holds a pipe open
+/// is abandoned at the time limit and the call is a `Timeout`.
 /// Test: `run_returns_output_and_code`, `run_kills_group_on_timeout`,
-/// `run_kills_on_output_cap`.
+/// `run_kills_on_output_cap`, `run_does_not_wait_for_setsid_grandchild`.
 pub fn run(
+    cmd: Command,
+    stdin: &[u8],
+    timeout: Duration,
+    max_out: usize,
+) -> Result<Finished, ChildError> {
+    run_inner(cmd, stdin, timeout, max_out, None)
+}
+
+/// [`run`], with each stdout line passed to `on_line` while the child runs; a `false`
+/// kills the group at once and yields [`ChildError::Stopped`]. `Finished::stdout` is
+/// empty: the callback keeps what it needs. See #3.
+/// Test: `run_lines_stops_and_kills_on_callback`.
+pub fn run_lines(
+    cmd: Command,
+    stdin: &[u8],
+    timeout: Duration,
+    max_out: usize,
+    on_line: LineFn,
+) -> Result<Finished, ChildError> {
+    run_inner(cmd, stdin, timeout, max_out, Some(on_line))
+}
+
+fn run_inner(
     mut cmd: Command,
     stdin: &[u8],
     timeout: Duration,
     max_out: usize,
+    on_line: Option<LineFn>,
 ) -> Result<Finished, ChildError> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -95,15 +159,23 @@ pub fn run(
     let pgid = child.id();
     let input = stdin.to_vec();
     let mut pipe_in = child.stdin.take();
-    let writer = thread::spawn(move || {
+    // Never joined: a descendant holding stdin open must not block the call. See #3.
+    thread::spawn(move || {
         if let Some(p) = pipe_in.as_mut() {
             let _ = p.write_all(&input);
         }
         drop(pipe_in);
     });
     let over = Arc::new(AtomicBool::new(false));
-    let out = capped_reader(child.stdout.take().unwrap(), max_out, Some(over.clone()));
-    let err = capped_reader(child.stderr.take().unwrap(), STDERR_MAX, None);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let lines = on_line.map(|f| (f, stopped.clone(), pgid));
+    let out = capped_reader(
+        child.stdout.take().unwrap(),
+        max_out,
+        Some(over.clone()),
+        lines,
+    );
+    let err = capped_reader(child.stderr.take().unwrap(), STDERR_MAX, None, None);
 
     let start = Instant::now();
     let outcome = loop {
@@ -111,6 +183,9 @@ pub fn run(
             Ok(Some(status)) => break Ok(status.code()),
             Ok(None) => {}
             Err(e) => break Err(ChildError::Spawn(e.kind().to_string())),
+        }
+        if stopped.load(Ordering::SeqCst) {
+            break Err(ChildError::Stopped);
         }
         if over.load(Ordering::SeqCst) {
             break Err(ChildError::OutputTooLarge);
@@ -122,19 +197,29 @@ pub fn run(
     };
     kill_group(pgid);
     let _ = child.wait();
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
-    let _ = writer.join();
-    // The reader closes the pipe at the cap, so the child may exit (SIGPIPE) before the
-    // loop sees the flag; the flag decides.
+    // #3: a descendant that called setsid escaped the group kill and may hold the pipes;
+    // wait for the readers only until the time limit, then abandon them.
+    let until = Instant::now() + timeout.saturating_sub(start.elapsed()).max(COLLECT_MIN);
+    let left = || until.saturating_duration_since(Instant::now());
+    let stdout = out.recv_timeout(left());
+    let stderr = err.recv_timeout(left());
+    // The reader closes the pipe at the cap, and a callback kills the group, so the child
+    // may exit before the loop sees either flag; the flags decide.
+    if stopped.load(Ordering::SeqCst) {
+        return Err(ChildError::Stopped);
+    }
     if over.load(Ordering::SeqCst) {
         return Err(ChildError::OutputTooLarge);
     }
-    outcome.map(|code| Finished {
-        code,
-        stdout,
-        stderr,
-    })
+    let code = outcome?;
+    match (stdout, stderr) {
+        (Ok(stdout), Ok(stderr)) => Ok(Finished {
+            code,
+            stdout,
+            stderr,
+        }),
+        _ => Err(ChildError::Timeout),
+    }
 }
 
 #[cfg(test)]
@@ -177,23 +262,89 @@ mod tests {
             .parse()
             .unwrap();
         // The grandchild was in the killed group; allow the reaper a moment.
-        let mut alive = true;
-        for _ in 0..100 {
-            // SAFETY: signal 0 only probes for existence.
-            alive = unsafe { libc::kill(pid, 0) } == 0;
-            if !alive {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        let dead = gone(pid);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(!alive, "grandchild {pid} survived the group kill");
+        assert!(dead, "grandchild {pid} survived the group kill");
     }
 
     #[test]
     fn run_kills_on_output_cap() {
         let got = run(sh("/usr/bin/yes"), b"", Duration::from_secs(10), 1024);
         assert_eq!(got.unwrap_err(), ChildError::OutputTooLarge);
+    }
+
+    /// Polls until `pid` is gone, for up to two seconds.
+    fn gone(pid: libc::pid_t) -> bool {
+        for _ in 0..100 {
+            // SAFETY: signal 0 only probes for existence.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// #3: a grandchild that leaves the group with setsid and keeps stdout open must not
+    /// hold the call past its time limit.
+    #[test]
+    fn run_does_not_wait_for_setsid_grandchild() {
+        let dir = std::env::temp_dir().join(format!("agentdog-setsid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("gc.pid");
+        let script = format!(
+            "/usr/bin/perl -e 'use POSIX; POSIX::setsid(); open(F, \">{}\"); print F $$; close F; exec \"/bin/sleep\", \"30\"' &\nsleep 0.3; echo early; exit 0",
+            pidfile.display()
+        );
+        let start = Instant::now();
+        let got = run(sh(&script), b"", Duration::from_secs(2), 64);
+        let took = start.elapsed();
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the test's own escaped grandchild.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.unwrap_err(), ChildError::Timeout);
+        assert!(took < Duration::from_secs(5), "waited {took:?}");
+    }
+
+    /// #3: a `false` from the line callback kills the group before the child's next line.
+    #[test]
+    fn run_lines_stops_and_kills_on_callback() {
+        let dir = std::env::temp_dir().join(format!("agentdog-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("after");
+        let script = format!(
+            "echo one; echo stop; sleep 1; touch {}; echo late",
+            marker.display()
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let cb: LineFn = Box::new(move |l| {
+            let l = String::from_utf8_lossy(l).into_owned();
+            let go = l != "stop";
+            log.lock().unwrap().push(l);
+            go
+        });
+        let got = run_lines(sh(&script), b"", Duration::from_secs(10), 1024, cb);
+        assert_eq!(got.unwrap_err(), ChildError::Stopped);
+        thread::sleep(Duration::from_millis(1500));
+        let after = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!after, "child ran on after the stop");
+        assert_eq!(*seen.lock().unwrap(), vec!["one", "stop"]);
+        let done = run_lines(
+            sh("printf 'a\\nb'"),
+            b"",
+            Duration::from_secs(5),
+            64,
+            Box::new(|_| true),
+        )
+        .unwrap();
+        assert!(done.stdout.is_empty() && done.code == Some(0));
     }
 
     #[test]

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::config::{AWS_CHAIN_UNSUPPORTED, Provider};
 use super::incident::{Explanation, Incident};
+use super::policy::{Check, State};
 use super::{Failure, Transport};
 use crate::inventory::printable;
 
@@ -17,6 +18,8 @@ pub struct Receipt {
     pub model: Option<String>,
     pub transport: Option<Transport>,
     pub latency_ms: Option<u128>,
+    /// Claude Code managed-policy pre-flight; `None` when it did not run. See #3.
+    pub managed_policy: Option<Vec<Check>>,
     pub outcome: Result<Option<Explanation>, Failure>,
 }
 
@@ -36,6 +39,7 @@ impl Receipt {
             model: None,
             transport: None,
             latency_ms: None,
+            managed_policy: None,
             outcome: Ok(None),
         }
     }
@@ -78,6 +82,11 @@ impl Receipt {
             "auth": self.auth(),
             "limits": self.limits(),
             "latency_ms": self.latency_ms,
+            "managed_policy": self.managed_policy.as_ref().map(|c| c.iter().map(|c| json!({
+                "path": c.path,
+                "state": c.state_str(),
+                "reason": match &c.state { State::Blocking(why) => Some(why.as_str()), _ => None },
+            })).collect::<Vec<_>>()),
             "explanation": explanation,
             "error": error,
             "incident": {
@@ -118,6 +127,9 @@ impl Receipt {
         );
         if let Some(a) = self.auth() {
             out += &format!("auth       {a}; {}\n", self.limits().join("; "));
+        }
+        for c in self.managed_policy.iter().flatten() {
+            out += &format!("policy     {} {}\n", p(&c.path), c.state_str());
         }
         if let Some(t) = &self.transport {
             out += &format!("transport  {} ({})\n", p(&t.path), p(&t.version));

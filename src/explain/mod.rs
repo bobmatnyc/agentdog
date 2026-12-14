@@ -14,8 +14,10 @@ mod claude;
 mod config;
 mod http;
 mod incident;
+mod policy;
 mod prompt;
 mod receipt;
+mod stream;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -108,6 +110,10 @@ pub trait Host {
     fn env(&self, name: &str) -> Option<String>;
     /// Reads a macOS Keychain generic password by service name.
     fn keychain(&self, service: &str) -> Result<String, String>;
+    /// Claude Code managed-policy paths for the pre-flight; a seam for tests. See #3.
+    fn managed_policy(&self) -> Vec<policy::PolicyFile> {
+        policy::system_files(self.env("USER").as_deref())
+    }
 }
 
 /// The real host: process environment and `/usr/bin/security`.
@@ -174,6 +180,8 @@ pub struct Transport {
 pub struct Call {
     pub model: Option<String>,
     pub transport: Option<Transport>,
+    /// Claude Code managed-policy pre-flight rows; `None` for other providers.
+    pub policy: Option<Vec<policy::Check>>,
     pub result: Result<Explanation, Failure>,
 }
 
@@ -269,6 +277,7 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
         Ok(call) => {
             receipt.model = call.model.or(receipt.model);
             receipt.transport = call.transport;
+            receipt.managed_policy = call.policy;
             receipt.outcome = call.result.map(Some);
         }
         Err(f) => receipt.outcome = Err(f),

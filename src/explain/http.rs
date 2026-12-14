@@ -216,6 +216,8 @@ fn send(cfg: &Config, curl: &Path, url: &str, body: &str, secret: &str) -> Resul
     );
     let mut cmd = Command::new(curl);
     cmd.args(["--disable", "--config", "-", "--silent", "--show-error"])
+        // See #3: no `{}`/`[]` URL globbing of a configured endpoint.
+        .arg("--globoff")
         .args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"])
         .args(["--max-time", &cfg.timeout_s.to_string()])
         .args(["--max-filesize", &RESPONSE_MAX.to_string()])
@@ -228,6 +230,7 @@ fn send(cfg: &Config, curl: &Path, url: &str, body: &str, secret: &str) -> Resul
             ChildError::OutputTooLarge => {
                 Failure::new(Kind::InvalidResponse, "response larger than 1 MiB")
             }
+            ChildError::Stopped => Failure::new(Kind::ProviderError, "curl stopped"),
             ChildError::Spawn(k) => Failure::new(
                 Kind::TransportUnavailable,
                 format!("curl did not start: {k}"),
@@ -270,6 +273,7 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
     let mut call = Call {
         model: Some(model.clone()),
         transport: None,
+        policy: None,
         result: Err(Failure::new(Kind::ProviderError, "not attempted")),
     };
     let curl = match discover_curl(cfg.curl_path.as_deref(), &SYSTEM_CURL) {
