@@ -1,18 +1,15 @@
 <section class="install-intro"><p class="kicker">INSTALL AGENTDOG</p>
-<h1>Start on your laptop.</h1><p>Download the CLI, verify it, and run your first local health check.</p>
-<a class="button" href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-macOS-universal.dmg">Download 0.8.0 for Mac ↓</a>
-<p>The download includes optional Bedrock Ergo support. For an entirely local installation, choose the <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-local-macOS-universal.dmg">local-only edition</a> and its <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-local-macOS-universal.dmg.sha256">matching checksum</a>.</p>
+<h1>Start on your laptop.</h1><p>Download AgentDog and open it from Finder to see your laptop’s health.</p>
+<a class="button" href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-macOS-universal-app.dmg">Download 0.8.0 for Mac ↓</a>
+<p>The download includes optional Bedrock Ergo support. For an entirely local installation, choose the <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-local-macOS-universal-app.dmg">local-only edition</a> and its <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-local-macOS-universal-app.dmg.sha256">matching checksum</a>.</p>
 <p>Apple silicon and Intel · Developer ID signed · Apple notarized. On a managed Mac, follow your IT installation policy.</p></section>
-<details class="install-panel" open><summary>Install the macOS preview</summary>
-<p>Save the disk image and <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-macOS-universal.dmg.sha256">checksum file</a> together. In Terminal, open that folder and run:</p>
-<pre><code>shasum -a 256 -c AgentDog-macOS-universal.dmg.sha256</code></pre>
-<p>For the local-only edition, use <code>shasum -a 256 -c AgentDog-local-macOS-universal.dmg.sha256</code>. After the checksum shows OK, double-click the disk image to mount it. In Terminal, run:</p>
-<pre><code>mkdir -p "$HOME/.local/bin"
-install -m 755 "/Volumes/AgentDog 0.8.0/agentdog" "$HOME/.local/bin/agentdog"
-"$HOME/.local/bin/agentdog" version
-"$HOME/.local/bin/agentdog" health --text
-"$HOME/.local/bin/agentdog" inventory</code></pre>
-<p>Health and inventory work offline. For Linux, <a href="https://github.com/bobmatnyc/agentdog#build-from-source">build the CLI from source</a>.</p></details>
+<section class="install-panel"><h2>Open AgentDog on your Mac</h2>
+<ol><li>Double-click the downloaded disk image.</li><li>Drag <strong>AgentDog.app</strong> onto <strong>Applications</strong> in the disk image window.</li><li>Open <strong>AgentDog</strong> from Applications. Its Laptop health window displays the first reading. Choose Refresh to read it again.</li></ol>
+<details><summary>Verify the download</summary><p>Save the matching checksum next to the disk image. For the <a href="https://github.com/bobmatnyc/agentdog/releases/download/v0.8.0/AgentDog-macOS-universal-app.dmg.sha256">Bedrock edition</a>, run <code>shasum -a 256 -c AgentDog-macOS-universal-app.dmg.sha256</code>. For the local-only edition, use <code>shasum -a 256 -c AgentDog-local-macOS-universal-app.dmg.sha256</code>.</p></details>
+<details><summary>Use the command line</summary><p>The app includes the 0.8.0 CLI. After copying the app to Applications, run:</p>
+<pre><code>"/Applications/AgentDog.app/Contents/Helpers/agentdog" version
+"/Applications/AgentDog.app/Contents/Helpers/agentdog" inventory</code></pre></details>
+<p>Health and inventory work offline. For Linux, <a href="https://github.com/bobmatnyc/agentdog#build-from-source">build the CLI from source</a>.</p></section>
 <section class="install-panel" id="walkthrough"><p class="kicker">INTERACTIVE PREVIEW</p>
 <h2>Try first-run setup</h2><p>This simulation uses sample data. It cannot inspect your laptop or grant access. The downloadable CLI above supports health and inventory today.</p>
 <label>Sample laptop <select id="scenario"><option value="both">Claude Code and Codex configured</option><option value="cc">Claude Code configured</option><option value="cx">Codex configured</option><option value="none">Neither configured</option></select></label>
