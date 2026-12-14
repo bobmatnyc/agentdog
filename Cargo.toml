@@ -1,0 +1,17 @@
+[package]
+name = "agentdog"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Performance, security and maintenance monitor for macOS and Linux"
+repository = "https://github.com/bobmatnyc/agentdog"
+publish = false
+build = "build.rs"
+
+[dependencies]
+libc = "0.2.155"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
