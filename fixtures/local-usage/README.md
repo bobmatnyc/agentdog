@@ -9,7 +9,7 @@ Place `claude.jsonl` under the test user's `.claude/projects/fixture/` directory
 | Model | fixture-model |
 | Reported input tokens | 24 |
 | Reported output tokens | 8 |
-| Additional activity on the second scan | 0 |
+| Snapshot totals on the second scan | 1 prompt, 2 requests, 24 input and 8 output tokens |
 
 A tool result has the user role in this format. Counting all user-role messages would incorrectly report two human prompts. The three private canaries belong only in the synthetic input. Inspect the report and any persisted AgentDog state for accidental copies.
 
