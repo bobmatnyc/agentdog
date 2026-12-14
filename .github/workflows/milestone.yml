@@ -22,10 +22,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -o pipefail
           [[ "$MILESTONE" =~ ^[1-9][0-9]*$ ]]
           mkdir provenance
           gh api "repos/$GITHUB_REPOSITORY/milestones/$MILESTONE" --jq '{number,title,state,description,html_url,closed_at}' > provenance/milestone.json
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?milestone=$MILESTONE&state=all&per_page=100" --jq '[.[][] | select(has("pull_request") | not) | {number,title,state,html_url}]' > provenance/issues.json
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?milestone=$MILESTONE&state=all&per_page=100" | jq '[.[][] | select(has("pull_request") | not) | {number,title,state,html_url}]' > provenance/issues.json
           jq -r '.[][2]' website/pages.json | while read -r file; do cp --parents "$file" provenance/; done
           echo "$GITHUB_SHA" > provenance/commit.txt
           tar -czf milestone-record.tar.gz -C provenance .
@@ -45,6 +46,7 @@ jobs:
       - run: cargo build --release --locked
       - name: Smoke-test and package native executable
         run: |
+          set -o pipefail
           target/release/agentdog version
           archive="agentdog-$(uname -s)-$(uname -m).tar.gz"
           tar -czf "$archive" -C target/release agentdog
