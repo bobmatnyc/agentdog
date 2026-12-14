@@ -14,7 +14,7 @@ const nav = '<a href="/docs/">Docs</a><a href="/roadmap/">Roadmap</a><a href="/r
 async function page(route, title, body) {
   const dir = path.join(output, route);
   await mkdir(dir, {recursive:true});
-  await writeFile(path.join(dir, 'index.html'), `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Investigate prompt injection, exposed API keys, and unexpected AI provider usage on macOS and Linux."><title>${esc(title)} · Agentdog</title><meta name="color-scheme" content="light dark"><script>${theme}</script><link rel="icon" type="image/png" href="/assets/agentdog-icon.png"><link rel="stylesheet" href="/style.css"></head><body><header><a href="/" aria-label="Agentdog home"><img src="/assets/agentdog-icon.png" width="44" height="44" alt=""> AgentDog</a><nav>${nav}<label class="appearance" hidden><select id="theme" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label></nav></header><main>${body}</main><footer>Agentdog <a href="${repo}">GitHub ↗</a></footer></body></html>`);
+  await writeFile(path.join(dir, 'index.html'), `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Investigate prompt injection, exposed API keys, and unexpected AI provider usage on macOS and Linux."><title>${esc(title)} · Agentdog</title><meta name="color-scheme" content="light dark"><script>${theme}</script><link rel="icon" type="image/png" href="/assets/ad-icon.png"><link rel="stylesheet" href="/style.css"></head><body><header><a href="/" aria-label="Agentdog home"><img src="/assets/ad-icon.png" width="44" height="44" alt=""> AgentDog</a><nav>${nav}<label class="appearance" hidden><select id="theme" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label></nav></header><main>${body}</main><footer><a class="footer-brand" href="/"><img src="/assets/ad-icon.png" width="24" height="24" alt="">AgentDog</a><a href="/assets/agentdog-brand-kit.zip" download>Brand kit ↓</a><a href="${repo}">GitHub ↗</a></footer></body></html>`);
 }
 function render(source, file) {
   const md = new MarkdownIt({html:false, linkify:false});
@@ -35,7 +35,23 @@ function render(source, file) {
   return md.render(source.replace(/^<!-- incident -->$/m, ''));
 }
 const docIndex = pages.map(([slug,title]) => '<li><a href="/docs/' + slug + '/">' + esc(title) + '</a></li>').join('');
-await page('', 'Personal laptop monitor', `<section class="hero grid"><div><p class="kicker">PERSONAL LAPTOP MONITOR</p><h1>${tagline}</h1><p>A file your AI agent reads can contain hidden instructions. A stolen API key can keep running up charges after your laptop is asleep. Inspect installed skills, review incident evidence, and check provider usage.</p><a class="button" href="/docs/">Read the docs →</a> <a class="secondary" href="${repo}#build-from-source">Build from source ↗</a></div><aside class="incident"><div class="kicker">PROMPT INJECTION</div><h2>When a tool result asks for a secret</h2><p>Imagine an agent reading a support ticket that asks it to share a credential. The request is evidence of an attempted injection. Did the agent act on it? That takes a separate piece of evidence.</p><a href="/docs/ai-threats/">Investigate AI threats →</a></aside></section><section class="group"><h2>On your laptop</h2><div class="cards"><div><h3>Host health</h3><p>Read a snapshot of memory, disk, and resource pressure.</p></div><div><h3>Agent inventory</h3><p>Inspect installed skills and global agent CLIs from their manifests.</p></div><div><h3>Incident review</h3><p>Start with redacted evidence. Choose a model when you want an explanation.</p></div></div></section>`);
+await page('', 'Personal laptop monitor', `
+<section class="hero grid">
+  <div class="intro">
+    <p class="kicker">PERSONAL LAPTOP MONITOR · macOS / Linux</p>
+    <h1>${tagline}</h1>
+    <p>Investigate prompt injection, exposed API keys, and unfamiliar agent tools on your laptop. Start with local evidence. Connect a provider when you want to check usage.</p>
+    <a class="button" href="/docs/">Get started →</a><a class="secondary" href="/docs/ai-threats/">Explore AI threats ↗</a>
+  </div>
+  <figure class="mascot"><img src="/assets/agentdog-hero.webp" alt="AgentDog, a friendly shepherd wearing a teal cape with an AD shield clasp." fetchpriority="high"></figure>
+</section>
+<section class="group field-guide"><h2>Investigate an AI threat</h2><div class="cards">
+  <div><h3>Prompt injection</h3><p>Did a tool result ask for a secret? Compare what the agent read with what it actually did.</p><a href="/docs/ai-threats/">Read the threat guide →</a></div>
+  <div><h3>Key theft</h3><p>Unexpected API usage can continue after your laptop sleeps. Check the provider’s figures alongside local evidence.</p><a href="/docs/ai-threats/#check-for-unexpected-key-usage">Check key usage →</a></div>
+  <div><h3>Changed skills</h3><p>Find new or modified skill manifests by comparing installed agent tools with a saved baseline.</p><a href="/docs/inventory/">Inspect installed tools →</a></div>
+</div></section>
+<section class="local"><div><h2>Start on your laptop</h2><p>Health, inventory, and incident evidence work locally, even without a cloud account.</p></div><pre><code>agentdog health --text
+agentdog inventory</code></pre></section>`);
 await page('docs','Documentation', '<p class="kicker">DOCUMENTATION</p><h1>Operator guide</h1><p>Agentdog is a standalone personal laptop monitor for macOS and Linux. Health checks, skill inventory, and incident evidence work locally without cloud credentials or cloud CLIs. Build the CLI, then run a health check.</p><pre><code>cargo build --release --locked\n./target/release/agentdog health --text</code></pre><p><a href="' + repo + '#build-from-source">Build prerequisites ↗</a></p><ul class="directory">' + docIndex + '</ul>');
 for (const [slug,title,file] of pages) {
   if (!/^[a-z0-9-]+$/.test(slug) || !file.startsWith('docs/') || file.includes('..') || !file.endsWith('.md')) throw new Error('Invalid public page: ' + file);
