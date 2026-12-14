@@ -1,0 +1,79 @@
+name: Milestone build
+on:
+  milestone:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      milestone:
+        description: Milestone number for a preview artifact
+        required: true
+        type: number
+permissions:
+  contents: read
+  issues: read
+env:
+  MILESTONE: ${{ github.event.milestone.number || inputs.milestone }}
+jobs:
+  provenance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Capture requirements, specifications and milestone issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$MILESTONE" =~ ^[1-9][0-9]*$ ]]
+          mkdir provenance
+          gh api "repos/$GITHUB_REPOSITORY/milestones/$MILESTONE" --jq '{number,title,state,description,html_url,closed_at}' > provenance/milestone.json
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?milestone=$MILESTONE&state=all&per_page=100" --jq '[.[][] | select(has("pull_request") | not) | {number,title,state,html_url}]' > provenance/issues.json
+          jq -r '.[][2]' website/pages.json | while read -r file; do cp --parents "$file" provenance/; done
+          echo "$GITHUB_SHA" > provenance/commit.txt
+          tar -czf milestone-record.tar.gz -C provenance .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: milestone-record
+          path: milestone-record.tar.gz
+  build:
+    needs: provenance
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Smoke-test and package native executable
+        run: |
+          target/release/agentdog version
+          archive="agentdog-$(uname -s)-$(uname -m).tar.gz"
+          tar -czf "$archive" -C target/release agentdog
+          mkdir smoke
+          tar -xzf "$archive" -C smoke
+          smoke/agentdog explain --incident fixtures/incidents/build-oom.json --json | jq -e '.status == "off"'
+          shasum -a 256 "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.os }}
+          path: agentdog-*.tar.gz*
+  release:
+    if: github.event_name == 'milestone'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish milestone preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="milestone-$MILESTONE-$GITHUB_RUN_ID"
+          if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title "Milestone $MILESTONE preview" --notes "Native preview binaries and checksums from commit $GITHUB_SHA. The milestone record includes the requirements, specifications and issue states captured during the build."
+          fi
+          gh release upload "$tag" assets/* -R "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false

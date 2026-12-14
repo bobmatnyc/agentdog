@@ -1,4 +1,45 @@
-import {mkdir,writeFile,copyFile} from 'node:fs/promises';
-await mkdir('dist',{recursive:true});
-await writeFile('dist/index.html', `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agentdog · Personal laptop monitor</title><link rel="stylesheet" href="/style.css"></head><body><header><a href="/">◈ Agentdog</a><a href="https://github.com/bobmatnyc/agentdog">GitHub ↗</a></header><main><section class="hero"><p class="kicker">PERSONAL LAPTOP MONITOR</p><h1>AI Hacking Threats Are Real.  Who Is Watching Your Back?</h1><p>Inspect host health, inventory installed agent skills, and investigate incidents on your Mac or Linux laptop.</p><a class="button" href="https://github.com/bobmatnyc/agentdog#build-from-source">Build from source ↗</a></section></main></body></html>`);
-await copyFile('style.css','dist/style.css');
+import {cp, mkdir, readFile, writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import MarkdownIt from 'markdown-it';
+import GithubSlugger from 'github-slugger';
+import {esc, repo, roadmap} from './lib/roadmap.js';
+
+const pages = JSON.parse(await readFile('pages.json', 'utf8'));
+const output = 'dist';
+const repository = path.resolve('..');
+const byFile = new Map(pages.map(([slug,, file]) => [file, '/docs/' + slug + '/']));
+const tagline = 'AI Hacking Threats Are Real.  Who Is Watching Your Back?';
+const nav = '<a href="/docs/">Docs</a><a href="/roadmap/">Roadmap</a><a href="/roadmap/#builds">Builds</a>';
+async function page(route, title, body) {
+  const dir = path.join(output, route);
+  await mkdir(dir, {recursive:true});
+  await writeFile(path.join(dir, 'index.html'), `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Agentdog monitors host health and inventories AI agent tools on personal macOS and Linux laptops."><title>${esc(title)} · Agentdog</title><link rel="stylesheet" href="/style.css"></head><body><header><a href="/" aria-label="Agentdog home"><b aria-hidden="true">◈</b> Agentdog</a><nav>${nav}</nav></header><main>${body}</main><footer>Agentdog <a href="${repo}">GitHub ↗</a></footer></body></html>`);
+}
+function render(source, file) {
+  const md = new MarkdownIt({html:false, linkify:false});
+  const ids = new GithubSlugger();
+  md.renderer.rules.heading_open = (tokens,i,opts,env,self) => {
+    tokens[i].attrSet('id', ids.slug(tokens[i+1].content));
+    return self.renderToken(tokens,i,opts);
+  };
+  md.renderer.rules.link_open = (tokens,i,opts,env,self) => {
+    const url = tokens[i].attrGet('href');
+    if (url && !/^(?:[a-z]+:|#|\/)/i.test(url)) {
+      const [name, hash] = url.split('#');
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), name));
+      tokens[i].attrSet('href', (byFile.get(target) ?? repo + '/blob/main/' + target) + (hash ? '#' + hash : ''));
+    }
+    return self.renderToken(tokens,i,opts);
+  };
+  return md.render(source);
+}
+const docIndex = pages.map(([slug,title]) => '<li><a href="/docs/' + slug + '/">' + esc(title) + '</a></li>').join('');
+await page('', 'Personal laptop monitor', `<section class="hero grid"><div><p class="kicker">PERSONAL LAPTOP MONITOR</p><h1>${tagline}</h1><p>See what’s running on your laptop, which agent tools are installed, and what the evidence says when a job fails.</p><a class="button" href="/docs/">Read the docs →</a> <a class="secondary" href="${repo}#build-from-source">Build from source ↗</a></div><aside class="incident"><div class="kicker">SYNTHETIC INCIDENT</div><h2>A build ran out of memory.</h2><div class="meter"><span></span></div><p><strong>8 GiB</strong> build memory limit</p><p><strong>41 GiB</strong> still available on the host</p><hr><p>The kernel stopped a compiler process inside the build’s memory group.</p><a href="${repo}/blob/main/fixtures/incidents/build-oom.json">Inspect the evidence ↗</a></aside></section><section class="group"><h2>On your laptop</h2><div class="cards"><div><h3>Host health</h3><p>Read a snapshot of memory, disk, and resource pressure.</p></div><div><h3>Agent inventory</h3><p>Inspect installed skills and global agent CLIs from their manifests.</p></div><div><h3>Incident review</h3><p>Start with redacted evidence. Choose a model when you want an explanation.</p></div></div></section>`);
+await page('docs','Documentation', '<p class="kicker">DOCUMENTATION</p><h1>Operator guide</h1><p>Start with a local health check on macOS or Linux.</p><pre><code>cargo build --release --locked\n./target/release/agentdog health --text</code></pre><p><a href="' + repo + '#build-from-source">Build prerequisites ↗</a></p><ul class="directory">' + docIndex + '</ul>');
+for (const [slug,title,file] of pages) {
+  if (!/^[a-z0-9-]+$/.test(slug) || !file.startsWith('docs/') || file.includes('..') || !file.endsWith('.md')) throw new Error('Invalid public page: ' + file);
+  const source = await readFile(path.join(repository,file),'utf8');
+  await page('docs/'+slug, title, '<article><a href="/docs/">← Documentation</a>' + render(source,file) + '<p><a href="' + repo + '/blob/main/' + file + '">View source ↗</a></p></article>');
+}
+await page('roadmap','Roadmap and builds','<p class="kicker">DEVELOPMENT</p><h1>Roadmap &amp; builds</h1><p>Follow the issues behind each milestone and download its preview build when available.</p><div id="roadmap">' + await roadmap() + '</div><script src="/roadmap-refresh.js" defer></script>');
+await Promise.all(['style.css','roadmap-refresh.js'].map(file => cp(file,path.join(output,file))));
