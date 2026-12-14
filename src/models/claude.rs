@@ -293,6 +293,11 @@ fn record(line: &[u8], out: &mut Scan, seen: &mut Seen, pending: &mut Pending) {
     if !contains(line, b"\"user\"") && !contains(line, b"\"assistant\"") {
         return;
     }
+    // #32: a tool result is most of a transcript's bytes and never a prompt or request.
+    // Inside a JSON string a quote is escaped, so this unescaped key is a real key.
+    if contains(line, b"\"toolUseResult\":") {
+        return;
+    }
     let Ok(v) = serde_json::from_slice::<Value>(line) else {
         out.malformed += 1;
         return;
@@ -526,6 +531,18 @@ mod tests {
         let row = &out.rows[&Some("m".to_string())];
         assert_eq!((row.requests, row.without_usage), (1, 1));
         assert_eq!(out.malformed, 1);
+    }
+
+    /// #32: a tool-result line is skipped before parsing, so even a broken one is not
+    /// counted as malformed; a prompt that quotes the key is still a prompt.
+    #[test]
+    fn tool_result_lines_skip_parsing() {
+        let out = run(&[
+            r#"{"type":"user","toolUseResult":{"x":1},"message":{"role":"user","content":[{"type":"tool_result"#,
+            &user("p1", r#""see \"toolUseResult\": in docs""#),
+        ]);
+        assert_eq!(out.malformed, 0);
+        assert_eq!(out.rows[&None].prompts, 1);
     }
 
     /// A prompt no request answered lands in the `None` row.
