@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -26,11 +27,15 @@ pub const OLLAMA_PORT: u16 = 11434;
 pub const LLAMA_SERVER_PORT: u16 = 8080;
 /// Longest model name kept, in characters.
 const MAX_NAME: usize = 200;
+/// Default window: transcripts modified in the last this many days.
+pub const WINDOW_DAYS: u64 = 7;
 
 /// Parsed `models` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub text: bool,
+    /// Read all history instead of the last `WINDOW_DAYS` days.
+    pub all: bool,
     pub claude_projects: Option<PathBuf>,
     /// Bin roots for client discovery; empty means the inventory defaults.
     pub bin_roots: Vec<PathBuf>,
@@ -42,6 +47,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             text: false,
+            all: false,
             claude_projects: None,
             bin_roots: Vec::new(),
             ollama_port: OLLAMA_PORT,
@@ -59,6 +65,7 @@ pub fn parse(args: &[String]) -> Result<Options, ()> {
         match flag.as_str() {
             "--json" => o.text = false,
             "--text" => o.text = true,
+            "--all" => o.all = true,
             "--claude-projects" if o.claude_projects.is_none() => {
                 o.claude_projects = Some(absolute(value(it.next())?));
             }
@@ -159,6 +166,7 @@ fn clients(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Clients {
 /// Everything one run found.
 #[derive(Debug)]
 pub struct Report {
+    all: bool,
     claude: claude::Scan,
     runtimes: Vec<probe::Runtime>,
     clients: Clients,
@@ -166,8 +174,14 @@ pub struct Report {
 
 /// Runs every source once. Never fails: an absent or unreadable source is reported.
 pub fn run(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Report {
-    let claude = claude::scan(&claude_dirs(opts, env));
+    let since = (!opts.all).then(|| {
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(WINDOW_DAYS * 86_400))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    });
+    let claude = claude::scan(&claude_dirs(opts, env), since);
     Report {
+        all: opts.all,
         claude,
         runtimes: vec![
             probe::ollama(opts.ollama_port),
@@ -198,6 +212,7 @@ impl Report {
                     "oversize_lines": d.oversize,
                     "unreadable_files": d.unreadable,
                     "truncated": d.truncated,
+                    "files_outside_window": d.outside_window,
                 })
             })
             .collect();
@@ -270,9 +285,19 @@ impl Report {
         out
     }
 
+    /// The window in effect: `7d` (files modified in the last 7 days) or `all`.
+    fn window(&self) -> String {
+        if self.all {
+            "all".into()
+        } else {
+            format!("{WINDOW_DAYS}d")
+        }
+    }
+
     fn value(&self) -> Value {
         json!({
             "schema": "agentdog.models/v1",
+            "window": self.window(),
             "sources": self.sources(),
             "models": self.models(),
         })
@@ -292,13 +317,21 @@ impl Report {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         };
-        let mut s = String::from("SOURCE              STATUS        DETAIL\n");
+        let mut s = if self.all {
+            String::from("WINDOW  all history\n\n")
+        } else {
+            format!(
+                "WINDOW  transcripts modified in the last {WINDOW_DAYS} days (--all for all history)\n\n"
+            )
+        };
+        s.push_str("SOURCE              STATUS        DETAIL\n");
         for src in self.sources() {
             let detail = match src["source"].as_str() {
                 Some("claude-code") if src.get("path").is_some() => format!(
-                    "{}: {} files, {} malformed lines, {} oversize lines, {} unreadable files{}",
+                    "{}: {} files, {} outside window, {} malformed lines, {} oversize lines, {} unreadable files{}",
                     cell(&src["path"]),
                     src["files"],
+                    src["files_outside_window"],
                     src["malformed_lines"],
                     src["oversize_lines"],
                     src["unreadable_files"],
@@ -368,6 +401,7 @@ mod tests {
     fn parse_models_options() {
         let o = parse(&words(&[
             "--text",
+            "--all",
             "--claude-projects",
             "/p",
             "--bin-root",
@@ -380,7 +414,7 @@ mod tests {
             "5678",
         ]))
         .unwrap();
-        assert!(o.text);
+        assert!(o.text && o.all);
         assert_eq!(o.claude_projects, Some(PathBuf::from("/p")));
         assert_eq!(
             o.bin_roots,

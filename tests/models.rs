@@ -538,3 +538,38 @@ fn reads_config_dir_and_home_dir_once_each() {
         .collect();
     assert_eq!(dirs, [t.path("home/.claude/projects")]);
 }
+
+/// #32 ruling 6: by default only transcripts modified in the last 7 days are read; an
+/// older one is skipped and counted, and `--all` reads it. The window is in the output.
+#[test]
+fn default_window_skips_old_transcripts() {
+    let t = Tmp::new("window").with_fixture();
+    let old = std::fs::File::options()
+        .write(true)
+        .open(t.0.join("projects/fixture/claude.jsonl"))
+        .unwrap();
+    old.set_modified(SystemTime::now() - Duration::from_secs(8 * 86_400))
+        .unwrap();
+    drop(old);
+    let (code, out, _) = models(&t, dead_port(), dead_port(), &[]);
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(v["window"], "7d");
+    let src = source(&v, "claude-code");
+    assert_eq!(
+        (src["files"].as_u64(), src["files_outside_window"].as_u64()),
+        (Some(0), Some(1))
+    );
+    assert!(rows(&v, "claude-code").is_empty());
+    let (_, text, _) = models(&t, dead_port(), dead_port(), &["--text"]);
+    assert!(
+        text.starts_with("WINDOW  transcripts modified in the last 7 days"),
+        "{text}"
+    );
+
+    let (_, out, _) = models(&t, dead_port(), dead_port(), &["--all"]);
+    let v = json(&out);
+    assert_eq!(v["window"], "all");
+    assert_eq!(source(&v, "claude-code")["files"], 1);
+    assert_eq!(rows(&v, "claude-code")[0]["requests"], 2);
+}

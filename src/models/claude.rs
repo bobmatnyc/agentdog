@@ -15,6 +15,7 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::Value;
 
@@ -81,6 +82,8 @@ pub struct Dir {
     pub oversize: u64,
     pub unreadable: u64,
     pub truncated: bool,
+    /// Transcripts skipped because they were last modified before the window.
+    pub outside_window: u64,
 }
 
 /// The outcome of one scan over every projects directory.
@@ -155,19 +158,20 @@ fn hash_of(parts: &[Option<&str>]) -> u64 {
 }
 
 /// Reads every transcript under each of `dirs`, de-duplicating requests and prompts
-/// across them. A missing directory is `absent`, not an error.
-pub fn scan(dirs: &[PathBuf]) -> Scan {
+/// across them. With `since`, a file last modified before it is skipped and counted.
+/// A missing directory is `absent`, not an error.
+pub fn scan(dirs: &[PathBuf], since: Option<SystemTime>) -> Scan {
     let mut out = Scan::default();
     let mut seen = Seen::default();
     for dir in dirs {
-        let d = scan_dir(dir, &mut out.rows, &mut seen);
+        let d = scan_dir(dir, since, &mut out.rows, &mut seen);
         out.dirs.push(d);
     }
     finish(&mut out.rows, seen);
     out
 }
 
-fn scan_dir(dir: &Path, rows: &mut Rows, seen: &mut Seen) -> Dir {
+fn scan_dir(dir: &Path, since: Option<SystemTime>, rows: &mut Rows, seen: &mut Seen) -> Dir {
     let mut out = Dir {
         path: dir.to_path_buf(),
         ..Dir::default()
@@ -188,7 +192,7 @@ fn scan_dir(dir: &Path, rows: &mut Rows, seen: &mut Seen) -> Dir {
             return out;
         }
     }
-    if walk(dir, 0, &mut files, &mut out).is_err() {
+    if walk(dir, 0, since, &mut files, &mut out).is_err() {
         out.status = "unreadable";
         return out;
     }
@@ -210,7 +214,13 @@ fn scan_dir(dir: &Path, rows: &mut Rows, seen: &mut Seen) -> Dir {
 
 /// Collects `*.jsonl` regular files; links are never followed. `Err` only for `dir`
 /// itself at depth 0; a deeper unreadable directory is counted.
-fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, out: &mut Dir) -> Result<(), ()> {
+fn walk(
+    dir: &Path,
+    depth: usize,
+    since: Option<SystemTime>,
+    files: &mut Vec<PathBuf>,
+    out: &mut Dir,
+) -> Result<(), ()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) if depth > 0 => {
@@ -223,11 +233,25 @@ fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, out: &mut Dir) -> Re
         let Ok(ft) = entry.file_type() else { continue };
         let path = entry.path();
         if ft.is_dir() && depth < MAX_DEPTH {
-            walk(&path, depth + 1, files, out)?;
+            walk(&path, depth + 1, since, files, out)?;
         } else if ft.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
             if files.len() >= MAX_FILES {
                 out.truncated = true;
                 return Ok(());
+            }
+            // #32: stateless window; an older transcript is skipped unread.
+            if let Some(since) = since {
+                match entry.metadata().and_then(|m| m.modified()) {
+                    Ok(t) if t < since => {
+                        out.outside_window += 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        out.unreadable += 1;
+                        continue;
+                    }
+                }
             }
             files.push(path);
         }

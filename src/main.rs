@@ -31,12 +31,12 @@ Commands:
                             List installed agent skills, global npm packages and
                             agent CLI launchers (JSON by default); nothing found
                             is ever run
-  models [--json | --text] [--claude-projects DIR] [--bin-root DIR]...
+  models [--json | --text] [--all] [--claude-projects DIR] [--bin-root DIR]...
          [--ollama-port PORT] [--llama-server-port PORT]
                             List models used on this machine from Claude Code
-                            logs and loopback Ollama and llama-server (JSON by
-                            default); an unknown count is never 0; see
-                            docs/agent/models.md
+                            logs (last 7 days; --all for all history) and
+                            loopback Ollama and llama-server (JSON by default);
+                            an unknown count is never 0; see docs/agent/models.md
 ";
 
 #[cfg(feature = "hosted-explain")]
