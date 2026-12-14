@@ -105,7 +105,8 @@ impl Ids {
     /// Test: `clean_removes_account_and_project_ids`, `gcloud_account_email_is_redacted`,
     /// `project_number_in_error_body_is_redacted` (tests/account.rs).
     pub fn clean(&self, text: &str) -> String {
-        let mut s = text.to_string();
+        // #26: cap first, so a multi-MiB error body costs at most 4 KiB of work.
+        let mut s = cap(text);
         // #26: gcloud echoes the account in credential errors.
         if let Some(a) = self.account.as_deref().filter(|a| !a.is_empty()) {
             s = s.replace(a, "[REDACTED:account]");
@@ -116,6 +117,29 @@ impl Ids {
         }
         scrub(&mask_account_ids(&s), self.secret.as_deref())
     }
+}
+
+/// Most bytes of CLI text kept for cleaning; the receipt keeps 300 of them.
+const CLEAN_MAX: usize = 4096;
+
+/// The first `CLEAN_MAX` bytes of `text`, cut on a char boundary, with a marker when cut.
+///
+/// Test: `clean_is_linear_on_a_megabyte`.
+fn cap(text: &str) -> String {
+    if text.len() <= CLEAN_MAX {
+        return text.to_string();
+    }
+    let mut cut = CLEAN_MAX;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\u{2026}[truncated]", &text[..cut])
+}
+
+/// True when `out` ends with `suffix`, ASCII case-insensitively; no allocation.
+fn ends_with_ci(out: &str, suffix: &[u8]) -> bool {
+    let b = out.as_bytes();
+    b.len() >= suffix.len() && b[b.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 /// Replaces every `local@domain.tld` address with `[REDACTED:email]`. See #26.
@@ -151,12 +175,15 @@ fn mask_emails(s: &str) -> String {
 fn mask_account_ids(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut digits = String::new();
+    // #26: linear: the look-behind reads a fixed-size tail, only when digits are pending.
     let flush = |digits: &mut String, out: &mut String| {
-        let lower = out.to_ascii_lowercase();
-        let after_project = lower.ends_with("project ") || lower.ends_with("projects/");
+        if digits.is_empty() {
+            return;
+        }
+        let after_project = ends_with_ci(out, b"project ") || ends_with_ci(out, b"projects/");
         if digits.len() == 12 {
             out.push_str("[REDACTED:account_id]");
-        } else if digits.len() >= 10 || (after_project && !digits.is_empty()) {
+        } else if digits.len() >= 10 || after_project {
             out.push_str("[REDACTED:id]");
         } else {
             out.push_str(digits);
@@ -423,6 +450,40 @@ mod tests {
             mask_emails("a@b, x@@y, @z.com, me@host.io."),
             "a@b, x@@y, @z.com, [REDACTED:email]."
         );
+    }
+
+    /// #26: one MiB of digits and `projects/` runs cleans in well under a second, and
+    /// the masking pass alone is linear on the full MiB.
+    #[test]
+    fn clean_is_linear_on_a_megabyte() {
+        let unit = "projects/1234 Project 99 id 98765432101 x ";
+        let big = unit.repeat((1 << 20) / unit.len() + 1);
+        assert!(big.len() >= 1 << 20);
+        let ids = Ids {
+            project: Some("demo-proj-alpha".into()),
+            ..Ids::default()
+        };
+        let start = std::time::Instant::now();
+        let clean = ids.clean(&big);
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "clean took {took:?}"
+        );
+        assert!(
+            clean.starts_with("projects/[REDACTED:id] Project [REDACTED:id] id [REDACTED:id]"),
+            "{clean}"
+        );
+        let start = std::time::Instant::now();
+        let masked = mask_account_ids(&big);
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "mask took {took:?}"
+        );
+        assert!(!masked.contains("1234") && !masked.contains("98765432101"));
+        let capped = cap(&"\u{e9}".repeat(3000));
+        assert!(capped.ends_with("\u{2026}[truncated]") && capped.len() <= CLEAN_MAX + 16);
     }
 
     #[test]

@@ -762,6 +762,62 @@ fn project_number_in_error_body_is_redacted() {
     }
 }
 
+/// #26: a 1.5 MiB HTTP 502 body full of digit runs and `projects/` finishes quickly,
+/// and the kept text is still redacted. Bound: the whole process within 10 s (about
+/// 0.6 s alone, 3.5 s under a parallel suite), killed at the bound so a regression
+/// cannot hang the suite. Masking time alone is bounded by `clean_is_linear_on_a_megabyte`.
+#[test]
+fn huge_error_body_is_capped_and_redacted_quickly() {
+    let t = Tmp::new("bigbody");
+    t.fakes();
+    let number = ["9876", "5432", "101"].concat();
+    let unit = format!("projects/4321 project {number} id {number} abcdef ");
+    let body = format!(
+        "projects/{} denied for project {number}; {}",
+        ["43", "21"].concat(),
+        unit.repeat((3 << 19) / unit.len() + 1)
+    );
+    assert!(body.len() >= 3 << 19);
+    t.write("inv.json", &body);
+    t.write("tok.json", "{}");
+    t.write("http.code", "502");
+    let cfg = t.vertex_config("");
+    let path = t.path();
+    let start = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentdog"))
+        .env_clear()
+        .env("PATH", &path)
+        .args(["account", "vertex", "--config", cfg.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bound = std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > bound {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("agentdog account vertex still running after {bound:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let took = start.elapsed();
+    let out = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    eprintln!("huge_error_body run took {took:?}");
+    let v = json(&out);
+    assert_eq!(v["usage"]["status"], "cli_error", "{v}");
+    let detail = v["usage"]["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("monitoring HTTP 502: projects/[REDACTED:id] denied"),
+        "{detail}"
+    );
+    assert!(
+        !out.contains(&number) && !out.contains("projects/4321"),
+        "{out}"
+    );
+    assert!(detail.len() <= 300, "{}", detail.len());
+}
+
 /// #26: bq runs only after gcloud proved the named identity; otherwise billing is skipped.
 #[test]
 fn vertex_skips_billing_when_identity_unconfirmed() {
