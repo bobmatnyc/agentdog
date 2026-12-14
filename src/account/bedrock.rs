@@ -38,7 +38,7 @@ pub fn run(ctx: &Ctx, profile: &str) -> Report {
     r.identity = Some(("aws_profile", ctx.ids.clean(profile)));
     r.limits = vec![
         "usage lists models with CloudWatch metrics in the last 14 days",
-        "cost is billed cost by UTC calendar day, from Cost Explorer; no estimate",
+        "cost is billed usage before credits, by UTC calendar day, from Cost Explorer; no estimate",
     ];
     let exe = match cli::discover("aws", ctx.cfg.aws_path.as_deref()) {
         Ok(e) => e,
@@ -85,6 +85,7 @@ pub fn run(ctx: &Ctx, profile: &str) -> Report {
             r.cost.currency = c.currency;
             r.cost.services = c.services;
             r.cost.provider_estimated = Some(c.estimated);
+            r.cost.basis = Some("before_credits");
         }
         Err(f) => r.cost.figure = Figure::fail(&f),
     }
@@ -217,6 +218,10 @@ fn cost(exe: &Exe, ids: &Ids, common: &[String], start: &str, end: &str) -> Resu
             s("UnblendedCost"),
             s("--group-by"),
             s("Type=DIMENSION,Key=SERVICE"),
+            // #26: usage line items only, so credits, refunds and tax are left out and
+            // the figure is labelled before credits.
+            s("--filter"),
+            s(r#"{"Dimensions":{"Key":"RECORD_TYPE","Values":["Usage"]}}"#),
         ];
         if let Some(t) = token.take() {
             argv.extend([s("--next-page-token"), t]);

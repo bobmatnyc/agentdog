@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::cli::{self, CURL_FETCH, Exe, Ids};
-use super::cloud::{Ctx, blank};
+use super::cloud::{Ctx, Gcp, blank};
 use super::report::{Fail, Figure, ModelRow, Report, Status};
 use crate::explain::{SYSTEM_CURL, discover_curl};
 
@@ -35,8 +35,34 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
-/// Usage and cost for `project`.
-pub fn run(ctx: &Ctx, project: &str) -> Report {
+/// Binds the named gcloud configuration and/or account to every run of `exe`, so the
+/// active gcloud config is never used. `bq` reads the same variables. See #26.
+// #26: NEEDS VERIFICATION on the first live run that `bq` honours
+// CLOUDSDK_ACTIVE_CONFIG_NAME / CLOUDSDK_CORE_ACCOUNT as gcloud does.
+fn bind(mut exe: Exe, gcp: &Gcp) -> Exe {
+    if let Some(c) = &gcp.config {
+        exe.env.push(("CLOUDSDK_ACTIVE_CONFIG_NAME", c.clone()));
+    }
+    if let Some(a) = &gcp.account {
+        exe.env.push(("CLOUDSDK_CORE_ACCOUNT", a.clone()));
+    }
+    exe
+}
+
+/// `--configuration` / `--account` flags for gcloud.
+fn identity_flags(gcp: &Gcp) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(c) = &gcp.config {
+        v.extend([s("--configuration"), c.clone()]);
+    }
+    if let Some(a) = &gcp.account {
+        v.extend([s("--account"), a.clone()]);
+    }
+    v
+}
+
+/// Usage and cost for the named project and gcloud identity.
+pub fn run(ctx: &Ctx, gcp: &Gcp) -> Report {
     let source = if ctx.cfg.vertex_billing_view.is_some() {
         "bigquery_billing_export"
     } else {
@@ -44,13 +70,18 @@ pub fn run(ctx: &Ctx, project: &str) -> Report {
     };
     let mut r = blank("vertex", ctx, source);
     let label = ctx.cfg.gcp_project_label.clone();
-    r.identity = Some(("gcp_project", label.unwrap_or_else(|| s("named"))));
+    let label = label.unwrap_or_else(|| s("named"));
+    let how = match &gcp.config {
+        Some(c) => format!("gcloud configuration {c}"),
+        None => s("named gcloud account"),
+    };
+    r.identity = Some(("gcp_project", ctx.ids.clean(&format!("{label} via {how}"))));
     r.limits = vec![
         "metric names need verification on the first live run",
         "cost is read only from a configured billing-export view; no estimate",
     ];
     let mut ids = ctx.ids.clone();
-    match usage(ctx, project, &mut ids, &mut r) {
+    match usage(ctx, gcp, &mut ids, &mut r) {
         Ok(rows) => {
             r.models = rows;
             r.settle_usage();
@@ -59,9 +90,10 @@ pub fn run(ctx: &Ctx, project: &str) -> Report {
     }
     r.cost.figure = match &ctx.cfg.vertex_billing_view {
         None => Figure::no_data(Some("no vertex_billing_view configured")),
-        Some(view) => match billed(ctx, project, view, &ids, &mut r) {
+        Some(view) => match billed(ctx, gcp, view, &ids, &mut r) {
             Ok((fig, currency)) => {
                 r.cost.currency = currency;
+                r.cost.basis = Some("before_credits");
                 fig
             }
             Err(f) => Figure::fail(&f),
@@ -70,8 +102,12 @@ pub fn run(ctx: &Ctx, project: &str) -> Report {
     r
 }
 
-fn usage(ctx: &Ctx, project: &str, ids: &mut Ids, r: &mut Report) -> Result<Vec<ModelRow>, Fail> {
-    let gcloud = cli::discover("gcloud", ctx.cfg.gcloud_path.as_deref())?;
+fn usage(ctx: &Ctx, gcp: &Gcp, ids: &mut Ids, r: &mut Report) -> Result<Vec<ModelRow>, Fail> {
+    let project = gcp.project.as_str();
+    let gcloud = bind(
+        cli::discover("gcloud", ctx.cfg.gcloud_path.as_deref())?,
+        gcp,
+    );
     r.transports.push(cli::transport(&gcloud, ids));
     let curl = match &ctx.cfg.curl_path {
         Some(p) => cli::discover("curl", Some(p))?,
@@ -79,16 +115,18 @@ fn usage(ctx: &Ctx, project: &str, ids: &mut Ids, r: &mut Report) -> Result<Vec<
             tool: "curl",
             path: discover_curl(None, &SYSTEM_CURL)
                 .map_err(|f| Fail::new(Status::TransportUnavailable, f.detail))?,
+            env: Vec::new(),
         },
     };
     r.transports.push(cli::transport(&curl, ids));
-    let argv = [
+    let mut argv = vec![
         s("auth"),
         s("print-access-token"),
         s("--project"),
         s(project),
         s("--quiet"),
     ];
+    argv.extend(identity_flags(gcp));
     let token = cli::run_ok(&gcloud, &argv, ids)?.trim().to_string();
     let token_ok = !token.is_empty()
         && token.len() <= 4096
@@ -271,12 +309,13 @@ fn add_series(
 /// Sums Vertex AI cost from the billing-export view with one read-only `bq query`.
 fn billed(
     ctx: &Ctx,
-    project: &str,
+    gcp: &Gcp,
     view: &str,
     ids: &Ids,
     r: &mut Report,
 ) -> Result<(Figure, Option<String>), Fail> {
-    let bq = cli::discover("bq", ctx.cfg.bq_path.as_deref())?;
+    let project = gcp.project.as_str();
+    let bq = bind(cli::discover("bq", ctx.cfg.bq_path.as_deref())?, gcp);
     r.transports.push(super::report::Transport {
         tool: "bq",
         path: ids.clean(&bq.path.to_string_lossy()),

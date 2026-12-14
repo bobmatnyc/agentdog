@@ -156,6 +156,8 @@ pub struct Cost {
     pub period: Option<(String, String)>,
     /// The provider marked part of the amount as not final.
     pub provider_estimated: Option<bool>,
+    /// `before_credits` when the query leaves credits out. See #26.
+    pub basis: Option<&'static str>,
 }
 
 /// One `account bedrock|vertex` result.
@@ -247,6 +249,7 @@ impl Report {
                 "services": self.cost.services,
                 "period": self.cost.period.as_ref().map(|(s, e)| json!({"start": s, "end_exclusive": e})),
                 "provider_estimated": self.cost.provider_estimated,
+                "basis": self.cost.basis,
             },
             "limits": self.limits,
         });
@@ -298,6 +301,9 @@ impl Report {
         out += &format!("cost       {}", c.figure.text());
         if let Some(cur) = &c.currency {
             out += &format!(" {}", p(cur));
+        }
+        if c.basis == Some("before_credits") && c.figure.value.is_some() {
+            out += " before credits";
         }
         out += &format!("  source {}", c.source);
         if let Some(d) = &c.figure.detail {

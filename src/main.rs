@@ -35,8 +35,8 @@ Commands:
   account openrouter        Read the last completed UTC day's provider usage (JSON)
   account bedrock --aws-profile NAME [--since WINDOW] [--config FILE]
                   [--json | --text]
-  account vertex --gcp-project ID [--since WINDOW] [--config FILE]
-                 [--json | --text]
+  account vertex --gcp-project ID (--gcloud-config NAME | --gcloud-account EMAIL)
+                 [--since WINDOW] [--config FILE] [--json | --text]
                             Read-only model usage and billed cost through the
                             aws or gcloud CLI, for the named identity only
                             (window like 24h or 7d, default 24h); see

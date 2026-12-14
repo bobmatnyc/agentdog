@@ -31,6 +31,8 @@ pub struct Options {
     pub text: bool,
     pub aws_profile: Option<String>,
     pub gcp_project: Option<String>,
+    pub gcloud_config: Option<String>,
+    pub gcloud_account: Option<String>,
     pub config: Option<PathBuf>,
 }
 
@@ -80,6 +82,8 @@ pub fn parse(cloud: Cloud, args: &[String]) -> Result<Options, ()> {
         text: false,
         aws_profile: None,
         gcp_project: None,
+        gcloud_config: None,
+        gcloud_account: None,
         config: None,
     };
     let mut since = false;
@@ -100,6 +104,15 @@ pub fn parse(cloud: Cloud, args: &[String]) -> Result<Options, ()> {
             "--gcp-project" if o.gcp_project.is_none() && cloud == Cloud::Vertex => {
                 o.gcp_project = Some(next()?).filter(|p| project_ok(p));
                 o.gcp_project.as_ref().ok_or(())?;
+            }
+            // #26: the gcloud identity is named too, never taken from the active config.
+            "--gcloud-config" if o.gcloud_config.is_none() && cloud == Cloud::Vertex => {
+                o.gcloud_config = Some(next()?).filter(|p| config_name_ok(p));
+                o.gcloud_config.as_ref().ok_or(())?;
+            }
+            "--gcloud-account" if o.gcloud_account.is_none() && cloud == Cloud::Vertex => {
+                o.gcloud_account = Some(next()?).filter(|p| account_ok(p));
+                o.gcloud_account.as_ref().ok_or(())?;
             }
             "--config" if o.config.is_none() => o.config = Some(next()?.into()),
             _ => return Err(()),
@@ -123,6 +136,30 @@ fn project_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.:".contains(&b))
 }
 
+/// gcloud configuration names: 1-64 of `[a-z0-9-]`, starting with a letter.
+fn config_name_ok(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// gcloud account emails, user or service account: 3-254 plain characters with one `@`.
+fn account_ok(s: &str) -> bool {
+    (3..=254).contains(&s.len())
+        && s.bytes().filter(|&b| b == b'@').count() == 1
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._%+-@".contains(&b))
+}
+
+/// The named Google identity: a project plus a gcloud configuration and/or account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gcp {
+    pub project: String,
+    pub config: Option<String>,
+    pub account: Option<String>,
+}
+
 /// The `[account]` section of an agentdog config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -130,6 +167,8 @@ pub struct Config {
     pub aws_region: String,
     pub gcp_project: Option<String>,
     pub gcp_project_label: Option<String>,
+    pub gcloud_config: Option<String>,
+    pub gcloud_account: Option<String>,
     pub vertex_billing_view: Option<String>,
     pub aws_path: Option<PathBuf>,
     pub gcloud_path: Option<PathBuf>,
@@ -144,6 +183,8 @@ impl Default for Config {
             aws_region: "us-east-1".into(),
             gcp_project: None,
             gcp_project_label: None,
+            gcloud_config: None,
+            gcloud_account: None,
             vertex_billing_view: None,
             aws_path: None,
             gcloud_path: None,
@@ -212,6 +253,12 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
                     "an AWS region like us-east-1",
                 )?;
             }
+            "gcloud_config" => {
+                cfg.gcloud_config = Some(checked(config_name_ok, "a gcloud configuration name")?);
+            }
+            "gcloud_account" => {
+                cfg.gcloud_account = Some(checked(account_ok, "a gcloud account email")?);
+            }
             "gcp_project" => cfg.gcp_project = Some(checked(project_ok, "a project id")?),
             "gcp_project_label" => {
                 cfg.gcp_project_label = Some(checked(profile_ok, "a short label")?);
@@ -275,6 +322,7 @@ pub fn blank(provider: &'static str, ctx: &Ctx, cost_source: &'static str) -> Re
             services: Vec::new(),
             period: None,
             provider_estimated: None,
+            basis: None,
         },
         limits: Vec::new(),
     }
@@ -314,17 +362,46 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                 r
             }
         },
-        Cloud::Vertex => match opts.gcp_project.clone().or_else(|| cfg.gcp_project.clone()) {
-            Some(project) => {
-                ctx.ids.project = Some(project.clone());
-                vertex::run(&ctx, &project)
+        Cloud::Vertex => {
+            let project = opts.gcp_project.clone().or_else(|| cfg.gcp_project.clone());
+            let config = opts
+                .gcloud_config
+                .clone()
+                .or_else(|| cfg.gcloud_config.clone());
+            let account = opts
+                .gcloud_account
+                .clone()
+                .or_else(|| cfg.gcloud_account.clone());
+            match project {
+                // #26: a project alone does not pick the Google identity; gcloud would use
+                // its active account. Both a project and a gcloud config or account are
+                // required before any process starts.
+                Some(project) if config.is_some() || account.is_some() => {
+                    ctx.ids.project = Some(project.clone());
+                    vertex::run(
+                        &ctx,
+                        &Gcp {
+                            project,
+                            config,
+                            account,
+                        },
+                    )
+                }
+                found => {
+                    let mut r = blank("vertex", &ctx, "none");
+                    r.fail_all(&if found.is_none() {
+                        missing("gcp_project")
+                    } else {
+                        Fail::new(
+                            Status::CredentialMissing,
+                            "no gcloud identity named; pass --gcloud-config or \
+                             --gcloud-account, or set gcloud_config or gcloud_account",
+                        )
+                    });
+                    r
+                }
             }
-            None => {
-                let mut r = blank("vertex", &ctx, "none");
-                r.fail_all(&missing("gcp_project"));
-                r
-            }
-        },
+        }
     })
 }
 
@@ -354,6 +431,20 @@ mod tests {
         assert!(o.text && o.since.secs == 7 * 86_400);
         assert!(parse(Cloud::Bedrock, &s(&["--gcp-project", "proj-one"])).is_err());
         assert!(parse(Cloud::Vertex, &s(&["--aws-profile", "dev"])).is_err());
+        let v = parse(
+            Cloud::Vertex,
+            &s(&[
+                "--gcloud-config",
+                "ro-billing",
+                "--gcloud-account",
+                "me@example.com",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(v.gcloud_config.as_deref(), Some("ro-billing"));
+        assert!(parse(Cloud::Bedrock, &s(&["--gcloud-config", "ro"])).is_err());
+        assert!(parse(Cloud::Vertex, &s(&["--gcloud-account", "no-at-sign"])).is_err());
+        assert!(parse(Cloud::Vertex, &s(&["--gcloud-config", "Bad Name"])).is_err());
         assert!(parse(Cloud::Vertex, &s(&["--gcp-project", "Bad Id"])).is_err());
         assert!(parse(Cloud::Bedrock, &s(&["--since", "1y"])).is_err());
         assert!(parse(Cloud::Bedrock, &s(&["--aws-profile"])).is_err());

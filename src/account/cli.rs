@@ -136,11 +136,16 @@ fn executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// A resolved CLI.
+/// Identity-binding variables a reader may set on a child; nothing else is added. See #26.
+pub const BOUND_ENV: [&str; 2] = ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CORE_ACCOUNT"];
+
+/// A resolved CLI and the identity variables bound to every run of it.
 #[derive(Debug, Clone)]
 pub struct Exe {
     pub tool: &'static str,
     pub path: PathBuf,
+    /// Set after the cleared environment; names must be in [`BOUND_ENV`].
+    pub env: Vec<(&'static str, String)>,
 }
 
 /// `configured`, else the first absolute `PATH` entry holding `tool`; canonicalized.
@@ -166,7 +171,11 @@ pub fn discover(tool: &'static str, configured: Option<&Path>) -> Result<Exe, Fa
             };
             Fail::new(Status::TransportUnavailable, how)
         })?;
-    Ok(Exe { tool, path })
+    Ok(Exe {
+        tool,
+        path,
+        env: Vec::new(),
+    })
 }
 
 /// Bounded output of one finished CLI run.
@@ -195,6 +204,15 @@ pub fn run(exe: &Exe, argv: &[String], stdin: &[u8]) -> Result<Output, Fail> {
         }
     }
     cmd.envs(SET_ENV);
+    for (name, value) in &exe.env {
+        if !BOUND_ENV.contains(name) {
+            return Err(Fail::new(
+                Status::CliError,
+                format!("{name} is not a bound variable"),
+            ));
+        }
+        cmd.env(name, value);
+    }
     let done = run_bounded(cmd, stdin, Duration::from_secs(90), OUTPUT_MAX).map_err(|e| {
         let (status, detail) = match e {
             ChildError::Spawn(k) => (Status::TransportUnavailable, format!("cannot start: {k}")),
