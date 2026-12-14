@@ -90,16 +90,27 @@ pub fn allowed(tool: &str, argv: &[String]) -> bool {
 pub struct Ids {
     /// The named GCP project id, removed wherever it appears.
     pub project: Option<String>,
+    /// The named gcloud account email, removed wherever it appears.
+    pub account: Option<String>,
     /// A credential read from a CLI, removed wherever it appears.
     pub secret: Option<String>,
 }
 
 impl Ids {
-    /// Project id and 12-digit runs replaced, credentials redacted, length capped.
+    /// Named account and project, email addresses and long digit runs replaced,
+    /// credentials redacted, length capped.
     ///
-    /// Test: `clean_removes_account_and_project_ids`.
+    /// What: the account goes first, then every email (so a service-account address
+    /// holding the project id goes whole), then the project id, then digit ids.
+    /// Test: `clean_removes_account_and_project_ids`, `gcloud_account_email_is_redacted`,
+    /// `project_number_in_error_body_is_redacted` (tests/account.rs).
     pub fn clean(&self, text: &str) -> String {
         let mut s = text.to_string();
+        // #26: gcloud echoes the account in credential errors.
+        if let Some(a) = self.account.as_deref().filter(|a| !a.is_empty()) {
+            s = s.replace(a, "[REDACTED:account]");
+        }
+        s = mask_emails(&s);
         if let Some(p) = self.project.as_deref().filter(|p| !p.is_empty()) {
             s = s.replace(p, "[REDACTED:project]");
         }
@@ -107,13 +118,46 @@ impl Ids {
     }
 }
 
-/// Replaces every run of exactly 12 ASCII digits (an AWS account id) with a marker.
+/// Replaces every `local@domain.tld` address with `[REDACTED:email]`. See #26.
+fn mask_emails(s: &str) -> String {
+    let b = s.as_bytes();
+    let local = |c: u8| c.is_ascii_alphanumeric() || b"._%+-".contains(&c);
+    let domain = |c: u8| c.is_ascii_alphanumeric() || b".-".contains(&c);
+    let mut out = String::with_capacity(s.len());
+    let mut done = 0;
+    for (at, _) in s.match_indices('@') {
+        if at < done {
+            continue;
+        }
+        let start = b[done..at]
+            .iter()
+            .rposition(|&c| !local(c))
+            .map_or(done, |p| done + p + 1);
+        let end = at + 1 + b[at + 1..].iter().take_while(|&&c| domain(c)).count();
+        let host = s[at + 1..end].trim_end_matches('.');
+        if start < at && host.contains('.') && !host.starts_with('.') {
+            out.push_str(&s[done..start]);
+            out.push_str("[REDACTED:email]");
+            done = at + 1 + host.len();
+        }
+    }
+    out.push_str(&s[done..]);
+    out
+}
+
+/// Masks digit ids: a 12-digit run (an AWS account id) as `account_id`, any other run of
+/// 10 or more digits (a GCP project number), and any number right after `project ` or
+/// `projects/`, as `id`. See #26.
 fn mask_account_ids(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut digits = String::new();
     let flush = |digits: &mut String, out: &mut String| {
+        let lower = out.to_ascii_lowercase();
+        let after_project = lower.ends_with("project ") || lower.ends_with("projects/");
         if digits.len() == 12 {
             out.push_str("[REDACTED:account_id]");
+        } else if digits.len() >= 10 || (after_project && !digits.is_empty()) {
+            out.push_str("[REDACTED:id]");
         } else {
             out.push_str(digits);
         }
@@ -246,7 +290,8 @@ pub fn run_ok(exe: &Exe, argv: &[String], ids: &Ids) -> Result<String, Fail> {
 /// `access_denied`; anything else is `cli_error`. The detail is the cleaned stderr.
 /// Test: `classify_maps_documented_patterns`.
 pub fn classify(tool: &str, code: Option<i32>, stderr: &str, ids: &Ids) -> Fail {
-    const MISSING: [&str; 13] = [
+    const MISSING: [&str; 14] = [
+        "does not have any valid credentials",
         "could not be found",
         "unable to locate credentials",
         "error loading sso token",
@@ -300,7 +345,8 @@ pub fn transport(exe: &Exe, ids: &Ids) -> Transport {
     });
     Transport {
         tool: exe.tool,
-        path: ids.clean(&exe.path.to_string_lossy()),
+        // The resolved local path is agentdog's own lookup, not CLI output.
+        path: exe.path.to_string_lossy().into_owned(),
         version,
     }
 }
@@ -349,18 +395,33 @@ mod tests {
         let account = ["4821", "0937", "5516"].concat();
         let ids = Ids {
             project: Some("demo-proj-alpha".into()),
+            account: Some("reader@example.com".into()),
             secret: Some("tok-value".into()),
         };
         let text = format!(
-            "arn:aws:bedrock:us-east-1:{account}:inference-profile/x in demo-proj-alpha tok-value 1234567890123"
+            "arn:aws:bedrock:us-east-1:{account}:inference-profile/x in demo-proj-alpha tok-value 1234567890123 \
+             [reader@example.com] sa@demo-proj-alpha.iam.gserviceaccount.com Project 7 projects/42 v1.2.3456"
         );
         let clean = ids.clean(&text);
         assert!(!clean.contains(&account) && !clean.contains("demo-proj-alpha"));
         assert!(!clean.contains("tok-value"), "{clean}");
         assert!(clean.contains("[REDACTED:account_id]") && clean.contains("[REDACTED:project]"));
         assert!(
-            clean.contains("1234567890123"),
-            "13 digits is not an account id: {clean}"
+            !clean.contains("1234567890123") && !clean.contains("42"),
+            "{clean}"
+        );
+        assert!(
+            !clean.contains('@') && clean.contains("[REDACTED:account]"),
+            "{clean}"
+        );
+        assert!(
+            !clean.contains("demo-proj") && !clean.contains("Project 7"),
+            "{clean}"
+        );
+        assert!(clean.ends_with("v1.2.3456"), "short numbers stay: {clean}");
+        assert_eq!(
+            mask_emails("a@b, x@@y, @z.com, me@host.io."),
+            "a@b, x@@y, @z.com, [REDACTED:email]."
         );
     }
 

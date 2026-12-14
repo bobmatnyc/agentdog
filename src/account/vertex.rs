@@ -81,7 +81,8 @@ pub fn run(ctx: &Ctx, gcp: &Gcp) -> Report {
         "cost is read only from a configured billing-export view; no estimate",
     ];
     let mut ids = ctx.ids.clone();
-    match usage(ctx, gcp, &mut ids, &mut r) {
+    let mut authed = false;
+    match usage(ctx, gcp, &mut ids, &mut r, &mut authed) {
         Ok(rows) => {
             r.models = rows;
             r.settle_usage();
@@ -90,6 +91,19 @@ pub fn run(ctx: &Ctx, gcp: &Gcp) -> Report {
     }
     r.cost.figure = match &ctx.cfg.vertex_billing_view {
         None => Figure::no_data(Some("no vertex_billing_view configured")),
+        // #26: bq's identity binding is unverified, so bq runs only after gcloud proved
+        // the named identity by issuing a token that Monitoring accepted.
+        Some(_) if !authed || r.usage_status == Status::CredentialMissing => {
+            let status = if r.usage_status == Status::NoData {
+                Status::CliError
+            } else {
+                r.usage_status
+            };
+            Figure::fail(&Fail::new(
+                status,
+                "skipped: the named gcloud identity was not confirmed",
+            ))
+        }
         Some(view) => match billed(ctx, gcp, view, &ids, &mut r) {
             Ok((fig, currency)) => {
                 r.cost.currency = currency;
@@ -102,7 +116,13 @@ pub fn run(ctx: &Ctx, gcp: &Gcp) -> Report {
     r
 }
 
-fn usage(ctx: &Ctx, gcp: &Gcp, ids: &mut Ids, r: &mut Report) -> Result<Vec<ModelRow>, Fail> {
+fn usage(
+    ctx: &Ctx,
+    gcp: &Gcp,
+    ids: &mut Ids,
+    r: &mut Report,
+    authed: &mut bool,
+) -> Result<Vec<ModelRow>, Fail> {
     let project = gcp.project.as_str();
     let gcloud = bind(
         cli::discover("gcloud", ctx.cfg.gcloud_path.as_deref())?,
@@ -140,6 +160,7 @@ fn usage(ctx: &Ctx, gcp: &Gcp, ids: &mut Ids, r: &mut Report) -> Result<Vec<Mode
         ));
     }
     ids.secret = Some(token.clone());
+    *authed = true;
     let inv = series(
         ctx,
         project,
@@ -318,7 +339,7 @@ fn billed(
     let bq = bind(cli::discover("bq", ctx.cfg.bq_path.as_deref())?, gcp);
     r.transports.push(super::report::Transport {
         tool: "bq",
-        path: ids.clean(&bq.path.to_string_lossy()),
+        path: bq.path.to_string_lossy().into_owned(),
         version: None,
     });
     let (start, end) = ctx.span();

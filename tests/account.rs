@@ -688,10 +688,170 @@ fn argv_uses_only_allowlisted_subcommands() {
     }
 }
 
+/// #26: the named gcloud account, and any other email gcloud prints, never reach output.
+#[test]
+fn gcloud_account_email_is_redacted() {
+    let t = Tmp::new("email");
+    t.fakes();
+    t.write(
+        "fail.gcloud",
+        "ERROR: (gcloud.auth.print-access-token) Your current active account \
+         [reader@example.com] does not have any valid credentials\n\
+         Please run: gcloud auth login other.person@corp.example\n",
+    );
+    t.write("code.gcloud", "1");
+    let cfg = t.vertex_config("");
+    let path = t.path();
+    for fmt in ["--json", "--text"] {
+        let (code, out, err) = account(
+            &[
+                "vertex",
+                "--config",
+                cfg.to_str().unwrap(),
+                "--gcloud-account",
+                "reader@example.com",
+                fmt,
+            ],
+            &[("PATH", &path)],
+        );
+        assert_eq!(code, 0, "{err}");
+        for leak in ["reader@", "example.com", "other.person", "corp.example"] {
+            assert!(
+                !out.contains(leak) && !err.contains(leak),
+                "{leak} in {out}{err}"
+            );
+        }
+        assert!(
+            out.contains("[REDACTED:account]") && out.contains("[REDACTED:email]"),
+            "{out}"
+        );
+        if fmt == "--json" {
+            assert_eq!(json(&out)["usage"]["status"], "credential_missing", "{out}");
+        }
+    }
+}
+
+/// #26: an 11-digit project number in a Monitoring 403 body is masked.
+#[test]
+fn project_number_in_error_body_is_redacted() {
+    let t = Tmp::new("projnum");
+    t.fakes();
+    let number = ["9876", "5432", "101"].concat();
+    let short = ["43", "21"].concat();
+    t.write(
+        "inv.json",
+        &format!(
+            r#"{{"error":{{"code":403,"message":"Permission denied on project {number} (projects/{short}/locations/us)"}}}}"#
+        ),
+    );
+    t.write("tok.json", "{}");
+    t.write("http.code", "403");
+    let cfg = t.vertex_config("");
+    let path = t.path();
+    for fmt in ["--json", "--text"] {
+        let (_, out, err) = account(
+            &["vertex", "--config", cfg.to_str().unwrap(), fmt],
+            &[("PATH", &path)],
+        );
+        assert!(!out.contains(&number) && !err.contains(&number), "{out}");
+        assert!(!out.contains(&format!("projects/{short}")), "{out}");
+        assert!(out.contains("[REDACTED:id]"), "{out}");
+        if fmt == "--json" {
+            assert_eq!(json(&out)["usage"]["status"], "access_denied", "{out}");
+        }
+    }
+}
+
+/// #26: bq runs only after gcloud proved the named identity; otherwise billing is skipped.
+#[test]
+fn vertex_skips_billing_when_identity_unconfirmed() {
+    let t = Tmp::new("skipbq");
+    t.fakes();
+    t.write(
+        "bq.json",
+        r#"[{"cost":"1","currency":"USD","line_items":"1"}]"#,
+    );
+    let view = format!("vertex_billing_view = \"{PROJECT}.billing.v\"\n");
+    let path = t.path();
+    // Token step refused (access_denied), then expired login (credential_missing).
+    for (stderr, want) in [
+        (
+            "ERROR: PERMISSION_DENIED: caller lacks permission",
+            "access_denied",
+        ),
+        ("ERROR: Reauthentication failed.", "credential_missing"),
+    ] {
+        t.write("fail.gcloud", stderr);
+        t.write("code.gcloud", "1");
+        let cfg = t.vertex_config(&view);
+        let (_, out, _) = account(
+            &["vertex", "--config", cfg.to_str().unwrap()],
+            &[("PATH", &path)],
+        );
+        let v = json(&out);
+        assert_eq!(v["usage"]["status"], want, "{v}");
+        assert_eq!(v["cost"]["status"], want, "{v}");
+        assert!(
+            v["cost"]["detail"].as_str().unwrap().starts_with("skipped"),
+            "{v}"
+        );
+        assert_eq!(v["cost"]["amount"], Value::Null);
+    }
+    // gcloud missing: transport_unavailable, and bq still does not run.
+    std::fs::remove_file(t.0.join("gcloud")).unwrap();
+    let cfg = t.vertex_config(&view);
+    let (_, out, _) = account(
+        &["vertex", "--config", cfg.to_str().unwrap()],
+        &[("PATH", &path)],
+    );
+    assert_eq!(
+        json(&out)["cost"]["status"],
+        "transport_unavailable",
+        "{out}"
+    );
+    assert!(
+        t.calls("bq").is_empty(),
+        "bq ran without a confirmed identity"
+    );
+}
+
+/// #26: more than 100 models is reported, never dropped silently.
+#[test]
+fn bedrock_truncation_is_reported() {
+    let t = Tmp::new("trunc");
+    t.fakes();
+    let names: Vec<String> = (0..101).map(|i| format!("model-{i:03}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    t.write("list.json", &list_metrics(&refs));
+    t.write(
+        "data.json",
+        r#"{"MetricDataResults":[{"Id":"m0_inv","Values":[1.0]}]}"#,
+    );
+    t.write("ce.json", &ce(""));
+    let path = t.path();
+    let (_, out, _) = account(&["bedrock", "--aws-profile", "dev"], &[("PATH", &path)]);
+    let v = json(&out);
+    assert_eq!(v["usage"]["models"].as_array().unwrap().len(), 100);
+    assert_eq!(v["usage"]["status"], "ok");
+    assert_eq!(
+        v["usage"]["detail"], "truncated at 100 models; 1 of 101 not read",
+        "{v}"
+    );
+    let (_, text, _) = account(
+        &["bedrock", "--aws-profile", "dev", "--text"],
+        &[("PATH", &path)],
+    );
+    assert!(
+        text.contains("usage      ok: truncated at 100 models; 1 of 101 not read"),
+        "{text}"
+    );
+}
+
 #[test]
 fn usage_errors_exit_two_and_openrouter_is_unchanged() {
     for args in [
         &["bedrock", "--since", "1y"][..],
+        &["bedrock", "--since", "5\u{e9}"],
         &["bedrock", "--gcp-project", PROJECT],
         &["vertex", "--aws-profile", "dev"],
         &["bedrock", "--aws-profile", "has space"],

@@ -48,16 +48,16 @@ impl Window {
     ///
     /// Test: `window_parses_hours_and_days`.
     pub fn parse(s: &str) -> Option<Window> {
-        let (n, unit) = s.split_at(s.len().checked_sub(1)?);
-        let n: u64 = n
-            .parse()
-            .ok()
-            .filter(|_| n.bytes().all(|b| b.is_ascii_digit()))?;
-        let secs = match unit {
-            "h" => n.checked_mul(3600)?,
-            "d" => n.checked_mul(86_400)?,
+        // #26: strip_suffix, not a byte split, so a multibyte last char is an error.
+        let (n, unit) = match (s.strip_suffix('h'), s.strip_suffix('d')) {
+            (Some(n), _) => (n, 3600u64),
+            (_, Some(n)) => (n, 86_400u64),
             _ => return None,
         };
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let secs = n.parse::<u64>().ok()?.checked_mul(unit)?;
         (3600..=31 * 86_400).contains(&secs).then(|| Window {
             label: s.to_string(),
             secs,
@@ -378,6 +378,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                 // required before any process starts.
                 Some(project) if config.is_some() || account.is_some() => {
                     ctx.ids.project = Some(project.clone());
+                    ctx.ids.account = account.clone();
                     vertex::run(
                         &ctx,
                         &Gcp {
@@ -414,7 +415,9 @@ mod tests {
         assert_eq!(Window::parse("24h").unwrap().secs, 86_400);
         assert_eq!(Window::parse("7d").unwrap().secs, 7 * 86_400);
         assert_eq!(Window::parse("31d").unwrap().secs, 31 * 86_400);
-        for bad in ["", "h", "0h", "32d", "-1h", "+2h", "1w", "1.5h", "24"] {
+        for bad in [
+            "", "h", "0h", "32d", "-1h", "+2h", "1w", "1.5h", "24", "5\u{e9}", "\u{e9}h",
+        ] {
             assert_eq!(Window::parse(bad), None, "{bad}");
         }
     }

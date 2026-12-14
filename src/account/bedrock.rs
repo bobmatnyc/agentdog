@@ -63,9 +63,10 @@ pub fn run(ctx: &Ctx, profile: &str) -> Report {
         ]
     };
     match usage(&exe, ctx, &common(&ctx.cfg.aws_region)) {
-        Ok(rows) => {
+        Ok((rows, detail)) => {
             r.models = rows;
             r.settle_usage();
+            r.usage_detail = detail;
         }
         Err(f) => r.fail_usage(&f),
     }
@@ -92,7 +93,8 @@ pub fn run(ctx: &Ctx, profile: &str) -> Report {
     r
 }
 
-fn usage(exe: &Exe, ctx: &Ctx, common: &[String]) -> Result<Vec<ModelRow>, Fail> {
+/// Rows per model, and a detail when the model list was truncated.
+fn usage(exe: &Exe, ctx: &Ctx, common: &[String]) -> Result<(Vec<ModelRow>, Option<String>), Fail> {
     let mut argv = vec![
         s("cloudwatch"),
         s("list-metrics"),
@@ -100,10 +102,17 @@ fn usage(exe: &Exe, ctx: &Ctx, common: &[String]) -> Result<Vec<ModelRow>, Fail>
         s(NAMESPACE),
     ];
     argv.extend_from_slice(common);
-    let models = model_ids(&cli::run_ok(exe, &argv, &ctx.ids)?)
+    let (models, found) = model_ids(&cli::run_ok(exe, &argv, &ctx.ids)?)
         .ok_or_else(|| Fail::new(Status::CliError, "list-metrics: unexpected output"))?;
+    // #26: never drop models silently; the detail says how many were left out.
+    let detail = (found > models.len()).then(|| {
+        format!(
+            "truncated at {MAX_MODELS} models; {} of {found} not read",
+            found - models.len()
+        )
+    });
     if models.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let (start, end) = ctx.span();
     let mut argv = vec![
@@ -121,7 +130,7 @@ fn usage(exe: &Exe, ctx: &Ctx, common: &[String]) -> Result<Vec<ModelRow>, Fail>
     let sums = metric_values(&out)
         .ok_or_else(|| Fail::new(Status::CliError, "get-metric-data: unexpected output"))?;
     let fig = |id: String| Figure::sum(sums.get(&id).map_or(&[][..], Vec::as_slice));
-    Ok(models
+    let rows = models
         .iter()
         .enumerate()
         .map(|(i, m)| ModelRow {
@@ -130,13 +139,15 @@ fn usage(exe: &Exe, ctx: &Ctx, common: &[String]) -> Result<Vec<ModelRow>, Fail>
             input_tokens: fig(format!("m{i}_in")),
             output_tokens: fig(format!("m{i}_out")),
         })
-        .collect())
+        .collect();
+    Ok((rows, detail))
 }
 
-/// Sorted distinct `ModelId` values of the three metrics with only that dimension.
+/// Sorted distinct `ModelId` values of the three metrics with only that dimension, cut
+/// to `MAX_MODELS`, and the count found before the cut.
 ///
-/// Test: `model_ids_keep_single_model_dimension`.
-fn model_ids(out: &str) -> Option<Vec<String>> {
+/// Test: `model_ids_keep_single_model_dimension`, `model_ids_report_truncation`.
+fn model_ids(out: &str) -> Option<(Vec<String>, usize)> {
     let v: Value = serde_json::from_str(out).ok()?;
     let mut ids: Vec<String> = v["Metrics"]
         .as_array()?
@@ -149,8 +160,9 @@ fn model_ids(out: &str) -> Option<Vec<String>> {
         .collect();
     ids.sort();
     ids.dedup();
+    let found = ids.len();
     ids.truncate(MAX_MODELS);
-    Some(ids)
+    Some((ids, found))
 }
 
 /// get-metric-data queries: ids `m<i>_<inv|in|out>`, Sum over one window-long period.
@@ -309,11 +321,20 @@ mod tests {
           {"Namespace":"AWS/Bedrock","MetricName":"Invocations","Dimensions":[{"Name":"ModelId","Value":"b-model"}]},
           {"Namespace":"AWS/Bedrock","MetricName":"InvocationLatency","Dimensions":[{"Name":"ModelId","Value":"c-model"}]},
           {"Namespace":"AWS/Bedrock","MetricName":"Invocations","Dimensions":[]}]}"#;
-        assert_eq!(model_ids(out).unwrap(), vec!["a-model", "b-model"]);
         assert_eq!(
-            model_ids(r#"{"Metrics":[]}"#).unwrap(),
-            Vec::<String>::new()
+            model_ids(out).unwrap(),
+            (vec![s("a-model"), s("b-model")], 2)
         );
+        assert_eq!(model_ids(r#"{"Metrics":[]}"#).unwrap(), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn model_ids_report_truncation() {
+        let rows: Vec<String> = (0..105)
+            .map(|i| format!(r#"{{"MetricName":"Invocations","Dimensions":[{{"Name":"ModelId","Value":"m{i:03}"}}]}}"#))
+            .collect();
+        let (ids, found) = model_ids(&format!(r#"{{"Metrics":[{}]}}"#, rows.join(","))).unwrap();
+        assert_eq!((ids.len(), found), (MAX_MODELS, 105));
         assert!(model_ids("not json").is_none());
     }
 
