@@ -1,0 +1,4 @@
+{"type":"user","timestamp":"2026-12-14T12:00:00Z","uuid":"u1","sessionId":"fixture","message":{"role":"user","content":"PRIVATE_FIXTURE_PROMPT_452"}}
+{"type":"assistant","timestamp":"2026-12-14T12:00:01Z","uuid":"a1","requestId":"r1","sessionId":"fixture","message":{"id":"m1","role":"assistant","model":"fixture-model","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}],"usage":{"input_tokens":11,"output_tokens":3}}}
+{"type":"user","timestamp":"2026-12-14T12:00:02Z","uuid":"u2","sessionId":"fixture","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"PRIVATE_FIXTURE_TOOL_RESULT_452"}]}}
+{"type":"assistant","timestamp":"2026-12-14T12:00:03Z","uuid":"a2","requestId":"r2","sessionId":"fixture","message":{"id":"m2","role":"assistant","model":"fixture-model","content":[{"type":"text","text":"PRIVATE_FIXTURE_RESPONSE_452"}],"usage":{"input_tokens":13,"output_tokens":5}}}
