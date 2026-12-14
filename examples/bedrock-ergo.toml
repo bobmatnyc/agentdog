@@ -1,0 +1,5 @@
+[explain]
+provider = "bedrock"
+model = "us.amazon.ergo-1.0"
+region = "us-east-1"
+api_key_env = "AWS_BEARER_TOKEN_BEDROCK"
