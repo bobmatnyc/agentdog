@@ -42,6 +42,16 @@ impl Tmp {
         self
     }
 
+    /// Copies the Codex fixture to `home/.codex/sessions/2026/12/14/`.
+    // #33: the default CODEX_HOME under the test's HOME.
+    fn with_codex_fixture(self) -> Tmp {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/local-usage/codex.jsonl");
+        let dir = self.0.join("home/.codex/sessions/2026/12/14");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(src, dir.join("rollout-fixture.jsonl")).unwrap();
+        self
+    }
+
     fn path(&self, rel: &str) -> String {
         self.0.join(rel).to_str().unwrap().to_string()
     }
@@ -242,7 +252,8 @@ fn missing_claude_dir_is_absent() {
 /// no file anywhere under the test home, state dir or input tree.
 #[test]
 fn rescan_is_identical_and_writes_nothing() {
-    let t = Tmp::new("rescan").with_fixture();
+    // #33: with the Codex fixture too.
+    let t = Tmp::new("rescan").with_fixture().with_codex_fixture();
     let before = snapshot(&t.0);
     let (o, l) = (dead_port(), dead_port());
     let (_, first, _) = models(&t, o, l, &[]);
@@ -258,12 +269,17 @@ fn rescan_is_identical_and_writes_nothing() {
 /// appears on stdout or stderr, in JSON or text form.
 #[test]
 fn no_prompt_text_in_output() {
-    let t = Tmp::new("privacy").with_fixture();
+    let t = Tmp::new("privacy").with_fixture().with_codex_fixture();
     let fixture = std::fs::read_to_string(t.0.join("projects/fixture/claude.jsonl")).unwrap();
     assert!(
         fixture.contains("PRIVATE_FIXTURE_PROMPT_452"),
         "canary moved"
     );
+    // #33: the Codex prompt canary, written twice in the fixture.
+    let codex =
+        std::fs::read_to_string(t.0.join("home/.codex/sessions/2026/12/14/rollout-fixture.jsonl"))
+            .unwrap();
+    assert_eq!(codex.matches("PRIVATE_FIXTURE_CODEX_452").count(), 2);
     for extra in [&[][..], &["--text"]] {
         let (code, out, err) = models(&t, dead_port(), dead_port(), extra);
         assert_eq!(code, 0);
@@ -695,4 +711,164 @@ fn requests_without_usage_have_null_tokens() {
     );
     assert_eq!(m["requests_without_usage"], 2);
     assert_eq!(m["counts"], "partial");
+}
+
+/// #33 (b): the Codex fixture's exact totals. The prompt written as a message and as an
+/// event counts once; the cumulative `token_count` samples give 24 in and 8 out, not the
+/// 35 and 11 that adding them gives. The log names no request, so `requests` is null
+/// and the row `partial`. With the binary present, Codex is read, not discovered.
+#[test]
+fn codex_fixture_totals() {
+    let t = Tmp::new("codex").with_codex_fixture();
+    let p = t.0.join("bin/codex");
+    std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, out, err) = models(&t, dead_port(), dead_port(), &[]);
+    assert_eq!(code, 0, "{err}");
+    let v = json(&out);
+    let src = source(&v, "codex");
+    assert_eq!(src["status"], "read");
+    assert_eq!(src["path"], t.path("home/.codex"));
+    assert_eq!(
+        (src["files"].as_u64(), src["compressed_files"].as_u64()),
+        (Some(1), Some(0))
+    );
+    let codex_sources = v["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["source"] == "codex")
+        .count();
+    assert_eq!(codex_sources, 1, "{v}");
+    let r = rows(&v, "codex");
+    assert_eq!(r.len(), 1, "{v}");
+    let m = r[0];
+    assert_eq!(m["model"], "fixture-model");
+    assert_eq!(m["prompts"], 1);
+    assert_eq!(
+        (m["input_tokens"].as_u64(), m["output_tokens"].as_u64()),
+        (Some(24), Some(8))
+    );
+    assert!(m["requests"].is_null(), "{m}");
+    assert_eq!(m["counts"], "partial");
+    for k in [
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "reasoning_output_tokens",
+    ] {
+        assert!(m[k].is_null(), "{k}: {m}");
+    }
+    assert_eq!(m["first_seen"], "2026-12-14T12:00:01Z");
+    assert_eq!(m["last_seen"], "2026-12-14T12:00:03Z");
+    let (_, text, _) = models(&t, dead_port(), dead_port(), &["--text"]);
+    let line = text
+        .lines()
+        .find(|l| l.contains(" codex ") && l.starts_with("fixture-model"))
+        .unwrap();
+    assert!(line.contains("unknown") && line.contains(" 24 "), "{line}");
+}
+
+/// #33: `CODEX_HOME` replaces `~/.codex`.
+#[test]
+fn codex_home_env_is_honoured() {
+    let t = Tmp::new("codexhome").with_codex_fixture();
+    std::fs::rename(t.0.join("home/.codex"), t.0.join("cx")).unwrap();
+    let v = models_default_dirs(&t, &[("CODEX_HOME", t.path("cx"))]);
+    assert_eq!(source(&v, "codex")["path"], t.path("cx"));
+    assert_eq!(rows(&v, "codex")[0]["input_tokens"], 24);
+}
+
+/// #33: a compressed session in the window is counted, not read, and makes the rows
+/// `partial`; an old session is outside the default window, yet Codex still reads as
+/// found; an empty sessions directory leaves Codex discovered.
+#[test]
+fn codex_compressed_window_and_empty() {
+    let t = Tmp::new("codexzst").with_codex_fixture();
+    let day = t.0.join("home/.codex/sessions/2026/12/14");
+    std::fs::write(day.join("rollout-old.jsonl.zst"), b"\x28\xb5\x2f\xfd").unwrap();
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    assert_eq!(source(&v, "codex")["compressed_files"], 1);
+    // #33 ruling A: the source names the reason the rows are partial.
+    assert_eq!(
+        source(&v, "codex")["partial_reason"],
+        serde_json::json!(["compressed sessions not read: 1"])
+    );
+    assert_eq!(rows(&v, "codex")[0]["counts"], "partial");
+    let (_, text, _) = models(&t, dead_port(), dead_port(), &["--text"]);
+    assert!(
+        text.contains("rows partial: compressed sessions not read: 1\n"),
+        "{text}"
+    );
+    std::fs::remove_file(day.join("rollout-old.jsonl.zst")).unwrap();
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    assert!(source(&v, "codex")["partial_reason"].is_null(), "{v}");
+
+    let f = std::fs::File::options()
+        .write(true)
+        .open(day.join("rollout-fixture.jsonl"))
+        .unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(8 * 86_400))
+        .unwrap();
+    drop(f);
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    let src = source(&v, "codex");
+    assert_eq!(
+        (src["files"].as_u64(), src["files_outside_window"].as_u64()),
+        (Some(0), Some(1))
+    );
+    assert!(rows(&v, "codex").is_empty());
+    let v = json(&models(&t, dead_port(), dead_port(), &["--all"]).1);
+    assert_eq!(rows(&v, "codex")[0]["output_tokens"], 8);
+
+    std::fs::remove_file(day.join("rollout-fixture.jsonl")).unwrap();
+    let p = t.0.join("bin/codex");
+    std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    assert_eq!(source(&v, "codex")["status"], "discovered");
+}
+
+/// #33 ruling A: usage with no model is the only cause; the rows are `partial` and
+/// `partial_reason` names it.
+#[test]
+fn codex_unattributed_only_is_named() {
+    let t = Tmp::new("codexunattr").with_codex_fixture();
+    let day = t.0.join("home/.codex/sessions/2026/12/14");
+    std::fs::write(
+        day.join("rollout-nomodel.jsonl"),
+        r#"{"timestamp":"2026-12-14T12:00:00Z","type":"token_usage_record","payload":{"response_id":"r9","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+    )
+    .unwrap();
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    let src = source(&v, "codex");
+    assert_eq!(src["unattributed_usage"], 1);
+    assert_eq!(
+        src["partial_reason"],
+        serde_json::json!(["usage records with no model: 1"])
+    );
+    assert_eq!(rows(&v, "codex")[0]["counts"], "partial");
+}
+
+/// #33 ruling A: compressed sessions and a malformed line are both named, in order,
+/// in JSON and in `--text`.
+#[test]
+fn codex_compressed_and_malformed_both_named() {
+    let t = Tmp::new("codexboth").with_codex_fixture();
+    let day = t.0.join("home/.codex/sessions/2026/12/14");
+    std::fs::write(day.join("rollout-old.jsonl.zst"), b"\x28\xb5\x2f\xfd").unwrap();
+    std::fs::write(
+        day.join("rollout-cut.jsonl"),
+        r#"{"timestamp":"2026-12-14T12:00:00Z","type":"turn_context","payload":{"model":"#,
+    )
+    .unwrap();
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    assert_eq!(
+        source(&v, "codex")["partial_reason"],
+        serde_json::json!(["compressed sessions not read: 1", "malformed lines: 1"])
+    );
+    let (_, text, _) = models(&t, dead_port(), dead_port(), &["--text"]);
+    assert!(
+        text.contains("rows partial: compressed sessions not read: 1; malformed lines: 1\n"),
+        "{text}"
+    );
 }

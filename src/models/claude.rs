@@ -27,6 +27,9 @@ pub const MAX_LINE: usize = 16 * 1024 * 1024;
 pub const MAX_FILES: usize = 200_000;
 /// Directory levels below the projects directory: project/session/subagents/file.
 const MAX_DEPTH: usize = 4;
+/// Bytes kept from the start of an over-long line, so a reader can name its record type.
+// #33: Codex skips an over-long line of an irrelevant record type without counting it.
+pub(super) const HEAD: usize = 512;
 
 /// Harness-inserted text in a user record: not something a person typed to the model.
 const HARNESS_TAGS: &[&str] = &[
@@ -58,13 +61,19 @@ pub struct Row {
 
 impl Row {
     fn seen(&mut self, ts: Option<&str>) {
-        let Some(ts) = ts else { return };
-        if self.first.as_deref().is_none_or(|f| ts < f) {
-            self.first = Some(ts.to_string());
-        }
-        if self.last.as_deref().is_none_or(|l| ts > l) {
-            self.last = Some(ts.to_string());
-        }
+        widen(&mut self.first, &mut self.last, ts);
+    }
+}
+
+/// Widens a first and last time to include `ts`.
+// #33: shared with the Codex rows.
+pub(super) fn widen(first: &mut Option<String>, last: &mut Option<String>, ts: Option<&str>) {
+    let Some(ts) = ts else { return };
+    if first.as_deref().is_none_or(|f| ts < f) {
+        *first = Some(ts.to_string());
+    }
+    if last.as_deref().is_none_or(|l| ts > l) {
+        *last = Some(ts.to_string());
     }
 }
 
@@ -151,7 +160,7 @@ fn finish(rows: &mut Rows, seen: Seen) {
     }
 }
 
-fn hash_of(parts: &[Option<&str>]) -> u64 {
+pub(super) fn hash_of(parts: &[Option<&str>]) -> u64 {
     let mut h = DefaultHasher::new();
     parts.hash(&mut h);
     h.finish()
@@ -192,7 +201,7 @@ fn scan_dir(dir: &Path, since: Option<SystemTime>, rows: &mut Rows, seen: &mut S
             return out;
         }
     }
-    if walk(dir, 0, since, &mut files, &mut out).is_err() {
+    if walk(dir, 0, since, &mut files, &mut out, None).is_err() {
         out.status = "unreadable";
         return out;
     }
@@ -213,13 +222,15 @@ fn scan_dir(dir: &Path, since: Option<SystemTime>, rows: &mut Rows, seen: &mut S
 }
 
 /// Collects `*.jsonl` regular files; links are never followed. `Err` only for `dir`
-/// itself at depth 0; a deeper unreadable directory is counted.
-fn walk(
+/// itself at depth 0; a deeper unreadable directory is counted. With `compressed`, a
+/// `*.jsonl.zst` file in the window is counted there, unread.
+pub(super) fn walk(
     dir: &Path,
     depth: usize,
     since: Option<SystemTime>,
     files: &mut Vec<PathBuf>,
     out: &mut Dir,
+    mut compressed: Option<&mut u64>,
 ) -> Result<(), ()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -232,9 +243,22 @@ fn walk(
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         let path = entry.path();
+        // #33: Codex compresses older sessions; they are counted, never decompressed.
+        let zst = compressed.is_some()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".jsonl.zst"));
         if ft.is_dir() && depth < MAX_DEPTH {
-            walk(&path, depth + 1, since, files, out)?;
-        } else if ft.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
+            walk(
+                &path,
+                depth + 1,
+                since,
+                files,
+                out,
+                compressed.as_deref_mut(),
+            )?;
+        } else if ft.is_file() && (zst || path.extension().is_some_and(|x| x == "jsonl")) {
             if files.len() >= MAX_FILES {
                 out.truncated = true;
                 return Ok(());
@@ -253,18 +277,22 @@ fn walk(
                     }
                 }
             }
-            files.push(path);
+            match compressed.as_deref_mut() {
+                Some(n) if zst => *n += 1,
+                _ => files.push(path),
+            }
         }
     }
     Ok(())
 }
 
-/// Calls `f` with each line (without its newline), or `None` for a line over `max`.
-/// Memory stays bounded by `max` plus the reader's buffer.
-fn for_each_line<R: BufRead>(
+/// Calls `f` with each line (without its newline) as `Ok`, or, for a line over `max`,
+/// with its first `HEAD` bytes as `Err`. Memory stays bounded by `max` plus the
+/// reader's buffer.
+pub(super) fn for_each_line<R: BufRead>(
     mut r: R,
     max: usize,
-    mut f: impl FnMut(Option<&[u8]>),
+    mut f: impl FnMut(Result<&[u8], &[u8]>),
 ) -> std::io::Result<()> {
     let mut line = Vec::new();
     let mut over = false;
@@ -272,9 +300,9 @@ fn for_each_line<R: BufRead>(
         let buf = r.fill_buf()?;
         if buf.is_empty() {
             if over {
-                f(None);
+                f(Err(&line));
             } else if !line.is_empty() {
-                f(Some(&line));
+                f(Ok(&line));
             }
             return Ok(());
         }
@@ -286,15 +314,20 @@ fn for_each_line<R: BufRead>(
         if !over && line.len() + chunk.len() <= max {
             line.extend_from_slice(chunk);
         } else {
-            over = true;
-            line.clear();
+            // #33: keep only the first `HEAD` bytes of an over-long line.
+            if !over {
+                over = true;
+                line.truncate(HEAD);
+            }
+            let need = HEAD.saturating_sub(line.len());
+            line.extend_from_slice(&chunk[..need.min(chunk.len())]);
         }
         r.consume(done);
         if ends {
             if over {
-                f(None);
+                f(Err(&line));
             } else {
-                f(Some(&line));
+                f(Ok(&line));
             }
             line.clear();
             over = false;
@@ -317,8 +350,8 @@ fn read_file<R: BufRead>(
 ) -> std::io::Result<()> {
     let mut pending = Pending::default();
     for_each_line(r, MAX_LINE, |line| match line {
-        None => out.oversize += 1,
-        Some(line) => record(line, out, rows, seen, &mut pending),
+        Err(_) => out.oversize += 1,
+        Ok(line) => record(line, out, rows, seen, &mut pending),
     })?;
     if pending.prompts > 0 {
         merge_pending(rows.entry(None).or_default(), &mut pending);
@@ -333,7 +366,7 @@ fn merge_pending(row: &mut Row, pending: &mut Pending) {
     *pending = Pending::default();
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
@@ -409,7 +442,7 @@ fn request(v: &Value, ts: Option<&str>, rows: &mut Rows, seen: &mut Seen, pendin
 }
 
 /// A plausible RFC 3339 timestamp, or `None`; never arbitrary record text.
-fn timestamp(v: &Value) -> Option<String> {
+pub(super) fn timestamp(v: &Value) -> Option<String> {
     let s = v["timestamp"].as_str()?;
     let ok = (10..=40).contains(&s.len())
         && s.as_bytes()[..4].iter().all(u8::is_ascii_digit)
@@ -614,7 +647,7 @@ mod tests {
     fn line_reader_skips_oversize_lines() {
         let text = b"aaaa\nbbbbbbbbbb\ncc";
         let mut seen = Vec::new();
-        for_each_line(&text[..], 5, |l| seen.push(l.map(<[u8]>::to_vec))).unwrap();
+        for_each_line(&text[..], 5, |l| seen.push(l.ok().map(<[u8]>::to_vec))).unwrap();
         assert_eq!(
             seen,
             vec![Some(b"aaaa".to_vec()), None, Some(b"cc".to_vec())]
@@ -624,9 +657,9 @@ mod tests {
         for_each_line(r, 4, |l| {
             n += 1;
             if n == 2 {
-                assert_eq!(l, Some(&b"xy"[..]));
+                assert_eq!(l, Ok(&b"xy"[..]));
             } else {
-                assert_eq!(l, None);
+                assert_eq!(l, Err(&b"abcdefgh"[..]));
             }
         })
         .unwrap();
