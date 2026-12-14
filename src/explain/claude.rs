@@ -176,23 +176,21 @@ fn parse_result(
         .as_object()
         .and_then(|m| m.keys().next())
         .map(|k| scrub(k, None));
-    // See #3: no default; a result without a turn count is not trusted.
-    let Some(turns) = v["num_turns"].as_u64() else {
-        return (
-            model,
-            Err(Failure::new(
-                Kind::InvalidResponse,
-                "result has no num_turns",
-            )),
-        );
-    };
+    let turns = v["num_turns"].as_u64();
     let denials = v["permission_denials"]
         .as_array()
         .is_some_and(|a| !a.is_empty());
-    if raw.contains("\"tool_use\"") || turns > 1 || denials {
-        let detail =
-            format!("tool activity in a tool-less call (turns {turns}, denials {denials})");
+    if raw.contains("\"tool_use\"") || turns.is_some_and(|t| t > 1) || denials {
+        let detail = format!(
+            "tool activity in a tool-less call (turns {}, denials {denials})",
+            turns.map_or("?".into(), |t| t.to_string())
+        );
         return (model, Err(Failure::new(Kind::ToolActivity, detail)));
+    }
+    // See #3: no default; a result without a turn count is not trusted.
+    if turns.is_none() {
+        let f = Failure::new(Kind::InvalidResponse, "result has no num_turns");
+        return (model, Err(f));
     }
     let text = v["result"].as_str().unwrap_or_default();
     if v["is_error"].as_bool() != Some(false) || v["subtype"].as_str() != Some("success") {

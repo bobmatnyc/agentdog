@@ -81,15 +81,20 @@ timeout_s = 90
 
 HTTP providers run the system `curl`. Agentdog looks for it at `/usr/bin/curl`, then `/bin/curl`, and never searches `PATH`; set `curl_path` to use another. A missing `curl` is `transport_unavailable`. The receipt records the `curl` path and the first line of `curl --version`.
 
-`curl`'s command line holds only fixed flags: `--disable` (no `.curlrc`), `--config -`, `--silent --show-error`, `--proto =https`, `--tlsv1.2`, `--max-time`, `--max-filesize` and `--write-out` for the status code. The URL, the `Authorization: Bearer` header and the JSON body are written to `curl`'s stdin as a curl config. `curl` runs with an empty environment. The credential is read only after `curl` is found, and never appears in argv, the config file, receipts or errors; provider error text is redacted and any copy of the key is removed.
+`curl`'s command line holds only fixed flags: `--disable` (no `.curlrc`), `--config -`, `--silent --show-error`, `--globoff`, `--proto =https`, `--tlsv1.2`, `--max-time`, `--max-filesize` and `--write-out` for the status code. The URL, the `Authorization: Bearer` header and the JSON body are written to `curl`'s stdin as a curl config. `curl` runs with an empty environment. The credential is read only after `curl` is found, and never appears in argv, the config file, receipts or errors; provider error text is redacted and any copy of the key is removed.
 
 Bedrock is bearer-only in this cut: a Bedrock API key from `AWS_BEARER_TOKEN_BEDROCK` or a configured reference. The AWS credential chain the PRD names (named profiles, SSO, SigV4) is not supported yet. A config that sets `aws_profile` or `bedrock_auth = "sigv4"` gets status `unavailable` with the reason "AWS credential chain (profiles, SigV4) not supported", before any credential is read. Every Bedrock receipt carries `auth: "bedrock_api_key"` and that sentence under `limits`.
 
 ## Claude Code
 
-`claude` runs as `claude -p --output-format json --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources "" --no-session-persistence --safe-mode --disable-slash-commands --permission-mode dontAsk --system-prompt <fixed text>`, plus `--model` and `--max-budget-usd` when set. The prompt goes on stdin. It runs in a new empty 0700 directory, removed afterwards, with an environment rebuilt from `PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM`, `USER`, `LOGNAME`, `TMPDIR`, `CLAUDE_CONFIG_DIR` and `claude_pass_env`, plus `DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The process group is killed at `timeout_s`. A result that shows a `tool_use` event, more than one turn or a permission denial is `tool_activity`. The receipt records `claude --version`.
+`claude` runs as `claude -p --output-format stream-json --verbose --include-hook-events --include-partial-messages --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources "" --no-session-persistence --safe-mode --disable-slash-commands --permission-mode dontAsk --system-prompt <fixed text>`, plus `--model` and `--max-budget-usd` when set. Every flag is listed by `claude --help` 2.1.346. The prompt goes on stdin. It runs in a new empty 0700 directory, removed afterwards, with an environment rebuilt from `PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM`, `USER`, `LOGNAME`, `TMPDIR`, `CLAUDE_CONFIG_DIR` and `claude_pass_env`, plus `DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The process group is killed at `timeout_s`. The receipt records `claude --version`.
 
-Admin-managed Claude Code policy settings and managed-plugin hooks still apply under `--safe-mode`; Agentdog cannot turn them off. The CLI sends the evidence to whichever backend its login uses.
+Admin-managed policy settings and the hooks of managed plugins still apply under `--safe-mode`, so the adapter fails closed in two steps.
+
+1. Before `claude` starts, Agentdog checks the managed-policy paths with lstat and a bounded read. On macOS these are `/Library/Application Support/ClaudeCode/managed-settings.json`, `managed-mcp.json` and the `managed-settings.d/*.json` drop-ins in the same folder, `/Library/Managed Preferences/com.anthropic.claudecode.plist`, and `/Library/Managed Preferences/<user>/com.anthropic.claudecode.plist`. Plists are read through `/usr/bin/plutil -convert json`. On Linux these are `/etc/claude-code/managed-settings.json`, `managed-mcp.json` and `managed-settings.d/*.json`. A file that names `hooks`, `enabledPlugins`, `extraKnownMarketplaces`, `mcpServers` or `managedMcpServers` at any depth, or that cannot be read or parsed, gives status `unavailable` with the reason "managed policy may run hooks/plugins", and `claude` is not started. The receipt's `managed_policy` lists each path as `absent`, `present_clean` or `present_blocking`.
+2. While `claude` runs, each stdout line is checked. The first event must be `{"type":"system","subtype":"init"}` with empty `tools`, `mcp_servers` and `plugins` lists. A missing, unrecognised or non-empty init event, or any hook event, kills the process group and gives `unavailable`. A tool event (a `tool_use` content block start, a tool result, or any event type naming a tool) kills the group at once and gives `tool_activity`. Other events are discarded; only the final `result` event is kept. A result without `num_turns`, with more than one turn, or with a permission denial is `invalid_response` or `tool_activity`.
+
+The field names in step 2 are assumptions about Claude Code's stream-json output; an unknown shape fails closed. Organization settings delivered remotely are not visible to step 1; step 2 catches their hooks, plugins and MCP servers when the CLI reports them on the stream. The CLI sends the evidence to whichever backend its login uses.
 
 ## Incident v1
 
@@ -104,13 +109,13 @@ Admin-managed Claude Code policy settings and managed-plugin hooks still apply u
 
 The prompt template is [explain.md](explain.md), compiled into the binary. The model must answer with one JSON object holding exactly `summary`, `likely_cause`, `suggested_checks` (up to 8), `confidence` (`low`, `medium` or `high`) and `evidence_refs` (at least one id from the incident). Anything else is `invalid_response`.
 
-The receipt holds `status`, `provider`, `model`, `agentdog.version` and `agentdog.build_sha`, `transport` (path and version line), `auth` and `limits` (Bedrock: `bedrock_api_key` and the credential-chain limit; otherwise `null` and `[]`), `latency_ms`, `explanation` or `error` (`kind`, `detail`), the incident header with the redaction rules hit, and the redacted `evidence`.
+The receipt holds `status`, `provider`, `model`, `agentdog.version` and `agentdog.build_sha`, `transport` (path and version line), `auth` and `limits` (Bedrock: `bedrock_api_key` and the credential-chain limit; otherwise `null` and `[]`), `managed_policy` (Claude Code only; otherwise `null`), `latency_ms`, `explanation` or `error` (`kind`, `detail`), the incident header with the redaction rules hit, and the redacted `evidence`.
 
 | `status` | Meaning |
 | --- | --- |
 | `ok` | schema-checked explanation |
 | `off` | no provider configured |
-| `unavailable` | adapter disabled (Codex), or Bedrock asked for the AWS credential chain |
+| `unavailable` | adapter disabled (Codex), Bedrock asked for the AWS credential chain, or Claude Code isolation not proven (managed policy, init event, hook event) |
 | `transport_unavailable` | `curl` or `claude` not found or not startable |
 | `credential_missing` | the referenced variable or keychain item is absent |
 | `auth_denied` | HTTP 401 or 403, or a Claude login error |
