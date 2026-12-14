@@ -134,7 +134,7 @@ Source `status` values: `read` or `absent` for `claude-code` (`unreadable` when 
 
 `truncated` is `true` when the scan stopped at its limit of 200,000 files per source; the counts are then a lower bound and every row's `counts` is `partial`.
 
-Cost grows with the logs read. The figures below are for Claude Code transcripts. On a host with 28 GB of transcripts, measured with the release local-only build: the default window read 16,618 files in 31 s wall time (17 s CPU, 78 MB peak resident memory); `--all` read 39,602 files in 77 s (42 s CPU, 145 MB).
+Cost grows with the logs read. On a host with tens of GB of Claude Code transcripts, the default window takes tens of seconds and `--all` takes minutes, with peak memory in the low hundreds of MB. Codex session files are cheaper to scan, because most of their lines are skipped before parsing.
 
 ## Privacy
 
