@@ -5,7 +5,8 @@ Reads model usage and cost from a provider account, only when an operator runs t
 ```sh
 agentdog account openrouter
 agentdog account bedrock --aws-profile NAME [--since WINDOW] [--config FILE] [--json | --text]
-agentdog account vertex --gcp-project ID [--since WINDOW] [--config FILE] [--json | --text]
+agentdog account vertex --gcp-project ID (--gcloud-config NAME | --gcloud-account EMAIL)
+                       [--since WINDOW] [--config FILE] [--json | --text]
 ```
 
 `openrouter` is described in the [AI threat guide](ai-threats.md). The rest of this page covers `bedrock` and `vertex`.
@@ -14,9 +15,12 @@ agentdog account vertex --gcp-project ID [--since WINDOW] [--config FILE] [--jso
 
 ## Identity
 
-The command uses only an identity you name: `--aws-profile` for Bedrock, `--gcp-project` for Vertex, or the same keys in the config file. A flag overrides the config. Agentdog never uses the shell's default identity. If no identity is named, the report status is `credential_missing` and no CLI starts.
+The command uses only an identity you name, by flag or by the same key in the config file. A flag overrides the config. Agentdog never uses the shell's default identity. If the identity is incomplete, the report status is `credential_missing` and no CLI starts.
 
-Each CLI runs with an empty environment. Agentdog copies back only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `USER` and `LOGNAME`, and sets `AWS_PAGER=""` and `CLOUDSDK_CORE_DISABLE_PROMPTS=1`. Agentdog does not pass `AWS_PROFILE`, access keys, `AWS_REGION`, `CLOUDSDK_*` or `GOOGLE_*` to the CLI. The profile or project goes on the command line as `--profile` or `--project`. gcloud uses the active account in its default config directory under `HOME`.
+- Bedrock needs `--aws-profile`. The profile goes on every `aws` call as `--profile`.
+- Vertex needs `--gcp-project` and a Google identity: `--gcloud-config` (a gcloud named configuration) or `--gcloud-account`, or both. A project alone does not choose the account, so without a named configuration or account gcloud would use its active account. Every `gcloud` call gets `--project`, `--configuration` and `--account` as named. `gcloud` and `bq` also get `CLOUDSDK_ACTIVE_CONFIG_NAME` and `CLOUDSDK_CORE_ACCOUNT` set to the named values. The report shows the configuration name, never the account email.
+
+Each CLI runs with an empty environment. Agentdog copies back only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `USER` and `LOGNAME`, and sets `AWS_PAGER=""` and `CLOUDSDK_CORE_DISABLE_PROMPTS=1`. Agentdog never passes `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_REGION`, an inherited `CLOUDSDK_*` variable (including `CLOUDSDK_CONFIG`) or `GOOGLE_*` to the CLI. The aws and gcloud config files are read from their default locations under `HOME`.
 
 ## Config file
 
@@ -28,6 +32,8 @@ The command reads only the `[account]` section and ignores other sections. The v
 | `aws_region` | region for the CloudWatch reads | `us-east-1` |
 | `gcp_project` | GCP project id | unset |
 | `gcp_project_label` | label shown in the report in place of the project id | `named` |
+| `gcloud_config` | gcloud named configuration to run as | unset |
+| `gcloud_account` | gcloud account email to run as | unset |
 | `vertex_billing_view` | BigQuery billing-export table or view, `project.dataset.view` | unset |
 | `aws_path`, `gcloud_path`, `bq_path`, `curl_path` | absolute path of each tool | first absolute `PATH` entry; `curl` uses `/usr/bin/curl`, then `/bin/curl` |
 
@@ -36,6 +42,7 @@ The command reads only the `[account]` section and ignores other sections. The v
 aws_profile = "billing-readonly"
 gcp_project = "my-project-id"
 gcp_project_label = "personal"
+gcloud_config = "billing-readonly"
 vertex_billing_view = "my-project-id.billing_export.gcp_billing_export_v1_XXXX"
 ```
 
@@ -46,13 +53,15 @@ All calls are read-only. A fixed allowlist is checked before each process starts
 | Provider | Figure | Source |
 | --- | --- | --- |
 | Bedrock | invocations, input and output tokens per model | `aws cloudwatch list-metrics` and `get-metric-data`, namespace `AWS/Bedrock`, metrics `Invocations`, `InputTokenCount`, `OutputTokenCount`, dimension `ModelId`, statistic Sum |
-| Bedrock | billed cost | `aws ce get-cost-and-usage`, region `us-east-1`, grouped by SERVICE. Only services whose name contains "Bedrock" are kept, including Marketplace model editions. |
+| Bedrock | billed cost, before credits | `aws ce get-cost-and-usage`, region `us-east-1`, `UnblendedCost` filtered to `RECORD_TYPE = Usage` and grouped by SERVICE. Only services whose name contains "Bedrock" are kept, including Marketplace model editions. |
 | Vertex | invocations and tokens per model | Cloud Monitoring `projects.timeSeries.list` for `aiplatform.googleapis.com/publisher/online_serving/model_invocation_count` and `token_count`, resource `aiplatform.googleapis.com/PublisherModel`, grouped by `model_user_id` |
-| Vertex | billed cost | `bq query` (a single `SELECT`) on `vertex_billing_view`, rows where `service.description = 'Vertex AI'`. Without a view the cost is `no_data`. |
+| Vertex | billed cost, before credits | `bq query` (a single `SELECT`) on `vertex_billing_view`: `SUM(cost)` of rows where `service.description = 'Vertex AI'`. The `credits` column is not subtracted. Without a view the cost is `no_data`. |
 
 `gcloud monitoring` has no verb that reads time series. Agentdog therefore gets a token with `gcloud auth print-access-token` and sends one GET through `curl`. The URL and the token go to `curl` on stdin, not on its command line. The Vertex metric names and the billing-export column names have not yet been checked against a live account.
 
 Bedrock usage lists only models that have CloudWatch metrics from the last 14 days. Cost is reported per UTC calendar day: the query covers the start day through today. `provider_estimated` is `true` when Cost Explorer marks part of the amount as not final. Agentdog computes no cost of its own.
+
+Both cost sources leave credits out: Bedrock reads usage line items only, so credits, refunds and tax are excluded, and the Vertex query does not subtract the `credits` column. The JSON therefore carries `cost.basis: "before_credits"`, and the text reads `cost 1.5 USD before credits`. When there is no cost source, `basis` is `null`. Agentdog has not yet confirmed on a live run that `bq` uses `CLOUDSDK_ACTIVE_CONFIG_NAME` and `CLOUDSDK_CORE_ACCOUNT` the way gcloud does.
 
 ## Statuses
 
