@@ -16,9 +16,8 @@ const SWAPUSAGE: &str = "macos:sysctl vm.swapusage";
 fn sysctl(name: &CStr) -> Result<Vec<u8>, Reason> {
     let mut len: libc::size_t = 0;
     // SAFETY: a null old-value pointer asks only for the size; no new value is passed.
-    let rc = unsafe {
-        libc::sysctlbyname(name.as_ptr(), ptr::null_mut(), &mut len, ptr::null_mut(), 0)
-    };
+    let rc =
+        unsafe { libc::sysctlbyname(name.as_ptr(), ptr::null_mut(), &mut len, ptr::null_mut(), 0) };
     if rc != 0 {
         return Err(last_os_reason());
     }
@@ -119,7 +118,13 @@ pub fn measurements() -> Vec<Measurement> {
     let load_names = ["load.avg_1m", "load.avg_5m", "load.avg_15m"];
     for (i, name) in load_names.into_iter().enumerate() {
         let value = load.map(|l| Value::Float(l[i]));
-        out.push(Measurement::new(name, "count", "macos:getloadavg", at, value));
+        out.push(Measurement::new(
+            name,
+            "count",
+            "macos:getloadavg",
+            at,
+            value,
+        ));
     }
 
     let (total, at) = observe(|| sysctl_uint(c"hw.memsize"));
@@ -145,8 +150,20 @@ pub fn measurements() -> Vec<Measurement> {
     });
     let swap_total = swap.map(|s| Value::Int(s.total));
     let swap_used = swap.map(|s| Value::Int(s.used));
-    out.push(Measurement::new("swap.total_bytes", "bytes", SWAPUSAGE, at, swap_total));
-    out.push(Measurement::new("swap.used_bytes", "bytes", SWAPUSAGE, at, swap_used));
+    out.push(Measurement::new(
+        "swap.total_bytes",
+        "bytes",
+        SWAPUSAGE,
+        at,
+        swap_total,
+    ));
+    out.push(Measurement::new(
+        "swap.used_bytes",
+        "bytes",
+        SWAPUSAGE,
+        at,
+        swap_used,
+    ));
 
     // Level: 1 normal, 2 warn, 4 critical.
     let (pressure, at) = observe(|| sysctl_uint(c"kern.memorystatus_vm_pressure_level"));

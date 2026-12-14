@@ -132,7 +132,10 @@ impl Report {
     /// Renders the schema-1 JSON document followed by a newline.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(4096);
-        let _ = write!(out, "{{\"schema_version\":{SCHEMA_VERSION},\"agentdog_version\":");
+        let _ = write!(
+            out,
+            "{{\"schema_version\":{SCHEMA_VERSION},\"agentdog_version\":"
+        );
         push_string(&mut out, self.agentdog_version);
         out.push_str(",\"os\":");
         push_string(&mut out, self.os);
@@ -177,7 +180,10 @@ impl Report {
                 Ok(v) => (format_value(v), "ok".to_string()),
                 Err(r) => ("-".to_string(), format!("unavailable ({})", r.as_str())),
             };
-            push_row(&mut out, [m.name, value.as_str(), m.unit, status.as_str(), m.source]);
+            push_row(
+                &mut out,
+                [m.name, value.as_str(), m.unit, status.as_str(), m.source],
+            );
         }
         out
     }
@@ -185,7 +191,10 @@ impl Report {
 
 /// Appends one aligned text-table row: name, value, unit, status, source.
 fn push_row(out: &mut String, [name, value, unit, status, source]: [&str; 5]) {
-    let _ = writeln!(out, "{name:<24} {value:>22} {unit:<8} {status:<30} {source}");
+    let _ = writeln!(
+        out,
+        "{name:<24} {value:>22} {unit:<8} {status:<30} {source}"
+    );
 }
 
 /// Appends one measurement object to `out`.
@@ -290,9 +299,18 @@ mod tests {
         assert_eq!(r.unavailable(), vec!["memory.pressure"]);
         assert_eq!(r.exit_code(), 0);
         let json = r.to_json();
-        assert!(json.contains("\"unavailable\":[\"memory.pressure\"]"), "{json}");
-        assert!(json.contains("\"value\":null,\"unit\":\"percent\""), "{json}");
-        assert!(json.contains("\"status\":\"unavailable\",\"reason\":\"unsupported\"}"), "{json}");
+        assert!(
+            json.contains("\"unavailable\":[\"memory.pressure\"]"),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"value\":null,\"unit\":\"percent\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"status\":\"unavailable\",\"reason\":\"unsupported\"}"),
+            "{json}"
+        );
         assert!(r.to_text().contains("unavailable (unsupported)"));
     }
 

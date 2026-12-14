@@ -62,8 +62,12 @@ pub fn parse_loadavg(text: &str) -> Option<[f64; 3]> {
 
 /// Parses the `some avg10` percentage from a `/proc/pressure/*` file.
 pub fn parse_psi_some_avg10(text: &str) -> Option<f64> {
-    let line = text.lines().find(|l| l.split_whitespace().next() == Some("some"))?;
-    let field = line.split_whitespace().find_map(|f| f.strip_prefix("avg10="))?;
+    let line = text
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some("some"))?;
+    let field = line
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("avg10="))?;
     parse_finite(field)
 }
 
@@ -239,7 +243,10 @@ mod tests {
             ),
             ("ID=example\nVERSION_ID=7\n", Some("7")),
             ("PRETTY_NAME='Single Quoted'\n", Some("Single Quoted")),
-            ("PRETTY_NAME=\"Has \\\"escape\\\"\"\n", Some("Has \"escape\"")),
+            (
+                "PRETTY_NAME=\"Has \\\"escape\\\"\"\n",
+                Some("Has \"escape\""),
+            ),
             ("PRETTY_NAME=\"\"\nVERSION_ID=3\n", Some("3")),
             ("# comment only\n", None),
         ];
@@ -293,7 +300,10 @@ mod tests {
     #[test]
     fn decode_sysctl_scalars() {
         assert_eq!(decode_uint(&4u32.to_ne_bytes()), Some(4));
-        assert_eq!(decode_uint(&17_179_869_184u64.to_ne_bytes()), Some(17_179_869_184));
+        assert_eq!(
+            decode_uint(&17_179_869_184u64.to_ne_bytes()),
+            Some(17_179_869_184)
+        );
         assert_eq!(decode_uint(&[1, 2]), None);
         assert_eq!(decode_c_string(b"15.1\0"), Some("15.1".to_string()));
         assert_eq!(decode_c_string(b"\0"), None);

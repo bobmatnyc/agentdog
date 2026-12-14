@@ -172,15 +172,18 @@ mod tests {
             (io::ErrorKind::Interrupted, Reason::ReadError),
         ];
         for (kind, want) in cases {
-            assert_eq!(reason_from_io(&io::Error::from(kind)), want, "kind={kind:?}");
+            assert_eq!(
+                reason_from_io(&io::Error::from(kind)),
+                want,
+                "kind={kind:?}"
+            );
         }
     }
 
     #[test]
     fn missing_source_yields_unavailable_and_degraded_coverage() {
-        let (outcome, at) = observe(|| {
-            read_text("/nonexistent-agentdog-fixture/meminfo").map(|_| Value::Int(0))
-        });
+        let (outcome, at) =
+            observe(|| read_text("/nonexistent-agentdog-fixture/meminfo").map(|_| Value::Int(0)));
         assert_eq!(outcome, Err(Reason::Unsupported));
         let mut report = collect();
         report.measurements.push(Measurement::new(
@@ -193,7 +196,10 @@ mod tests {
         assert_eq!(report.coverage(), "degraded");
         assert!(report.unavailable().contains(&"fixture.missing"));
         let json = report.to_json();
-        assert!(json.contains("{\"name\":\"fixture.missing\",\"value\":null,"), "{json}");
+        assert!(
+            json.contains("{\"name\":\"fixture.missing\",\"value\":null,"),
+            "{json}"
+        );
     }
 
     #[test]

@@ -72,7 +72,11 @@ fn main() -> ExitCode {
         }
         Ok(Command::Health { text }) => {
             let report = collect::collect();
-            emit(&if text { report.to_text() } else { report.to_json() });
+            emit(&if text {
+                report.to_text()
+            } else {
+                report.to_json()
+            });
             ExitCode::from(report.exit_code())
         }
         Err(()) => {

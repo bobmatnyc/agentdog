@@ -13,6 +13,11 @@ const MEMINFO: &str = "linux:/proc/meminfo";
 const LOADAVG: &str = "linux:/proc/loadavg";
 const STATVFS: &str = "statvfs(/)";
 
+/// Picks one field out of parsed meminfo.
+type MemField = fn(&MemInfo) -> Option<u64>;
+/// Picks one inode count out of a statvfs result.
+type FsField = fn(&RootFs) -> u64;
+
 /// Distribution name from `/etc/os-release` plus the kernel release from `uname`.
 pub fn os_version() -> String {
     let distro = read_text("/etc/os-release")
@@ -64,11 +69,11 @@ pub fn measurements() -> Vec<Measurement> {
     }
 
     let (mem, at) = observe(|| read_text("/proc/meminfo").map(|t| parse_meminfo(&t)));
-    let field = |get: fn(&MemInfo) -> Option<u64>| {
+    let field = |get: MemField| {
         mem.and_then(|m| get(&m).ok_or(Reason::ReadError))
             .map(Value::Int)
     };
-    let mem_fields: [(&'static str, fn(&MemInfo) -> Option<u64>); 4] = [
+    let mem_fields: [(&'static str, MemField); 4] = [
         ("memory.total_bytes", |m| m.total),
         ("memory.available_bytes", |m| m.available),
         ("swap.total_bytes", |m| m.swap_total),
@@ -79,9 +84,21 @@ pub fn measurements() -> Vec<Measurement> {
     }
 
     let psi = [
-        ("memory.pressure", "/proc/pressure/memory", "linux:/proc/pressure/memory"),
-        ("cpu.pressure", "/proc/pressure/cpu", "linux:/proc/pressure/cpu"),
-        ("io.pressure", "/proc/pressure/io", "linux:/proc/pressure/io"),
+        (
+            "memory.pressure",
+            "/proc/pressure/memory",
+            "linux:/proc/pressure/memory",
+        ),
+        (
+            "cpu.pressure",
+            "/proc/pressure/cpu",
+            "linux:/proc/pressure/cpu",
+        ),
+        (
+            "io.pressure",
+            "/proc/pressure/io",
+            "linux:/proc/pressure/io",
+        ),
     ];
     for (name, path, source) in psi {
         let (value, at) = observe(|| {
@@ -96,12 +113,12 @@ pub fn measurements() -> Vec<Measurement> {
     let (fs, at) = root_fs_bytes(&mut out);
     // Some filesystems (btrfs, for one) allocate inodes dynamically and report a zero
     // total; inode counts are not meaningful there.
-    let inodes = |get: fn(&RootFs) -> u64| match fs {
+    let inodes = |get: FsField| match fs {
         Ok(f) if f.files == 0 => Err(Reason::Unsupported),
         Ok(f) => Ok(Value::Int(get(&f))),
         Err(r) => Err(r),
     };
-    let inode_fields: [(&'static str, fn(&RootFs) -> u64); 2] = [
+    let inode_fields: [(&'static str, FsField); 2] = [
         ("fs.root.inodes_free", |f| f.favail),
         ("fs.root.inodes_total", |f| f.files),
     ];
