@@ -19,6 +19,8 @@ Build from a clean checkout with one command:
 cargo build --release --locked
 ```
 
+For the local-only build, which has no cloud account commands and no hosted explain providers and makes no network call except to `127.0.0.1`, add `--no-default-features`. See [docs/PRD.md](docs/PRD.md#local-only-build).
+
 The executable is `target/release/agentdog`. Run it:
 
 ```sh
@@ -26,6 +28,7 @@ The executable is `target/release/agentdog`. Run it:
 ./target/release/agentdog health         # read-only host health as JSON
 ./target/release/agentdog health --text  # the same report as a table
 ./target/release/agentdog inventory      # installed skills, global npm packages, agent CLIs
+./target/release/agentdog models         # local model use: Claude Code logs, Ollama, llama-server
 ./target/release/agentdog explain --incident fixtures/incidents/disk-reserve.json  # evidence; explanation when configured
 ./target/release/agentdog account bedrock --aws-profile NAME  # read-only usage and billed cost
 ```
@@ -33,6 +36,8 @@ The executable is `target/release/agentdog`. Run it:
 `health` only reads the host. It exits 0 when at least one measurement was read and 1 when none could be. A measurement it cannot read is listed under `unavailable` with a reason, and `coverage` becomes `degraded`.
 
 `inventory` lists installed agent skills, global npm packages and agent CLI launchers from manifests only; it never runs or sources anything it finds. See [docs/agent/inventory.md](docs/agent/inventory.md).
+
+`models` lists the models used on this machine with prompt, request and token counts from Claude Code session logs, and the models a local Ollama or llama-server holds. A count it cannot know is `unknown`, never 0. It keeps no prompt text and writes no file. See [docs/agent/models.md](docs/agent/models.md).
 
 `explain` is off by default: it prints an incident's redacted evidence and, only when a provider is configured, asks it for an explanation. See [docs/agent/explain-config.md](docs/agent/explain-config.md).
 
