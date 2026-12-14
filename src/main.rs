@@ -181,7 +181,7 @@ fn main() -> ExitCode {
                 emit(&format!("{report}\n"));
                 ExitCode::SUCCESS
             }
-            Err(reason) => fail("account", &reason, 1),
+            Err(reason) => fail("account", reason, 1),
         },
         #[cfg(feature = "cloud-account")]
         Ok(Command::AccountCloud(opts)) => match account::run_cloud(&opts) {
