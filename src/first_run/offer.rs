@@ -161,6 +161,7 @@ mod tests {
             claude: vec![sig("launcher"), sig("config_dir"), sig("launcher")],
             codex: vec![],
             harnesses: vec!["claude_code"],
+            ..Found::default()
         }
     }
 
