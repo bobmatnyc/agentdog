@@ -129,10 +129,19 @@ fn request(cfg: &Config, model: &str, prompt: &Prompt) -> (String, String) {
             cfg.region,
             path_segment(model)
         );
+        let resource = model.rsplit('/').next().unwrap_or(model);
+        let is_ergo = resource.starts_with("amazon.ergo-")
+            || resource
+                .split_once('.')
+                .is_some_and(|(_, id)| id.starts_with("amazon.ergo-"));
+        let mut inference = json!({"maxTokens": cfg.max_output_tokens});
+        if !is_ergo {
+            inference["temperature"] = json!(0);
+        }
         let body = json!({
             "system": [{"text": prompt.system}],
             "messages": [{"role": "user", "content": [{"text": prompt.user}]}],
-            "inferenceConfig": {"maxTokens": cfg.max_output_tokens, "temperature": 0},
+            "inferenceConfig": inference,
         });
         return (url, body.to_string());
     }
@@ -334,6 +343,17 @@ mod tests {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["messages"][0]["content"][0]["text"], "u");
         assert_eq!(v["system"][0]["text"], "s");
+        assert_eq!(v["inferenceConfig"]["temperature"], 0);
+        for model in [
+            "us.amazon.ergo-1.0",
+            "amazon.ergo-1.0",
+            "arn:aws:bedrock:x/inference-profile/us.amazon.ergo-1.0",
+        ] {
+            let (_, body) = request(&cfg, model, &p);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert!(v["inferenceConfig"].get("temperature").is_none());
+            assert_eq!(v["inferenceConfig"]["maxTokens"], cfg.max_output_tokens);
+        }
     }
 
     #[test]
