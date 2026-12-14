@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 description = "Performance, security and maintenance monitor for macOS and Linux"
 repository = "https://github.com/bobmatnyc/agentdog"
+license = "MIT"
 publish = false
 build = "build.rs"
 
