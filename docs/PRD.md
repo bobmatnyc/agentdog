@@ -11,8 +11,25 @@ Host health, installed-tool inventory, and redacted incident evidence must work 
 | Is my laptop under pressure? | `agentdog health --text` | A snapshot of host measurements. Unavailable measurements include a reason. |
 | Which agent tools are installed? | `agentdog inventory` | Installed skills, global npm packages and recognized CLI launchers. The report names paths the scanner could not inspect. |
 | Why did a job stop? | `agentdog explain --incident FILE` | Redacted evidence for the incident. A configured provider can add an explanation with references to that evidence. |
+| Which models are used on this machine, and how much? | `agentdog models` | Each model seen in Claude Code session logs, with prompt, request and token counts, plus models loaded or installed in a local Ollama or llama-server. A count Agentdog cannot know shows as unknown, never zero. [Models reference](agent/models.md) |
 
 For example, a compiler can exhaust its build’s 8 GiB memory limit while the host still has 41 GiB available. The kernel record identifies the affected build. The host pressure reading tells you whether other workloads are also short of memory. You can inspect both pieces of evidence in the [sample incident](../fixtures/incidents/build-oom.json).
+
+## Local-only build
+
+Agentdog has a local-only build that needs no cloud account, cloud CLI or sign-in, and makes no network call except to loopback (`127.0.0.1`). Build it with `cargo build --release --no-default-features`. The default build adds two cargo features: `cloud-account` (the `account openrouter|bedrock|vertex` commands) and `hosted-explain` (the `explain` providers that call a hosted model). The local build compiles both out: `account` is an unknown command there (exit 2), and `explain` with a hosted provider configured is refused (exit 2). `health`, `inventory`, `models` and `explain` with inference off work in both builds.
+
+V1 of the local build answers one question: which models are used on this machine, and how much. `agentdog models` reports:
+
+- Model use recorded by local clients. V1 reads Claude Code session logs from both `$CLAUDE_CONFIG_DIR` and `~/.claude`, each once: per model, first and last time, human prompts, model requests and input, output and cache tokens. By default it reads transcripts modified in the last 7 days; `--all` reads all history. The report states the window.
+- Local runtimes. V1 probes Ollama and llama-server on their default loopback ports and lists the models they have loaded or installed. A runtime does not record how often a model was used, so those counts are unknown.
+- Other agent clients found by the inventory, such as Codex, as discovered with unknown usage. V1 has no reader for their logs.
+
+Rules for V1:
+
+- A count Agentdog cannot know is reported as unknown, never as zero.
+- No prompt text, response text or tool output appears in the output, and `models` writes no file. Each run reads the logs in its window from the start, so two runs over unchanged logs give identical output. There is no cursor, cache, daemon or database.
+- Follow-ups, not V1: a Codex session reader, a configurable window, and LM Studio probes.
 
 ## AI threats and provider access
 

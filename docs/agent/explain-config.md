@@ -10,6 +10,8 @@ Inference is off by default. With no `--config`, or with `provider = "off"`, the
 
 Exit codes: 0 for a receipt, including a typed provider failure; 2 for a usage, incident or config error, with the reason on stderr.
 
+The local-only build (`--no-default-features`) has no hosted providers: the `hosted-explain` feature that holds the HTTP and `claude -p` adapters is compiled out. There, `off` and `codex` behave as below, and any other provider is refused with exit 2. See the [product requirements](../PRD.md#local-only-build).
+
 ## Providers
 
 | `provider` | Adapter | Default model (configurable) | Default credential reference |

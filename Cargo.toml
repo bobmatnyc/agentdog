@@ -15,6 +15,15 @@ libc = "0.2.155"
 # Used only to parse package.json and the baseline, and to render the inventory JSON.
 serde_json = "1.0.157"
 
+# #32: `--no-default-features` is the local-only build: no network call except to
+# 127.0.0.1. Each feature holds one hosted surface. Docs: docs/PRD.md#local-only-build.
+[features]
+default = ["cloud-account", "hosted-explain"]
+# `account openrouter|bedrock|vertex`: provider usage and cost readers.
+cloud-account = []
+# `explain` providers that call a hosted model (HTTP over curl, `claude -p`).
+hosted-explain = []
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

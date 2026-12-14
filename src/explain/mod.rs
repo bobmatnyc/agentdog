@@ -8,10 +8,15 @@
 //! touching the host, or make one bounded provider call and print a receipt.
 //! Docs: docs/agent/explain-config.md.
 // See #3
+// #32: the local-only build compiles the hosted adapters out; the provider-call support
+// they share (limiter, prompt, stream parsing) then has no caller.
+#![cfg_attr(not(feature = "hosted-explain"), allow(dead_code))]
 
 mod child;
+#[cfg(feature = "hosted-explain")]
 mod claude;
 mod config;
+#[cfg(any(feature = "cloud-account", feature = "hosted-explain"))]
 mod http;
 mod incident;
 mod policy;
@@ -25,10 +30,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "cloud-account")]
 pub(crate) use child::{ChildError, run as run_bounded};
 pub use config::Provider;
 // #26: the account cloud readers reuse the config value parser.
+#[cfg(feature = "cloud-account")]
 pub(crate) use config::{Val, abs_path, parse_value, string, strip_comment};
+#[cfg(feature = "cloud-account")]
 pub(crate) use http::{SYSTEM_CURL, discover_curl};
 use incident::Explanation;
 pub use receipt::Receipt;
@@ -245,6 +253,9 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
     if let Some(name) = &opts.provider {
         cfg.provider = Provider::parse(name).ok_or_else(|| format!("unknown provider `{name}`"))?;
     }
+    if let Some(refusal) = local_build_refusal(cfg.provider) {
+        return Err(refusal);
+    }
     let incident = incident::parse_incident(&read_small(
         &opts.incident,
         incident::INCIDENT_MAX_BYTES,
@@ -272,9 +283,8 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
     let prompt = prompt::build(&incident)?;
     receipt.model = cfg.model();
     let start = Instant::now();
-    let call = limiter.call(cfg.max_calls_per_run, || match cfg.provider {
-        Provider::ClaudeCode => claude::explain(&cfg, &prompt, &incident, host),
-        _ => http::explain(&cfg, &prompt, &incident, host),
+    let call = limiter.call(cfg.max_calls_per_run, || {
+        hosted_call(&cfg, &prompt, &incident, host)
     });
     receipt.latency_ms = Some(start.elapsed().as_millis());
     match call {
@@ -287,6 +297,59 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
         Err(f) => receipt.outcome = Err(f),
     }
     Ok(receipt)
+}
+
+/// Makes the one hosted provider call.
+#[cfg(feature = "hosted-explain")]
+fn hosted_call(
+    cfg: &config::Config,
+    prompt: &prompt::Prompt,
+    incident: &incident::Incident,
+    host: &dyn Host,
+) -> Call {
+    match cfg.provider {
+        Provider::ClaudeCode => claude::explain(cfg, prompt, incident, host),
+        _ => http::explain(cfg, prompt, incident, host),
+    }
+}
+
+/// Unreachable in the local-only build: `local_build_refusal` stops every hosted
+/// provider first. Kept so `run` reads the same in both builds.
+#[cfg(not(feature = "hosted-explain"))]
+fn hosted_call(
+    cfg: &config::Config,
+    _prompt: &prompt::Prompt,
+    _incident: &incident::Incident,
+    _host: &dyn Host,
+) -> Call {
+    Call {
+        model: None,
+        transport: None,
+        policy: None,
+        result: Err(Failure::new(
+            Kind::Unavailable,
+            local_build_refusal(cfg.provider).unwrap_or_default(),
+        )),
+    }
+}
+
+/// #32: the local-only build refuses a provider that would call a hosted model.
+///
+/// Why: that build promises no network call except to loopback; the adapters are
+/// compiled out, so a configured hosted provider is a config error, not a silent `off`.
+/// What: `Some(reason)` for every provider except `off` and `codex` (which never calls
+/// out) when built without `hosted-explain`; always `None` with it.
+/// Test: `local_build_refuses_hosted_providers`, `local_binary_has_no_hosted_path`
+/// (tests/models.rs).
+fn local_build_refusal(provider: Provider) -> Option<String> {
+    if cfg!(feature = "hosted-explain") || matches!(provider, Provider::Off | Provider::Codex) {
+        return None;
+    }
+    Some(format!(
+        "provider `{}` calls a hosted model, and this local-only build has no hosted \
+         providers (built without the `hosted-explain` feature)",
+        provider.as_str()
+    ))
 }
 
 #[cfg(test)]
