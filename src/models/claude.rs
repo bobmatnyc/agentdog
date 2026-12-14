@@ -1,0 +1,509 @@
+//! Claude Code session-log reader: per-model prompt, request and token counts.
+//!
+//! Why: #32. Claude Code is the local client that leaves usage metadata on disk, so its
+//! transcripts are the one trustworthy local record of which models were used and how
+//! much. No prompt text may survive the read.
+//! What: `scan` walks `*.jsonl` files under the projects directory, parses each bounded
+//! line, and aggregates into rows keyed by model. It keeps counts, model names and
+//! timestamps only; message content is inspected for its shape and dropped.
+//! Test: the unit tests below and `tests/models.rs`.
+// #32: see docs/agent/models.md for the record rules.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::clean;
+
+/// Lines longer than this are skipped and counted, never buffered.
+pub const MAX_LINE: usize = 16 * 1024 * 1024;
+/// Files read per scan; past it the scan stops and is marked truncated.
+pub const MAX_FILES: usize = 200_000;
+/// Directory levels below the projects directory: project/session/subagents/file.
+const MAX_DEPTH: usize = 4;
+
+/// Harness-inserted text in a user record: not something a person typed to the model.
+const HARNESS_TAGS: &[&str] = &[
+    "task-notification",
+    "system-reminder",
+    "local-command-stdout",
+    "local-command-stderr",
+    "local-command-caveat",
+    "bash-input",
+    "bash-stdout",
+    "bash-stderr",
+    "user-prompt-submit-hook",
+];
+
+/// Counts for one model, or for prompts no request answered (`None` model).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Row {
+    pub prompts: u64,
+    pub requests: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: Option<u64>,
+    pub cache_creation: Option<u64>,
+    /// Counted requests missing `input_tokens` or `output_tokens`.
+    pub without_usage: u64,
+    pub first: Option<String>,
+    pub last: Option<String>,
+}
+
+impl Row {
+    fn seen(&mut self, ts: Option<&str>) {
+        let Some(ts) = ts else { return };
+        if self.first.as_deref().is_none_or(|f| ts < f) {
+            self.first = Some(ts.to_string());
+        }
+        if self.last.as_deref().is_none_or(|l| ts > l) {
+            self.last = Some(ts.to_string());
+        }
+    }
+}
+
+/// The outcome of one scan.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// `read`, `absent` or `unreadable`.
+    pub status: &'static str,
+    pub files: u64,
+    pub malformed: u64,
+    pub oversize: u64,
+    pub unreadable: u64,
+    pub truncated: bool,
+    pub rows: BTreeMap<Option<String>, Row>,
+}
+
+/// Global de-duplication: a resumed session can copy earlier records into a new file.
+#[derive(Default)]
+struct Seen {
+    requests: HashSet<u64>,
+    prompts: HashSet<u64>,
+}
+
+fn hash_of(parts: &[Option<&str>]) -> u64 {
+    let mut h = DefaultHasher::new();
+    parts.hash(&mut h);
+    h.finish()
+}
+
+/// Reads every transcript under `dir`. A missing directory is `absent`, not an error.
+pub fn scan(dir: &Path) -> Scan {
+    let mut out = Scan::default();
+    let mut files = Vec::new();
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            out.status = "unreadable";
+            return out;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            out.status = "absent";
+            return out;
+        }
+        Err(_) => {
+            out.status = "unreadable";
+            return out;
+        }
+    }
+    if walk(dir, 0, &mut files, &mut out).is_err() {
+        out.status = "unreadable";
+        return out;
+    }
+    out.status = "read";
+    files.sort();
+    let mut seen = Seen::default();
+    for path in files {
+        match File::open(&path) {
+            Ok(f) => {
+                out.files += 1;
+                if read_file(BufReader::new(f), &mut out, &mut seen).is_err() {
+                    out.unreadable += 1;
+                }
+            }
+            Err(_) => out.unreadable += 1,
+        }
+    }
+    out
+}
+
+/// Collects `*.jsonl` regular files; links are never followed. `Err` only for `dir`
+/// itself at depth 0; a deeper unreadable directory is counted.
+fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, out: &mut Scan) -> Result<(), ()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) if depth > 0 => {
+            out.unreadable += 1;
+            return Ok(());
+        }
+        Err(_) => return Err(()),
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        if ft.is_dir() && depth < MAX_DEPTH {
+            walk(&path, depth + 1, files, out)?;
+        } else if ft.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
+            if files.len() >= MAX_FILES {
+                out.truncated = true;
+                return Ok(());
+            }
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Calls `f` with each line (without its newline), or `None` for a line over `max`.
+/// Memory stays bounded by `max` plus the reader's buffer.
+fn for_each_line<R: BufRead>(
+    mut r: R,
+    max: usize,
+    mut f: impl FnMut(Option<&[u8]>),
+) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    let mut over = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            if over {
+                f(None);
+            } else if !line.is_empty() {
+                f(Some(&line));
+            }
+            return Ok(());
+        }
+        let (chunk, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (&buf[..i], i + 1),
+            None => (buf, buf.len()),
+        };
+        let ends = done > chunk.len();
+        if !over && line.len() + chunk.len() <= max {
+            line.extend_from_slice(chunk);
+        } else {
+            over = true;
+            line.clear();
+        }
+        r.consume(done);
+        if ends {
+            if over {
+                f(None);
+            } else {
+                f(Some(&line));
+            }
+            line.clear();
+            over = false;
+        }
+    }
+}
+
+/// Prompts waiting for the next request in the same file.
+#[derive(Default)]
+struct Pending {
+    prompts: u64,
+    row: Row,
+}
+
+fn read_file<R: BufRead>(r: R, out: &mut Scan, seen: &mut Seen) -> std::io::Result<()> {
+    let mut pending = Pending::default();
+    for_each_line(r, MAX_LINE, |line| match line {
+        None => out.oversize += 1,
+        Some(line) => record(line, out, seen, &mut pending),
+    })?;
+    if pending.prompts > 0 {
+        merge_pending(out.rows.entry(None).or_default(), &mut pending);
+    }
+    Ok(())
+}
+
+fn merge_pending(row: &mut Row, pending: &mut Pending) {
+    row.prompts += pending.prompts;
+    row.seen(pending.row.first.as_deref());
+    row.seen(pending.row.last.as_deref());
+    *pending = Pending::default();
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn record(line: &[u8], out: &mut Scan, seen: &mut Seen, pending: &mut Pending) {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return;
+    }
+    // Only user and assistant records matter; skip the rest before parsing.
+    if !contains(line, b"\"user\"") && !contains(line, b"\"assistant\"") {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        out.malformed += 1;
+        return;
+    };
+    let ts = timestamp(&v);
+    match v["type"].as_str() {
+        Some("assistant") => request(&v, ts.as_deref(), out, seen, pending),
+        Some("user") if is_human_prompt(&v) => {
+            let uuid = v["uuid"].as_str();
+            if uuid.is_some() && !seen.prompts.insert(hash_of(&[uuid])) {
+                return;
+            }
+            pending.prompts += 1;
+            pending.row.seen(ts.as_deref());
+        }
+        _ => {}
+    }
+}
+
+fn request(v: &Value, ts: Option<&str>, out: &mut Scan, seen: &mut Seen, pending: &mut Pending) {
+    let m = &v["message"];
+    let Some(model) = m["model"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "<synthetic>")
+    else {
+        return;
+    };
+    let ids = [m["id"].as_str(), v["requestId"].as_str()];
+    let key = if ids.iter().any(Option::is_some) {
+        Some(hash_of(&ids))
+    } else {
+        v["uuid"].as_str().map(|u| hash_of(&[None, None, Some(u)]))
+    };
+    if key.is_some_and(|k| !seen.requests.insert(k)) {
+        return;
+    }
+    let row = out.rows.entry(Some(clean(model))).or_default();
+    row.requests += 1;
+    row.seen(ts);
+    if pending.prompts > 0 {
+        merge_pending(row, pending);
+    }
+    let u = &m["usage"];
+    match (u["input_tokens"].as_u64(), u["output_tokens"].as_u64()) {
+        (Some(i), Some(o)) => {
+            row.input = row.input.saturating_add(i);
+            row.output = row.output.saturating_add(o);
+        }
+        _ => row.without_usage += 1,
+    }
+    for (field, slot) in [
+        ("cache_read_input_tokens", &mut row.cache_read),
+        ("cache_creation_input_tokens", &mut row.cache_creation),
+    ] {
+        if let Some(n) = u[field].as_u64() {
+            *slot = Some(slot.unwrap_or(0).saturating_add(n));
+        }
+    }
+}
+
+/// A plausible RFC 3339 timestamp, or `None`; never arbitrary record text.
+fn timestamp(v: &Value) -> Option<String> {
+    let s = v["timestamp"].as_str()?;
+    let ok = (10..=40).contains(&s.len())
+        && s.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-:.+".contains(&b));
+    ok.then(|| s.to_string())
+}
+
+/// A user record a person typed: not meta, sidechain, compact summary or tool result.
+fn is_human_prompt(v: &Value) -> bool {
+    let flag = |k: &str| v[k].as_bool() == Some(true);
+    if flag("isMeta") || flag("isSidechain") || flag("isCompactSummary") {
+        return false;
+    }
+    if v.get("toolUseResult").is_some() {
+        return false;
+    }
+    let m = &v["message"];
+    if m["role"].as_str().is_some_and(|r| r != "user") {
+        return false;
+    }
+    match &m["content"] {
+        Value::String(s) => typed_text(s),
+        Value::Array(blocks) => {
+            let kind = |b: &Value| b["type"].as_str().unwrap_or("").to_string();
+            if blocks.iter().any(|b| kind(b) == "tool_result") {
+                return false;
+            }
+            blocks.iter().any(|b| match kind(b).as_str() {
+                "image" => true,
+                "text" => b["text"].as_str().is_some_and(typed_text),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Text a person typed, as opposed to harness-inserted text or an interrupt marker.
+fn typed_text(s: &str) -> bool {
+    let t = s.trim_start();
+    if t.is_empty() || t.starts_with("[Request interrupted by user") {
+        return false;
+    }
+    let Some(rest) = t.strip_prefix('<') else {
+        return true;
+    };
+    let tag: String = rest.chars().take_while(|&c| c != '>').collect();
+    !HARNESS_TAGS.contains(&tag.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(lines: &[&str]) -> Scan {
+        let mut out = Scan::default();
+        let mut seen = Seen::default();
+        let text = lines.join("\n");
+        read_file(text.as_bytes(), &mut out, &mut seen).unwrap();
+        out
+    }
+
+    fn user(extra: &str, content: &str) -> String {
+        format!(
+            r#"{{"type":"user","uuid":"{extra}","message":{{"role":"user","content":{content}}}{}}}"#,
+            if extra.starts_with("meta") {
+                r#","isMeta":true"#
+            } else if extra.starts_with("side") {
+                r#","isSidechain":true"#
+            } else {
+                ""
+            }
+        )
+    }
+
+    fn assistant(id: &str, req: &str, model: &str, usage: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"2026-12-14T12:00:0{}Z","requestId":"{req}","message":{{"id":"{id}","model":"{model}","usage":{usage}}}}}"#,
+            id.len()
+        )
+    }
+
+    /// Only typed text counts as a prompt; tool results, meta, sidechain, harness tags
+    /// and interrupt markers do not.
+    #[test]
+    fn human_prompt_rules() {
+        let cases = [
+            (user("p1", r#""hello""#), true),
+            (user("p2", r#"[{"type":"text","text":"hi"}]"#), true),
+            (user("p3", r#"[{"type":"image","source":{}}]"#), true),
+            (
+                user("p4", r#""<command-name>/review</command-name>""#),
+                true,
+            ),
+            (user("p5", r#""<div>typed markup</div>""#), true),
+            (
+                user("t1", r#"[{"type":"tool_result","content":"x"}]"#),
+                false,
+            ),
+            (user("meta1", r#""hello""#), false),
+            (user("side1", r#""hello""#), false),
+            (
+                user("h1", r#""<task-notification>x</task-notification>""#),
+                false,
+            ),
+            (
+                user("h2", r#""  <system-reminder>x</system-reminder>""#),
+                false,
+            ),
+            (
+                user(
+                    "i1",
+                    r#"[{"type":"text","text":"[Request interrupted by user]"}]"#,
+                ),
+                false,
+            ),
+            (user("e1", r#""""#), false),
+        ];
+        for (line, want) in cases {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(is_human_prompt(&v), want, "{line}");
+        }
+        let v: Value = serde_json::from_str(
+            r#"{"type":"user","toolUseResult":{},"message":{"role":"user","content":"x"}}"#,
+        )
+        .unwrap();
+        assert!(!is_human_prompt(&v));
+    }
+
+    /// Streaming chunks of one request count once; a synthetic placeholder never.
+    #[test]
+    fn requests_dedupe_on_message_and_request_id() {
+        let u = r#"{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":5}"#;
+        let out = run(&[
+            &user("p1", r#""q""#),
+            &assistant("m1", "r1", "m", u),
+            &assistant("m1", "r1", "m", u),
+            &assistant("m22", "r2", "m", u),
+            &assistant("m3", "r3", "<synthetic>", u),
+        ]);
+        let row = &out.rows[&Some("m".to_string())];
+        assert_eq!(
+            (row.prompts, row.requests, row.input, row.output),
+            (1, 2, 20, 4)
+        );
+        assert_eq!((row.cache_read, row.cache_creation), (Some(10), None));
+        assert_eq!(row.first.as_deref(), Some("2026-12-14T12:00:02Z"));
+        assert_eq!(row.last.as_deref(), Some("2026-12-14T12:00:03Z"));
+        assert_eq!(out.rows.len(), 1);
+    }
+
+    /// A request without usage is counted but leaves its tokens unknown, not zero.
+    #[test]
+    fn missing_usage_is_counted_not_zeroed() {
+        let out = run(&[&assistant("m1", "r1", "m", "{}"), "{not json \"user\""]);
+        let row = &out.rows[&Some("m".to_string())];
+        assert_eq!((row.requests, row.without_usage), (1, 1));
+        assert_eq!(out.malformed, 1);
+    }
+
+    /// A prompt no request answered lands in the `None` row.
+    #[test]
+    fn unanswered_prompt_has_no_model() {
+        let out = run(&[&user("p1", r#""q""#)]);
+        assert_eq!(out.rows[&None].prompts, 1);
+    }
+
+    /// Over-long lines are skipped and counted; the next line still parses.
+    #[test]
+    fn line_reader_skips_oversize_lines() {
+        let text = b"aaaa\nbbbbbbbbbb\ncc";
+        let mut seen = Vec::new();
+        for_each_line(&text[..], 5, |l| seen.push(l.map(<[u8]>::to_vec))).unwrap();
+        assert_eq!(
+            seen,
+            vec![Some(b"aaaa".to_vec()), None, Some(b"cc".to_vec())]
+        );
+        let mut n = 0;
+        let r = BufReader::with_capacity(2, &b"abcdefgh\nxy\n"[..]);
+        for_each_line(r, 4, |l| {
+            n += 1;
+            if n == 2 {
+                assert_eq!(l, Some(&b"xy"[..]));
+            } else {
+                assert_eq!(l, None);
+            }
+        })
+        .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    /// Timestamps are kept only when they look like RFC 3339.
+    #[test]
+    fn timestamp_rejects_free_text() {
+        let ts = |s: &str| timestamp(&serde_json::json!({ "timestamp": s }));
+        assert_eq!(
+            ts("2026-12-14T12:00:00.123Z").as_deref(),
+            Some("2026-12-14T12:00:00.123Z")
+        );
+        assert_eq!(ts("PRIVATE prompt words"), None);
+        assert_eq!(ts("2026"), None);
+    }
+}

@@ -282,6 +282,15 @@ fn findings(scanner: &Scanner, baseline: &BaselineState) -> Vec<Value> {
 }
 
 impl Report {
+    /// #32: harness labels of the agent clients found, for `agentdog models`.
+    pub fn harnesses(&self) -> BTreeSet<&'static str> {
+        self.scanner
+            .items
+            .values()
+            .filter_map(|i| i.harness)
+            .collect()
+    }
+
     /// 0 when at least one root was scanned, 1 when none was.
     pub fn exit_code(&self) -> u8 {
         u8::from(!self.scanner.roots.iter().any(|r| r.outcome == Ok(true)))

@@ -1,6 +1,8 @@
 //! End-to-end tests of `agentdog account bedrock|vertex` with fake `aws`, `gcloud`, `bq`
 //! and `curl` scripts. No test runs a real cloud CLI or makes a network request.
 // #26: read-only Bedrock and Vertex usage and cost receipts.
+// #32: `account` exists only in the cloud build; tests/models.rs covers its absence.
+#![cfg(feature = "cloud-account")]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;

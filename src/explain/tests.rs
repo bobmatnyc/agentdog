@@ -4,6 +4,8 @@
 //! replay canned responses, so they double as the mock server: no test touches the
 //! network or runs a real model. A counting `Host` proves which variables are read.
 // See #3
+// #32: the hosted-adapter tests and their fakes exist only with `hosted-explain`.
+#![cfg_attr(not(feature = "hosted-explain"), allow(dead_code, unused_imports))]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -221,6 +223,7 @@ fn codex_is_unavailable_without_host_access() {
 
 /// Bedrock is bearer-only: a config asking for the AWS credential chain is unavailable
 /// without any host access, and every Bedrock receipt states the limit.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn bedrock_credential_chain_is_unavailable() {
     let t = Tmp::new("bedrock-chain");
@@ -251,6 +254,7 @@ fn bedrock_credential_chain_is_unavailable() {
 }
 
 /// Item 4: each HTTP provider returns a schema-checked explanation through curl.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn http_providers_return_schema_checked_explanation() {
     let cases = [
@@ -313,6 +317,7 @@ fn http_providers_return_schema_checked_explanation() {
 }
 
 /// Items 6 and 3: every HTTP failure is typed, keeps the evidence and leaks no secret.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn http_status_codes_map_to_typed_errors() {
     let bad_ref = good_answer().replace("ev2", "ev9");
@@ -383,6 +388,7 @@ fn http_status_codes_map_to_typed_errors() {
 }
 
 /// Item 3: the canary reaches curl only through its stdin config, never argv or output.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn canary_secret_never_on_argv_or_receipt() {
     let c = canary();
@@ -415,6 +421,7 @@ fn canary_secret_never_on_argv_or_receipt() {
 /// Item 8: a credential-shaped string planted in evidence never reaches curl's stdin,
 /// for each provider and its own key shape (#3: Fireworks `fw_`, Bedrock `ABSK` and
 /// `bedrock-api-key-`).
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn planted_credential_never_reaches_curl_stdin() {
     let filler = "Q7xK2mP9vL4nR8sT1wY6zA3bC5dE0fG";
@@ -476,6 +483,7 @@ fn planted_credential_never_reaches_curl_stdin() {
 }
 
 /// Item 7: the per-run budget and single-flight lock refuse a call before any spawn.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn limiter_refuses_over_budget_and_concurrent_calls() {
     let t = Tmp::new("limit");
@@ -539,6 +547,7 @@ fn claude_result(answer: &str) -> String {
 
 /// Item 5: claude runs with the conditioning flags, in an empty temp dir, with a
 /// scrubbed environment and the prompt on stdin; its version is recorded.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn claude_runs_conditioned_and_records_version() {
     let t = Tmp::new("claude");
@@ -594,6 +603,7 @@ fn claude_runs_conditioned_and_records_version() {
 }
 
 /// Items 5 and 6: tool activity, timeout (with group kill), and a missing executable.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn claude_tool_activity_and_timeout_are_typed() {
     let t = Tmp::new("claude-bad");
@@ -693,6 +703,7 @@ fn claude_run(t: &Tmp, tail: &str, host: &TestHost) -> Value {
 
 /// #3: the stream must open with a clean init; a hook or tool event kills the group
 /// before the fake writes its next line, and a missing init is unavailable.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn claude_stream_fails_closed() {
     let host = TestHost::with_canary();
@@ -748,6 +759,7 @@ fn claude_stream_fails_closed() {
 /// #3: a managed-policy file that names hooks, plugins, marketplaces or MCP servers, or
 /// cannot be parsed, is unavailable before claude starts; absent and clean files pass.
 /// Every checked path is in the receipt.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn claude_managed_policy_preflight() {
     let t = Tmp::new("policy");
@@ -790,5 +802,42 @@ fn claude_managed_policy_preflight() {
         assert_eq!(v["managed_policy"][1]["state"], "present_blocking");
         assert!(v["transport"].is_null());
         assert!(!t.0.join("argv").exists(), "claude was started");
+    }
+}
+
+/// #32: the local-only build refuses every hosted provider before reading the incident,
+/// any variable or the keychain; `off` and `codex` still answer. With `hosted-explain`
+/// nothing is refused.
+#[test]
+fn local_build_refuses_hosted_providers() {
+    let t = Tmp::new("local-build");
+    for name in ["openrouter", "fireworks", "bedrock", "claude-code"] {
+        let host = TestHost::with_canary();
+        let refusal = local_build_refusal(Provider::parse(name).unwrap());
+        if cfg!(feature = "hosted-explain") {
+            assert_eq!(refusal, None, "{name}");
+            continue;
+        }
+        let opts = Options {
+            incident: t.0.join("never-read.json"),
+            provider: Some(name.into()),
+            ..Options::default()
+        };
+        let err = run(&opts, &host, &Limiter::default()).unwrap_err();
+        assert!(
+            err.contains("local-only build") && err.contains(name),
+            "{err}"
+        );
+        assert!(host.reads().is_empty(), "{name} read {:?}", host.reads());
+    }
+    for name in ["off", "codex"] {
+        assert_eq!(local_build_refusal(Provider::parse(name).unwrap()), None);
+        let r = explain_with(
+            &t,
+            &format!("provider = \"{name}\""),
+            &TestHost::with_canary(),
+            None,
+        );
+        assert!(["off", "unavailable"].contains(&r.status()), "{name}");
     }
 }

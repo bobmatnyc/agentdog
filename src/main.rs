@@ -1,15 +1,18 @@
-//! `agentdog` command-line entry point: `version`, read-only `health` and `inventory`,
-//! the off-by-default `explain`, and on-demand `account` usage readers.
+//! `agentdog` command-line entry point: `version`, read-only `health`, `inventory` and
+//! `models`, the off-by-default `explain`, and on-demand `account` usage readers.
 // See #1
 // See #12
 // See #3
+// #32: `account` exists only with the `cloud-account` feature; `models` in every build.
 
+#[cfg(feature = "cloud-account")]
 mod account;
 mod collect;
 mod explain;
 mod health;
 mod inventory;
 mod json;
+mod models;
 mod parse;
 mod redact;
 mod sha256;
@@ -18,7 +21,8 @@ mod time;
 use std::io::Write;
 use std::process::ExitCode;
 
-const USAGE: &str = "\
+// #32: the help text names only the commands and providers this build contains.
+const USAGE_COMMANDS: &str = "\
 Usage: agentdog <command>
 
 Commands:
@@ -27,11 +31,33 @@ Commands:
                             List installed agent skills, global npm packages and
                             agent CLI launchers (JSON by default); nothing found
                             is ever run
+  models [--json | --text] [--claude-projects DIR] [--bin-root DIR]...
+         [--ollama-port PORT] [--llama-server-port PORT]
+                            List models used on this machine from Claude Code
+                            logs and loopback Ollama and llama-server (JSON by
+                            default); an unknown count is never 0; see
+                            docs/agent/models.md
+";
+
+#[cfg(feature = "hosted-explain")]
+const USAGE_EXPLAIN: &str = "\
   explain --incident FILE [--provider NAME] [--config FILE] [--json | --text]
                             Print the incident's redacted evidence and, when a
                             provider is configured, its explanation (JSON by
                             default). Off unless configured; see
                             docs/agent/explain-config.md
+";
+
+#[cfg(not(feature = "hosted-explain"))]
+const USAGE_EXPLAIN: &str = "\
+  explain --incident FILE [--config FILE] [--json | --text]
+                            Print the incident's redacted evidence (JSON by
+                            default). This local-only build has no hosted
+                            providers; see docs/agent/explain-config.md
+";
+
+#[cfg(feature = "cloud-account")]
+const USAGE_ACCOUNT: &str = "\
   account openrouter        Read the last completed UTC day's provider usage (JSON)
   account bedrock --aws-profile NAME [--since WINDOW] [--config FILE]
                   [--json | --text]
@@ -41,6 +67,12 @@ Commands:
                             aws or gcloud CLI, for the named identity only
                             (window like 24h or 7d, default 24h); see
                             docs/agent/account.md
+";
+
+#[cfg(not(feature = "cloud-account"))]
+const USAGE_ACCOUNT: &str = "";
+
+const USAGE_TAIL: &str = "\
   version                   Print the agentdog version
   help                      Print this help
 
@@ -59,27 +91,40 @@ default scan and allow roots):
   --state-dir DIR           Keep the skill baseline in DIR
 ";
 
+/// The help text for this build.
+fn usage() -> String {
+    [USAGE_COMMANDS, USAGE_EXPLAIN, USAGE_ACCOUNT, USAGE_TAIL].concat()
+}
+
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
+    #[cfg(feature = "cloud-account")]
     AccountOpenRouter,
+    #[cfg(feature = "cloud-account")]
     AccountCloud(account::Options),
     Version,
     Help,
-    Health { text: bool },
+    Health {
+        text: bool,
+    },
     Inventory(inventory::Options),
     Explain(explain::Options),
+    Models(models::Options),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
 fn parse_args(args: &[String]) -> Result<Command, ()> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        #[cfg(feature = "cloud-account")]
         ["account", "openrouter"] => Ok(Command::AccountOpenRouter),
         // #26: read-only cloud usage and cost receipts.
+        #[cfg(feature = "cloud-account")]
         ["account", "bedrock", ..] => {
             account::parse_cloud(account::Cloud::Bedrock, &args[2..]).map(Command::AccountCloud)
         }
+        #[cfg(feature = "cloud-account")]
         ["account", "vertex", ..] => {
             account::parse_cloud(account::Cloud::Vertex, &args[2..]).map(Command::AccountCloud)
         }
@@ -89,6 +134,7 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         ["health", "--text"] => Ok(Command::Health { text: true }),
         ["inventory", ..] => inventory::parse(&args[1..]).map(Command::Inventory),
         ["explain", ..] => explain::parse(&args[1..]).map(Command::Explain),
+        ["models", ..] => models::parse(&args[1..]).map(Command::Models),
         _ => Err(()),
     }
 }
@@ -112,6 +158,7 @@ fn emit(text: &str) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
+        #[cfg(feature = "cloud-account")]
         Ok(Command::AccountOpenRouter) => match account::openrouter() {
             Ok(report) => {
                 emit(&format!("{report}\n"));
@@ -122,6 +169,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        #[cfg(feature = "cloud-account")]
         Ok(Command::AccountCloud(opts)) => match account::run_cloud(&opts) {
             // Exit 0 for any report, including a typed failure status, as `explain` does.
             Ok(report) => {
@@ -142,7 +190,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Help) => {
-            emit(USAGE);
+            emit(&usage());
             ExitCode::SUCCESS
         }
         Ok(Command::Health { text }) => {
@@ -188,8 +236,19 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Command::Models(opts)) => {
+            // Exit 0 for any report: an absent source is a result, not an error.
+            let env = |k: &str| std::env::var_os(k);
+            let report = models::run(&opts, &env);
+            emit(&if opts.text {
+                report.to_text()
+            } else {
+                report.to_json()
+            });
+            ExitCode::SUCCESS
+        }
         Err(()) => {
-            eprint!("{USAGE}");
+            eprint!("{}", usage());
             ExitCode::from(2)
         }
     }

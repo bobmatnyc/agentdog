@@ -3,6 +3,8 @@
 //! No test makes a network request or runs a model: the only real executable started is
 //! the system `curl --version`, in `path_curl_is_never_used`.
 // See #3
+// #32: tests that reach a hosted adapter run only with `hosted-explain`.
+#![cfg_attr(not(feature = "hosted-explain"), allow(dead_code, unused_imports))]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -104,6 +106,7 @@ fn usage_and_config_errors_exit_two() {
 }
 
 /// A fake `curl` first on PATH is not used: discovery checks /usr/bin/curl, then /bin/curl.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn path_curl_is_never_used() {
     let t = Tmp::new("pathcurl");
@@ -141,6 +144,7 @@ fn path_curl_is_never_used() {
     }
 }
 
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn configured_fake_curl_end_to_end_text() {
     let t = Tmp::new("e2e");
@@ -430,6 +434,7 @@ fn explain_via_mock(
 
 /// #3 criterion 2: each HTTP adapter reaches an `ok` receipt through the real curl
 /// against a 127.0.0.1 mock server, sending its own path, bearer header and body shape.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn mock_server_adapters_reach_ok_receipt_over_real_curl() {
     let cases = [
@@ -474,6 +479,7 @@ fn mock_server_adapters_reach_ok_receipt_over_real_curl() {
 
 /// #3 criterion 2: a non-2xx from the mock maps to its documented status for each
 /// adapter, and the receipt still carries the evidence.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn mock_server_non_2xx_maps_to_documented_status() {
     let cases = [
@@ -496,6 +502,7 @@ fn mock_server_non_2xx_maps_to_documented_status() {
 
 /// #3 criterion 3b: a credential-shaped string planted in the incident is redacted in
 /// the HTTP body the mock server receives, and absent from the receipt and stderr.
+#[cfg(feature = "hosted-explain")]
 #[test]
 fn mock_server_body_has_planted_credential_redacted() {
     let t = Tmp::new("mock-planted");
