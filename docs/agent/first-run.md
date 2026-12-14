@@ -1,6 +1,6 @@
 # First run: detection, consent and the decline path
 
-Native-app side of first-run. The website installation page and its simulated screens are in [engineering/first-run.md](../../engineering/first-run.md); this document does not repeat them. Status: specification, not built. Build waits for issues 32 and 33 to be done and an explicit go.
+Native-app side of first-run. The website installation page and its simulated screens are in [engineering/first-run.md](../../engineering/first-run.md); this document does not repeat them. Status: detection, the consent prompt and the decline path are built (issue 38, criteria a to c). The accept path ([section 4](#4-accept-path)) and every model call are held (Architect ruling 2026-12-14 22:17Z); see [V1 as built](#v1-as-built).
 
 Fixed requirements (owner, 2026-12-14):
 
@@ -52,6 +52,13 @@ Shown only in an interactive terminal, after detection, before any call. It stat
 **No.** Nothing is sent. Local rules start. The app records nothing about the refusal.
 
 **Non-interactive default is no.** Without a TTY on stdin and stdout, or with `--no-prompt`, or when the user passes no explicit `--assist <client>`, the command detects, reports, makes no call and exits 0. There is no `--yes` that works without naming the client and acknowledging the printed payload hash (`--assist claude-code --payload-sha256 <hash>`), so a script cannot consent to a payload it has not seen.
+
+### V1 as built
+
+- `y`, or `--assist claude-code` with the matching `--payload-sha256`, records consent `accepted_pending`, prints that assistance is not yet available in this build, makes no call, writes no file and exits 0. Section 4 does not run.
+- The prompt is written to stderr, so stdout stays the report.
+- An answer other than `y` or `yes`, a read error or end of input is `n`.
+- The 30-day monitor figure is `null`: no finding history is stored, so the event rate is unknown.
 
 ## 3. Decline path
 
@@ -121,9 +128,9 @@ The page and the binary agree on:
 
 | Item | Contract |
 | --- | --- |
-| Command | `agentdog first-run [--json \| --text] [--no-prompt] [--assist claude-code --payload-sha256 HASH] [--config FILE]`. Text is the default on a TTY, JSON otherwise. |
+| Command | `agentdog first-run [--json \| --text] [--no-prompt] [--assist claude-code --payload-sha256 HASH] [--config FILE] [--bin-root DIR]... [--npm-root DIR]...`. Text is the default on a TTY, JSON otherwise. `--bin-root` and `--npm-root` replace the default launcher and package roots, as in `inventory`. The local-only build has no `--assist`. |
 | Exit codes | `0` completed, including the user declining, the non-interactive default, and an unassistable client. `1` detection could not run at all (for example `HOME` unset, as for `inventory`). `2` usage error. No other code. A failed assisted call is `0` with `assist.status` set. |
-| JSON output | `schema: "agentdog.first-run/v1"`; `version` and `build_sha`; `state` (`neither`, `claude_only`, `codex_only`, `both`); per client `detected`, `signals`, `assistable`, `signin: "unverified"`; `consent` (`not_asked`, `declined`, `accepted`, `non_interactive_default`); `estimate` (`input_tokens`, `output_tokens`, `calls`, `method`, `price: null` unless rated); `assist` (`not_attempted`, or a receipt `status` from the explain table); `monitoring` (`local_rules`, with the commands in use). Unknown values are `null`, never `0`. |
+| JSON output | `schema: "agentdog.first-run/v1"`; `version` and `build_sha`; `state` (`neither`, `claude_only`, `codex_only`, `both`); per client `detected`, `signals`, `assistable`, `signin: "unverified"`; per client `reason` (`not_detected`, `no_tool_less_adapter`, `local_only_build`, or `null` when assistable); `consent` (`not_asked`, `declined`, `accepted`, `accepted_pending`, `non_interactive_default`; V1 writes `accepted_pending` for a yes); `payload` and `payload_sha256` (the redacted payload exactly as printed, or `null` when nothing is assistable); `estimate` (`input_tokens`, `output_tokens`, `calls`, `method`, `inputs`, `price: null` unless rated, `monitor`); `assist` (`not_attempted`, or a receipt `status` from the explain table); `monitoring` (`local_rules`, with the commands in use). Unknown values are `null`, never `0`. |
 | Version check | The page names the expected `agentdog --version` line and the SHA-256 of the artifact. The page reads `schema` and `version` from the JSON; an unknown `schema` major means "this page is older than your binary", and the page says so and sends the user to the release notes. The binary makes no network call to check for updates. |
 | Promise | The page states what the binary does: detection offline, one assisted call only after a printed payload and an explicit `y`. A browser choice never consents on the laptop. |
 | Codex | The page must show Codex as detected but not assistable in this version, per section 1. |

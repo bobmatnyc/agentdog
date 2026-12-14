@@ -29,6 +29,7 @@ The executable is `target/release/agentdog`. Run it:
 ./target/release/agentdog health --text  # the same report as a table
 ./target/release/agentdog inventory      # installed skills, global npm packages, agent CLIs
 ./target/release/agentdog models         # local model use: Claude Code and Codex logs, Ollama, llama-server
+./target/release/agentdog first-run      # detect Claude Code and Codex offline; start on local rules
 ./target/release/agentdog explain --incident fixtures/incidents/disk-reserve.json  # evidence; explanation when configured
 ./target/release/agentdog account bedrock --aws-profile NAME  # read-only usage and billed cost
 ```
@@ -38,6 +39,8 @@ The executable is `target/release/agentdog`. Run it:
 `inventory` lists installed agent skills, global npm packages and agent CLI launchers from manifests only; it never runs or sources anything it finds. See [docs/agent/inventory.md](docs/agent/inventory.md).
 
 `models` lists the models used on this machine with prompt, request and token counts from Claude Code and Codex session logs, and the models a local Ollama or llama-server holds. A count it cannot know is `unknown`, never 0. It keeps no prompt text and writes no file. See [docs/agent/models.md](docs/agent/models.md).
+
+`first-run` detects Claude Code and Codex from local files only, never runs either, and starts on local rules. It writes no file and, in this version, makes no model call on any answer. See [docs/agent/first-run.md](docs/agent/first-run.md).
 
 `explain` is off by default: it prints an incident's redacted evidence and, only when a provider is configured, asks it for an explanation. See [docs/agent/explain-config.md](docs/agent/explain-config.md).
 
