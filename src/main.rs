@@ -4,11 +4,14 @@
 // See #12
 // See #3
 // #32: `account` exists only with the `cloud-account` feature; `models` in every build.
+// #38: `first-run` in every build; only the default build can prompt.
 
 #[cfg(feature = "cloud-account")]
 mod account;
 mod collect;
 mod explain;
+// #38: detection, consent and the decline path.
+mod first_run;
 mod health;
 mod inventory;
 mod json;
@@ -37,6 +40,11 @@ Commands:
                             logs (last 7 days; --all for all history) and
                             loopback Ollama and llama-server (JSON by default);
                             an unknown count is never 0; see docs/agent/models.md
+  first-run [--json | --text] [--no-prompt] [--config FILE] [--bin-root DIR]...
+            [--npm-root DIR]...
+                            Detect Claude Code and Codex from local files only,
+                            then start on local rules (text on a terminal, JSON
+                            otherwise); see docs/agent/first-run.md
 ";
 
 #[cfg(feature = "hosted-explain")]
@@ -111,6 +119,7 @@ enum Command {
     Inventory(inventory::Options),
     Explain(explain::Options),
     Models(models::Options),
+    FirstRun(first_run::Options),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -135,6 +144,7 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         ["inventory", ..] => inventory::parse(&args[1..]).map(Command::Inventory),
         ["explain", ..] => explain::parse(&args[1..]).map(Command::Explain),
         ["models", ..] => models::parse(&args[1..]).map(Command::Models),
+        ["first-run", ..] => first_run::parse(&args[1..]).map(Command::FirstRun),
         _ => Err(()),
     }
 }
@@ -146,6 +156,13 @@ fn version_line() -> String {
         Some(commit) => format!("agentdog {version} ({commit})"),
         None => format!("agentdog {version}"),
     }
+}
+
+/// Prints an error to stderr through the credential redactor and returns `code`.
+// #38: config errors quote the offending key or value from the file.
+fn fail(command: &str, message: &str, code: u8) -> ExitCode {
+    eprintln!("agentdog {command}: {}", redact::redact(message).0);
+    ExitCode::from(code)
 }
 
 /// Writes to stdout, ignoring a closed pipe so `agentdog health | head` does not panic.
@@ -164,10 +181,7 @@ fn main() -> ExitCode {
                 emit(&format!("{report}\n"));
                 ExitCode::SUCCESS
             }
-            Err(reason) => {
-                eprintln!("agentdog account: {reason}");
-                ExitCode::FAILURE
-            }
+            Err(reason) => fail("account", reason, 1),
         },
         #[cfg(feature = "cloud-account")]
         Ok(Command::AccountCloud(opts)) => match account::run_cloud(&opts) {
@@ -180,10 +194,7 @@ fn main() -> ExitCode {
                 });
                 ExitCode::SUCCESS
             }
-            Err(message) => {
-                eprintln!("agentdog account: {message}");
-                ExitCode::from(2)
-            }
+            Err(message) => fail("account", &message, 2),
         },
         Ok(Command::Version) => {
             emit(&format!("{}\n", version_line()));
@@ -230,10 +241,7 @@ fn main() -> ExitCode {
                     });
                     ExitCode::SUCCESS
                 }
-                Err(message) => {
-                    eprintln!("agentdog explain: {message}");
-                    ExitCode::from(2)
-                }
+                Err(message) => fail("explain", &message, 2),
             }
         }
         Ok(Command::Models(opts)) => {
@@ -246,6 +254,29 @@ fn main() -> ExitCode {
                 report.to_json()
             });
             ExitCode::SUCCESS
+        }
+        // #38: exit 0 for any report, including a decline; 1 when detection cannot run
+        // (HOME unset); 2 for a usage or config error.
+        Ok(Command::FirstRun(opts)) => {
+            let env = |k: &str| std::env::var_os(k);
+            // SAFETY: isatty only inspects the descriptor.
+            let tty = |fd| unsafe { libc::isatty(fd) } == 1;
+            // #38: the prompt goes to stderr, so a consent needs it on a terminal too.
+            let interactive = tty(0) && tty(1) && tty(2) && !opts.no_prompt;
+            let text = opts.text.unwrap_or_else(|| tty(1));
+            let mut prompt = std::io::stderr();
+            let mut answer = std::io::stdin().lock();
+            match first_run::run(&opts, &env, interactive, &mut prompt, &mut answer) {
+                Ok(report) => {
+                    emit(&if text {
+                        report.to_text()
+                    } else {
+                        report.to_json()
+                    });
+                    ExitCode::from(report.exit_code())
+                }
+                Err((code, message)) => fail("first-run", &message, code),
+            }
         }
         Err(()) => {
             eprint!("{}", usage());

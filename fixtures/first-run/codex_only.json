@@ -1,0 +1,55 @@
+{
+  "assist": {
+    "detail": null,
+    "status": "not_attempted"
+  },
+  "build_sha": "@BUILD_SHA@",
+  "clients": {
+    "claude_code": {
+      "assistable": false,
+      "detected": false,
+      "reason": "not_detected",
+      "signals": [],
+      "signin": "unverified"
+    },
+    "codex": {
+      "assistable": false,
+      "detected": true,
+      "reason": "no_tool_less_adapter",
+      "signals": [
+        {
+          "path": "~/npm/@openai/codex",
+          "signal": "npm_package"
+        },
+        {
+          "path": "~/.codex",
+          "signal": "session_dir",
+          "status": "read"
+        },
+        {
+          "path": "~/.codex",
+          "signal": "config_dir"
+        }
+      ],
+      "signin": "unverified"
+    }
+  },
+  "consent": "not_asked",
+  "coverage": "ok",
+  "estimate": null,
+  "gaps": [],
+  "monitoring": {
+    "commands": [
+      "agentdog health",
+      "agentdog inventory --state-dir DIR",
+      "agentdog models"
+    ],
+    "mode": "local_rules",
+    "transcript_rules": "not_built"
+  },
+  "payload": null,
+  "payload_sha256": null,
+  "schema": "agentdog.first-run/v1",
+  "state": "codex_only",
+  "version": "@VERSION@"
+}
