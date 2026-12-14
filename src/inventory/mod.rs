@@ -100,11 +100,34 @@ pub struct Report {
     limits: Limits,
 }
 
-/// Runs the inventory. `env` looks up environment variables (only for default roots).
-pub fn run(opts: &Options, limits: Limits, env: &dyn Fn(&str) -> Option<OsString>) -> Report {
+/// Runs the inventory. `env` looks up environment variables.
+///
+/// `Err` with a message when a required variable (`HOME`) is unset or not absolute: the
+/// built-in deny rows hang off it, so the scan refuses to run rather than run without
+/// them. This holds with explicit roots too. The caller exits 2.
+pub fn run(
+    opts: &Options,
+    limits: Limits,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Report, String> {
     let collected_at = SystemTime::now();
     let explicit = !opts.roots.is_empty();
-    let (all, mut env_gaps) = if explicit {
+    let (defaults, skipped) = roots::defaults(env);
+    // #12: never drop the deny rows silently; refuse instead.
+    let unset: BTreeSet<&str> = skipped
+        .iter()
+        .filter(|u| u.gap == Some(fsx::Reason::UnsetEnv))
+        .map(|u| u.variable)
+        .collect();
+    if !unset.is_empty() {
+        return Err(format!(
+            "agentdog inventory: {} is unset or not an absolute path ({}); the credential \
+             deny list needs it",
+            unset.into_iter().collect::<Vec<_>>().join(", "),
+            fsx::Reason::UnsetEnv.as_str()
+        ));
+    }
+    let all: Vec<Root> = if explicit {
         let class = |k: Kind| match k {
             Kind::Skills => "explicit_skills",
             Kind::Npm => "explicit_npm",
@@ -118,19 +141,10 @@ pub fn run(opts: &Options, limits: Limits, env: &dyn Fn(&str) -> Option<OsString
             path: p.clone(),
         });
         // The built-in deny list applies with explicit roots too.
-        let deny = roots::defaults(env)
-            .0
-            .into_iter()
-            .filter(|r| r.kind == Kind::Deny);
-        (roots.chain(deny).collect(), BTreeSet::new())
+        let deny = defaults.into_iter().filter(|r| r.kind == Kind::Deny);
+        roots.chain(deny).collect()
     } else {
-        let (roots, skipped) = roots::defaults(env);
-        let gaps = skipped
-            .iter()
-            .filter(|u| u.gap.is_some())
-            .map(|u| u.variable)
-            .collect();
-        (roots, gaps)
+        defaults
     };
     // Deny roots never count against the root cap and are never dropped.
     let (deny, mut all): (Vec<Root>, Vec<Root>) =
@@ -139,21 +153,14 @@ pub fn run(opts: &Options, limits: Limits, env: &dyn Fn(&str) -> Option<OsString
     // Scan roots and allow roots are both allowed link destinations, in canonical form.
     // A deny root is matched both as given and resolved.
     let canonical = |r: &Root| fsx::resolve(&r.path).ok().map(|x| x.canonical);
-    let policy = fsx::Policy {
-        allowed: all.iter().filter_map(canonical).collect(),
-        denied: deny
-            .iter()
+    let policy = fsx::Policy::new(
+        all.iter().filter_map(canonical).collect(),
+        deny.iter()
             .flat_map(|r| [Some(r.path.clone()), canonical(r)])
             .flatten()
             .collect(),
-    };
+    );
     let mut scanner = Scanner::new(limits, policy);
-    for var in std::mem::take(&mut env_gaps) {
-        scanner.gaps.push(scan::Gap {
-            path: PathBuf::from(format!("${var}")),
-            reason: fsx::Reason::UnsetEnv,
-        });
-    }
     for r in dropped {
         scanner.gaps.push(scan::Gap {
             path: r.path,
@@ -190,14 +197,14 @@ pub fn run(opts: &Options, limits: Limits, env: &dyn Fn(&str) -> Option<OsString
         },
     };
     let findings = findings(&scanner, &baseline);
-    Report {
+    Ok(Report {
         scanner,
         allow,
         baseline,
         findings,
         collected_at,
         limits,
-    }
+    })
 }
 
 /// Skill canonical path to hash, for skills that have a hash.
@@ -480,9 +487,11 @@ mod tests {
             roots: vec![(Kind::Skills, skills.clone())],
             ..Options::default()
         };
-        let no_env = |_: &str| None;
+        // A temp HOME: the deny rows expand under it, never under the real home.
+        let home = d.clone().into_os_string();
+        let temp_home = move |v: &str| (v == "HOME").then(|| home.clone());
         let reasons = |limits: Limits| -> Vec<&'static str> {
-            let r = run(&opts, limits, &no_env);
+            let r = run(&opts, limits, &temp_home).unwrap();
             r.scanner.gaps.iter().map(|g| g.reason.as_str()).collect()
         };
         let base = Limits::default();
@@ -531,10 +540,31 @@ mod tests {
                 max_roots: 1,
                 ..base
             },
-            &no_env,
-        );
+            &temp_home,
+        )
+        .unwrap();
         let got: Vec<_> = r.scanner.gaps.iter().map(|g| g.reason.as_str()).collect();
         assert_eq!(got, vec!["root_cap"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// HOME unset or relative refuses to run in the default branch and the explicit one,
+    /// before any root is touched.
+    #[test]
+    fn missing_home_refuses_in_both_branches() {
+        let explicit = Options {
+            roots: vec![(Kind::Skills, PathBuf::from("/nonexistent-agentdog-root"))],
+            ..Options::default()
+        };
+        let relative = |v: &str| (v == "HOME").then(|| OsString::from("rel"));
+        for opts in [Options::default(), explicit] {
+            for env in [
+                &(|_: &str| None) as &dyn Fn(&str) -> Option<OsString>,
+                &relative,
+            ] {
+                let err = run(&opts, Limits::default(), env).err().unwrap();
+                assert!(err.contains("HOME") && err.contains("unset_env"), "{err}");
+            }
+        }
     }
 }

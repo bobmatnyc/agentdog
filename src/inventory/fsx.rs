@@ -185,23 +185,47 @@ pub fn within(canonical: &Path, roots: &[PathBuf]) -> bool {
 pub struct Policy {
     pub allowed: Vec<PathBuf>,
     pub denied: Vec<PathBuf>,
+    /// `(st_dev, st_ino)` of each deny root that exists, from `lstat` as given and
+    /// resolved. Matching by identity catches a spelling the path compare misses: a
+    /// case variant on a case-insensitive volume, or a firmlink path.
+    pub denied_ids: Vec<(u64, u64)>,
 }
 
 impl Policy {
-    /// True for a credential location: under a denied root, or under `.config/<name>`
-    /// where the name contains "token" (any case).
+    /// Builds a policy and records the identity of every existing deny root.
+    pub fn new(allowed: Vec<PathBuf>, denied: Vec<PathBuf>) -> Policy {
+        let mut denied_ids: Vec<(u64, u64)> = denied.iter().filter_map(|p| identity(p)).collect();
+        denied_ids.sort_unstable();
+        denied_ids.dedup();
+        Policy {
+            allowed,
+            denied,
+            denied_ids,
+        }
+    }
+
+    /// True for a credential location: under a denied root (by path or by the identity
+    /// of any ancestor, found with `lstat` only), or under `.config/<name>` where the
+    /// name contains "token" (both compared in any case).
     pub fn sensitive(&self, canonical: &Path) -> bool {
         if within(canonical, &self.denied) {
             return true;
         }
         let comps: Vec<&OsStr> = canonical.iter().collect();
-        comps.windows(2).any(|w| {
-            w[0] == ".config"
+        let token = comps.windows(2).any(|w| {
+            w[0].to_string_lossy().eq_ignore_ascii_case(".config")
                 && w[1]
                     .to_string_lossy()
                     .to_ascii_lowercase()
                     .contains("token")
-        })
+        });
+        // #12: the path itself and every ancestor, so a denied file or directory matches.
+        token
+            || (!self.denied_ids.is_empty()
+                && canonical
+                    .ancestors()
+                    .filter_map(identity)
+                    .any(|id| self.denied_ids.binary_search(&id).is_ok()))
     }
 
     /// Checks a canonical path: the deny list first, then the allowed roots.
@@ -214,6 +238,14 @@ impl Policy {
             Ok(())
         }
     }
+}
+
+/// `(st_dev, st_ino)` from `lstat`; `None` if the path cannot be stat'ed.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
 }
 
 /// Resolves `path`, checks it against `policy`, and opens the canonical target.
@@ -478,27 +510,19 @@ mod tests {
             open_canonical(&d.join("b/f"), true).err(),
             Some(Reason::NotDirectory)
         );
-        let outside = Policy {
-            allowed: vec![d.join("elsewhere")],
-            denied: vec![],
-        };
+        let outside = Policy::new(vec![d.join("elsewhere")], vec![]);
         assert_eq!(
             open_checked(&d.join("b/f"), &outside, false).err(),
             Some(Reason::OutsideRoots)
         );
-        let denied = Policy {
-            allowed: vec![d.clone()],
-            denied: vec![d.join("b")],
-        };
+        let denied = Policy::new(vec![d.clone()], vec![d.join("b")]);
         assert_eq!(
             open_checked(&d.join("b/f"), &denied, false).err(),
             Some(Reason::SensitivePath)
         );
-        let token = Policy {
-            allowed: vec![PathBuf::from("/")],
-            denied: vec![],
-        };
+        let token = Policy::new(vec![PathBuf::from("/")], vec![]);
         assert!(token.sensitive(Path::new("/h/.config/My-Token-Store/x")));
+        assert!(token.sensitive(Path::new("/h/.CONFIG/TOKENS/x")));
         assert!(!token.sensitive(Path::new("/h/.config/tools/x")));
     }
 

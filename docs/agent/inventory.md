@@ -11,7 +11,7 @@ agentdog inventory --skill-root DIR --npm-root DIR --bin-root DIR --allow-root D
 
 With no root option, the default root table in `src/inventory/roots.rs` is used: per-user skill directories, global `node_modules` directories, bin directories, extra allowed link destinations and the credential deny list. Any scan or allow root option replaces the default scan and allow rows, so a test never reads the home directory. Explicit roots are exclusive: there is no merge with the defaults, and `--allow-root` alone scans nothing (exit 1). The deny rows always apply, also inside an allow root.
 
-Exit codes: 0 when at least one root was scanned, including with gaps or findings; 1 when no root could be scanned; 2 for a usage error.
+Exit codes: 0 when at least one root was scanned, including with gaps or findings; 1 when no root could be scanned; 2 for a usage error, or when `HOME` is unset or not absolute (`unset_env`). The deny rows hang off `HOME`, so the scan refuses to run without it, with explicit roots too, and prints the reason on stderr.
 
 ## What it reads
 
@@ -25,7 +25,7 @@ Exit codes: 0 when at least one root was scanned, including with gaps or finding
 
 Each link is resolved one hop at a time with `lstat` and `readlink`, at most 8 hops, with cycle detection. The canonical target is then checked, before anything is opened:
 
-1. **Deny list.** A target under a deny root is refused with `sensitive_path`. The built-in rows are `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.netrc` and `~/Library/Keychains`. Any `.config/<name>` whose name contains "token" (any case) is also denied. `--deny-root` adds rows. A scan root inside a deny root is not listed.
+1. **Deny list.** A target under a deny root is refused with `sensitive_path`. The built-in rows are `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.netrc` and `~/Library/Keychains`. Any `.config/<name>` whose name contains "token" is also denied; both names compare in any case. A deny root matches by path and by file identity: its `(st_dev, st_ino)` is recorded at startup, as given and resolved, and every ancestor of a target is `lstat`ed before an open. A case variant such as `~/.SSH` on a case-insensitive volume, or a firmlink spelling, still matches. `--deny-root` adds rows. A scan root inside a deny root is not listed.
 2. **Allowed roots.** Otherwise the target must sit under a scan root or an allow root, or it is refused with `outside_roots`. The default allow rows are `~/.local`, `/usr/local` and `/opt/homebrew`. The home directory as a whole is not allowed: a skill linked to a checkout elsewhere under home needs `--allow-root`.
 
 A manifest (`SKILL.md`, `package.json`) that is itself a link is never opened. It is reported as `sensitive_path` when its target is in a denied location, otherwise `linked_manifest`. A linked skill or package directory is fine; only the manifest file must be a regular file.

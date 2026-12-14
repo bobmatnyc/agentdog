@@ -100,7 +100,13 @@ fn main() -> ExitCode {
         }
         Ok(Command::Inventory(opts)) => {
             let env = |k: &str| std::env::var_os(k);
-            let report = inventory::run(&opts, inventory::Limits::default(), &env);
+            let report = match inventory::run(&opts, inventory::Limits::default(), &env) {
+                Ok(r) => r,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
+            };
             emit(&if opts.text {
                 report.to_text()
             } else {

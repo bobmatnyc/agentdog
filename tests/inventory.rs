@@ -727,3 +727,100 @@ fn three_scan_and_twenty_six_allow_roots_keep_the_deny_list() {
     );
     assert!(!r.to_string().contains("FAKE-KEY"));
 }
+
+/// Marks a fixture file executable.
+fn make_executable(path: &Path) {
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+/// The deny list matches by file identity, not spelling: on a case-insensitive volume a
+/// link spelled `.SSH/x` (and, on macOS, the `/System/Volumes/Data` firmlink spelling)
+/// still reaches the `.ssh` deny row. Covers a skill directory and a launcher. Skipped,
+/// with a note, on a case-sensitive temp volume.
+/// Expected verdict: `sensitive_path` for each, no items, no secret byte or hash anywhere.
+#[test]
+fn deny_list_matches_case_and_firmlink_spellings() {
+    let l = Layout::new("case");
+    let home = &l.t.0;
+    std::fs::write(home.join("casecheck"), "x").unwrap();
+    if std::fs::symlink_metadata(home.join("CASECHECK")).is_err() {
+        eprintln!("note: temp volume is case-sensitive; case-variant deny test skipped");
+        return;
+    }
+    let x = l.t.dir(".ssh/x");
+    let skill_body = b"---\nname: x\n---\nFAKE-CASE-SECRET-1d1d\n";
+    std::fs::write(x.join("SKILL.md"), skill_body).unwrap();
+    symlink(home.join(".SSH/x"), l.skills.join("x"));
+    let launcher_body = b"#!/bin/sh\n# FAKE-LAUNCHER-SECRET-2e2e\n";
+    let launcher = home.join(".ssh/claude");
+    std::fs::write(&launcher, launcher_body).unwrap();
+    make_executable(&launcher);
+    symlink(home.join(".Ssh/claude"), l.bin.join("claude"));
+    let mut want = vec![
+        ("claude".to_string(), "sensitive_path".to_string()),
+        ("x".to_string(), "sensitive_path".to_string()),
+    ];
+    // The macOS firmlink spelling of the same temp directory, when it resolves to it.
+    let firm = Path::new("/System/Volumes/Data").join(home.strip_prefix("/").unwrap());
+    let same = |a: &Path, b: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(m), Ok(n)) => (m.dev(), m.ino()) == (n.dev(), n.ino()),
+            _ => false,
+        }
+    };
+    if same(&firm, home) {
+        symlink(firm.join(".ssh/x"), l.skills.join("fl"));
+        want.push(("fl".to_string(), "sensitive_path".to_string()));
+    } else {
+        eprintln!("note: no firmlink spelling for the temp dir; firmlink case skipped");
+    }
+
+    let (code, r) = inventory(
+        home,
+        &[&l.skills, &l.bin, home, &l.state],
+        &["--skill-root", "--bin-root", "--allow-root", "--state-dir"],
+    );
+    assert_eq!(code, 0);
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+    let mut got = gap_reasons(&r);
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    let out = r.to_string();
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    for body in [&skill_body[..], &launcher_body[..]] {
+        let mut h = sha256::Sha256::default();
+        h.update(body);
+        let hex = h.finish();
+        for text in [&out, &baseline] {
+            assert!(!text.contains(&hex), "secret hash leaked");
+            assert!(!text.contains("FAKE-"), "secret bytes leaked");
+        }
+    }
+}
+
+/// Without an absolute HOME the built-in deny rows cannot be expanded, so the inventory
+/// refuses to run, with explicit roots too.
+/// Expected verdict: exit 2, empty stdout, a message naming HOME on stderr.
+#[test]
+fn unset_or_relative_home_refuses_to_run() {
+    let l = Layout::new("nohome");
+    l.skill("one", "---\nname: one\n---\n");
+    for home in [None, Some("relative/home")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentdog"));
+        cmd.env_clear()
+            .arg("inventory")
+            .arg("--skill-root")
+            .arg(&l.skills);
+        if let Some(h) = home {
+            cmd.env("HOME", h);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "HOME={home:?}");
+        assert!(out.stdout.is_empty(), "HOME={home:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("HOME"));
+    }
+}
