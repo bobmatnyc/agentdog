@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "id": "inc-synthetic-disk-reserve-0001",
+  "kind": "disk.reserve_low",
+  "observed_at": "2026-12-14T07:00:00Z",
+  "evidence": [
+    {
+      "id": "ev1",
+      "source": "statvfs:/",
+      "excerpt": "root volume: 2.1 GiB free of 460 GiB (0.46%); reserve threshold 5 GiB"
+    },
+    {
+      "id": "ev2",
+      "source": "du:build-cache",
+      "excerpt": "synthetic build cache grew from 12 GiB to 41 GiB in 3 h; 214 entries idle for more than 7 days"
+    }
+  ]
+}

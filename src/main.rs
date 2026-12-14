@@ -1,12 +1,16 @@
-//! `agentdog` command-line entry point: `version`, read-only `health` and `inventory`.
+//! `agentdog` command-line entry point: `version`, read-only `health` and `inventory`,
+//! and the off-by-default `explain`.
 // See #1
 // See #12
+// See #3
 
 mod collect;
+mod explain;
 mod health;
 mod inventory;
 mod json;
 mod parse;
+mod redact;
 mod sha256;
 mod time;
 
@@ -22,6 +26,11 @@ Commands:
                             List installed agent skills, global npm packages and
                             agent CLI launchers (JSON by default); nothing found
                             is ever run
+  explain --incident FILE [--provider NAME] [--config FILE] [--json | --text]
+                            Print the incident's redacted evidence and, when a
+                            provider is configured, its explanation (JSON by
+                            default). Off unless configured; see
+                            docs/agent/explain-config.md
   version                   Print the agentdog version
   help                      Print this help
 
@@ -47,6 +56,7 @@ enum Command {
     Help,
     Health { text: bool },
     Inventory(inventory::Options),
+    Explain(explain::Options),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -58,6 +68,7 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         ["health"] | ["health", "--json"] => Ok(Command::Health { text: false }),
         ["health", "--text"] => Ok(Command::Health { text: true }),
         ["inventory", ..] => inventory::parse(&args[1..]).map(Command::Inventory),
+        ["explain", ..] => explain::parse(&args[1..]).map(Command::Explain),
         _ => Err(()),
     }
 }
@@ -113,6 +124,24 @@ fn main() -> ExitCode {
                 report.to_json()
             });
             ExitCode::from(report.exit_code())
+        }
+        Ok(Command::Explain(opts)) => {
+            // One explicit request per process; exit 0 includes typed provider failures.
+            let limiter = explain::Limiter::default();
+            match explain::run(&opts, &explain::SystemHost, &limiter) {
+                Ok(receipt) => {
+                    emit(&if opts.text {
+                        receipt.to_text()
+                    } else {
+                        receipt.to_json()
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("agentdog explain: {message}");
+                    ExitCode::from(2)
+                }
+            }
         }
         Err(()) => {
             eprint!("{USAGE}");

@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "id": "inc-synthetic-build-oom-0001",
+  "kind": "memory.cgroup_oom_kill",
+  "observed_at": "2026-12-14T07:05:00Z",
+  "evidence": [
+    {
+      "id": "ev1",
+      "source": "journal:kernel",
+      "excerpt": "Memory cgroup out of memory: Killed process 4242 (rustc) in job.slice/build-7.scope; limit 8 GiB"
+    },
+    {
+      "id": "ev2",
+      "source": "psi:/proc/pressure/memory",
+      "excerpt": "host memory pressure some avg10=0.00; host has 41 GiB available"
+    },
+    {
+      "id": "ev3",
+      "source": "job:build-7",
+      "excerpt": "cargo build --release -j 16 started 06:58Z; exit signal 9 at 07:04Z"
+    }
+  ]
+}

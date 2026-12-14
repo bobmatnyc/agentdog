@@ -1,0 +1,289 @@
+//! `agentdog explain`: optional, off-by-default explanation of one incident by a
+//! configured provider, always returned with the deterministic evidence.
+//!
+//! Why: an explanation helps an operator read an incident, but inference must never be
+//! required, implicit or a path for credentials to leak. The command runs only when an
+//! operator invokes it; nothing in this crate calls it in the background.
+//! What: read config and incident, redact, then either return `off`/`unavailable` without
+//! touching the host, or make one bounded provider call and print a receipt.
+//! Docs: docs/agent/explain-config.md.
+// See #3
+
+mod child;
+mod claude;
+mod config;
+mod http;
+mod incident;
+mod policy;
+mod prompt;
+mod receipt;
+mod stream;
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+pub use config::Provider;
+use incident::Explanation;
+pub use receipt::Receipt;
+
+use crate::redact::redact;
+
+/// Typed failure classes; each still yields a receipt with the evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Unavailable,
+    TransportUnavailable,
+    CredentialMissing,
+    AuthDenied,
+    RateLimited,
+    Timeout,
+    UnknownModel,
+    ProviderError,
+    InvalidResponse,
+    ToolActivity,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Unavailable => "unavailable",
+            Kind::TransportUnavailable => "transport_unavailable",
+            Kind::CredentialMissing => "credential_missing",
+            Kind::AuthDenied => "auth_denied",
+            Kind::RateLimited => "rate_limited",
+            Kind::Timeout => "timeout",
+            Kind::UnknownModel => "unknown_model",
+            Kind::ProviderError => "provider_error",
+            Kind::InvalidResponse => "invalid_response",
+            Kind::ToolActivity => "tool_activity",
+        }
+    }
+}
+
+/// A typed failure with a detail already scrubbed of secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: Kind,
+    pub detail: String,
+}
+
+impl Failure {
+    pub fn new(kind: Kind, detail: impl Into<String>) -> Failure {
+        Failure {
+            kind,
+            detail: scrub(&detail.into(), None),
+        }
+    }
+}
+
+/// Makes provider-supplied text safe for a receipt: the literal `secret` removed,
+/// credential patterns redacted, controls flattened, length capped at 300 bytes.
+pub fn scrub(text: &str, secret: Option<&str>) -> String {
+    let mut s = text.to_string();
+    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+        s = s.replace(secret, "[REDACTED:credential]");
+    }
+    let s: String = redact(&s)
+        .0
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut s = s.trim().to_string();
+    if s.len() > 300 {
+        let mut cut = 300;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    s
+}
+
+/// Everything the explain path reads from the host outside its own files.
+///
+/// Why: a seam so tests prove `off` reads nothing and credentials are read only by name.
+pub trait Host {
+    /// Reads an environment variable.
+    fn env(&self, name: &str) -> Option<String>;
+    /// Reads a macOS Keychain generic password by service name.
+    fn keychain(&self, service: &str) -> Result<String, String>;
+    /// Claude Code managed-policy paths for the pre-flight; a seam for tests. See #3.
+    fn managed_policy(&self) -> Vec<policy::PolicyFile> {
+        policy::system_files(self.env("USER").as_deref())
+    }
+}
+
+/// The real host: process environment and `/usr/bin/security`.
+pub struct SystemHost;
+
+impl Host for SystemHost {
+    fn env(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn keychain(&self, service: &str) -> Result<String, String> {
+        if !cfg!(target_os = "macos") {
+            return Err("keychain references are supported on macOS only".into());
+        }
+        let mut cmd = std::process::Command::new("/usr/bin/security");
+        cmd.args(["find-generic-password", "-s", service, "-w"])
+            .env_clear();
+        let done = child::run(cmd, b"", Duration::from_secs(10), 16 * 1024)
+            .map_err(|e| format!("security tool failed: {e:?}"))?;
+        let value = String::from_utf8(done.stdout).unwrap_or_default();
+        let value = value.trim_end_matches(['\n', '\r']);
+        if done.code != Some(0) || value.is_empty() {
+            return Err(format!("no keychain item for service `{service}`"));
+        }
+        Ok(value.to_string())
+    }
+}
+
+/// Single-flight plus a per-run call budget.
+#[derive(Default)]
+pub struct Limiter {
+    busy: Mutex<()>,
+    used: AtomicU64,
+}
+
+impl Limiter {
+    /// Runs `f` if no other call is in flight and the budget allows one more.
+    fn call<T>(&self, max: u64, f: impl FnOnce() -> T) -> Result<T, Failure> {
+        let _guard = self.busy.try_lock().map_err(|_| {
+            Failure::new(
+                Kind::RateLimited,
+                "local limit: another explain call is in flight",
+            )
+        })?;
+        if self.used.fetch_add(1, Ordering::SeqCst) >= max {
+            return Err(Failure::new(
+                Kind::RateLimited,
+                format!("local limit: {max} provider call(s) per run"),
+            ));
+        }
+        Ok(f())
+    }
+}
+
+/// Executable path and version line of the transport that carried a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transport {
+    pub path: String,
+    pub version: String,
+}
+
+/// What a provider adapter returns.
+#[derive(Debug)]
+pub struct Call {
+    pub model: Option<String>,
+    pub transport: Option<Transport>,
+    /// Claude Code managed-policy pre-flight rows; `None` for other providers.
+    pub policy: Option<Vec<policy::Check>>,
+    pub result: Result<Explanation, Failure>,
+}
+
+/// Parsed `explain` arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    pub incident: PathBuf,
+    pub provider: Option<String>,
+    pub config: Option<PathBuf>,
+    pub text: bool,
+}
+
+/// Parses arguments after `explain`; `Err` is a usage error.
+pub fn parse(args: &[String]) -> Result<Options, ()> {
+    let mut o = Options::default();
+    let mut incident = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--json" => o.text = false,
+            "--text" => o.text = true,
+            "--incident" if incident.is_none() => incident = Some(it.next().ok_or(())?.into()),
+            "--provider" if o.provider.is_none() => o.provider = Some(it.next().ok_or(())?.clone()),
+            "--config" if o.config.is_none() => o.config = Some(it.next().ok_or(())?.into()),
+            _ => return Err(()),
+        }
+    }
+    o.incident = incident.ok_or(())?;
+    Ok(o)
+}
+
+/// Reads at most `max` bytes of a UTF-8 file.
+fn read_small(path: &PathBuf, max: u64, what: &str) -> Result<String, String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("{what}: {}", e.kind()))?;
+    let mut text = String::new();
+    f.take(max + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{what}: {}", e.kind()))?;
+    if text.len() as u64 > max {
+        return Err(format!("{what}: larger than {max} bytes"));
+    }
+    Ok(text)
+}
+
+/// Runs one explain request.
+///
+/// What: `Err` is a usage or config error (exit 2). Otherwise a receipt: `off` and
+/// `codex` return before any credential, environment or process access; other providers
+/// make at most `max_calls_per_run` bounded calls under the single-flight limiter.
+/// Test: `off_reads_nothing_and_spawns_nothing`, `codex_is_unavailable_without_host_access`,
+/// the provider tests in src/explain/tests.rs, and `path_curl_is_never_used` (tests/explain.rs).
+pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt, String> {
+    let mut cfg = match &opts.config {
+        Some(p) => config::parse(&read_small(p, 64 * 1024, "config")?)?,
+        None => config::Config::default(),
+    };
+    if let Some(name) = &opts.provider {
+        cfg.provider = Provider::parse(name).ok_or_else(|| format!("unknown provider `{name}`"))?;
+    }
+    let incident = incident::parse_incident(&read_small(
+        &opts.incident,
+        incident::INCIDENT_MAX_BYTES,
+        "incident",
+    )?)?;
+    let mut receipt = Receipt::new(&incident, cfg.provider);
+    match cfg.provider {
+        Provider::Off => return Ok(receipt),
+        Provider::Codex => {
+            receipt.outcome = Err(Failure::new(
+                Kind::Unavailable,
+                "codex headless cannot remove its shell tool, so the adapter is disabled",
+            ));
+            return Ok(receipt);
+        }
+        Provider::Bedrock if cfg.aws_chain_requested => {
+            receipt.outcome = Err(Failure::new(
+                Kind::Unavailable,
+                config::AWS_CHAIN_UNSUPPORTED,
+            ));
+            return Ok(receipt);
+        }
+        _ => {}
+    }
+    let prompt = prompt::build(&incident)?;
+    receipt.model = cfg.model();
+    let start = Instant::now();
+    let call = limiter.call(cfg.max_calls_per_run, || match cfg.provider {
+        Provider::ClaudeCode => claude::explain(&cfg, &prompt, &incident, host),
+        _ => http::explain(&cfg, &prompt, &incident, host),
+    });
+    receipt.latency_ms = Some(start.elapsed().as_millis());
+    match call {
+        Ok(call) => {
+            receipt.model = call.model.or(receipt.model);
+            receipt.transport = call.transport;
+            receipt.managed_policy = call.policy;
+            receipt.outcome = call.result.map(Some);
+        }
+        Err(f) => receipt.outcome = Err(f),
+    }
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests;
