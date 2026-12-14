@@ -591,11 +591,38 @@ fn first_run_reaches_no_network_or_exec_code() {
         "posix_spawn",
         "probe::",
         "run_bounded",
+        "UnixStream",
+        "UnixDatagram",
+        "os::unix::net",
     ];
     for f in own.iter().chain(reached.iter()) {
         let text = code(f);
         for b in banned {
             assert!(!text.contains(b), "{f} contains {b}");
         }
+    }
+    // models/mod.rs holds `claude_dirs`, which `session_dirs` calls, beside the loopback
+    // probe that only `models::run` reaches. Scan it without exactly these lines.
+    let probe_sites = [
+        "mod probe;",
+        "runtimes: Vec<probe::Runtime>,",
+        "probe::ollama(opts.ollama_port),",
+        "probe::llama_server(opts.llama_server_port),",
+    ];
+    let models = code("models/mod.rs");
+    let lines: Vec<&str> = models.lines().map(str::trim).collect();
+    for site in probe_sites {
+        assert!(lines.contains(&site), "probe site moved: {site}");
+    }
+    let rest: Vec<&str> = lines
+        .into_iter()
+        .filter(|l| !probe_sites.contains(l))
+        .collect();
+    let rest = rest.join("\n");
+    for b in banned {
+        assert!(
+            !rest.contains(b),
+            "models/mod.rs contains {b} outside the probe sites"
+        );
     }
 }
