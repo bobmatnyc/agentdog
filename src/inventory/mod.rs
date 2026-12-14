@@ -1,0 +1,515 @@
+//! `agentdog inventory`: a bounded, read-only inventory of installed agent skills, global
+//! npm packages and agent CLI launchers, with advisory and provenance findings.
+//!
+//! Why: issue #12. A malicious release or a swapped skill is only visible if something
+//! records what is installed, at which version, and whether it changed. Nothing found is
+//! ever executed or sourced; versions come from manifests only.
+//! What: `parse` reads the subcommand options; `run` expands roots (defaults, or only the
+//! explicit roots when any is given), scans them with `scan::Scanner`, compares skills to
+//! the baseline in `--state-dir`, matches packages against `catalog::ADVISORIES`, and
+//! renders JSON or text. Exit 0 when at least one root was scanned, 1 when none was.
+//! Test: `parse_inventory_options`, `budgets_emit_gaps_not_silence`, `tests/inventory.rs`.
+// See #12
+
+mod baseline;
+mod catalog;
+mod fsx;
+mod roots;
+mod scan;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde_json::{Value, json};
+
+use crate::time::rfc3339;
+pub use roots::Kind;
+use roots::Root;
+pub use scan::Limits;
+use scan::{Item, ItemKind, Scanner};
+
+/// Parsed `inventory` options.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Options {
+    pub text: bool,
+    /// Explicit roots; when any is given the default table is not used at all.
+    pub roots: Vec<(Kind, PathBuf)>,
+    pub state_dir: Option<PathBuf>,
+}
+
+/// Parses the words after `inventory`; `Err` means usage error.
+pub fn parse(args: &[String]) -> Result<Options, ()> {
+    let mut opts = Options::default();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let kind = match flag.as_str() {
+            "--json" => {
+                opts.text = false;
+                continue;
+            }
+            "--text" => {
+                opts.text = true;
+                continue;
+            }
+            "--skill-root" => Some(Kind::Skills),
+            "--npm-root" => Some(Kind::Npm),
+            "--bin-root" => Some(Kind::Bin),
+            "--allow-root" => Some(Kind::Allow),
+            "--state-dir" => None,
+            _ => return Err(()),
+        };
+        let value = it.next().filter(|v| !v.is_empty()).ok_or(())?;
+        let path = absolute(Path::new(value));
+        match kind {
+            Some(k) => opts.roots.push((k, path)),
+            None if opts.state_dir.is_none() => opts.state_dir = Some(path),
+            None => return Err(()),
+        }
+    }
+    Ok(opts)
+}
+
+/// Makes a relative path absolute against the working directory.
+fn absolute(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
+}
+
+/// Baseline state for the report.
+enum BaselineState {
+    NotConfigured,
+    FirstRun(Result<(), fsx::Reason>),
+    Present(baseline::Skills),
+    Unreadable(fsx::Reason),
+}
+
+/// The finished inventory, ready to render.
+pub struct Report {
+    scanner: Scanner,
+    allow: Vec<Root>,
+    baseline: BaselineState,
+    findings: Vec<Value>,
+    collected_at: SystemTime,
+    limits: Limits,
+}
+
+/// Runs the inventory. `env` looks up environment variables (only for default roots).
+pub fn run(opts: &Options, limits: Limits, env: &dyn Fn(&str) -> Option<OsString>) -> Report {
+    let collected_at = SystemTime::now();
+    let explicit = !opts.roots.is_empty();
+    let (mut all, mut env_gaps) = if explicit {
+        let class = |k: Kind| match k {
+            Kind::Skills => "explicit_skills",
+            Kind::Npm => "explicit_npm",
+            Kind::Bin => "explicit_bin",
+            Kind::Allow => "explicit_allow",
+        };
+        let roots = opts.roots.iter().map(|(k, p)| Root {
+            kind: *k,
+            class: class(*k),
+            path: p.clone(),
+        });
+        (roots.collect(), BTreeSet::new())
+    } else {
+        let (roots, skipped) = roots::defaults(env);
+        let gaps = skipped
+            .iter()
+            .filter(|u| u.gap.is_some())
+            .map(|u| u.variable)
+            .collect();
+        (roots, gaps)
+    };
+    let dropped = all.split_off(all.len().min(limits.max_roots));
+    // Scan roots and allow roots are both allowed link destinations, in canonical form.
+    let allowed = all
+        .iter()
+        .filter_map(|r| fsx::resolve(&r.path).ok().map(|x| x.canonical))
+        .collect();
+    let mut scanner = Scanner::new(limits, allowed);
+    for var in std::mem::take(&mut env_gaps) {
+        scanner.gaps.push(scan::Gap {
+            path: PathBuf::from(format!("${var}")),
+            reason: fsx::Reason::UnsetEnv,
+        });
+    }
+    for r in dropped {
+        scanner.gaps.push(scan::Gap {
+            path: r.path,
+            reason: fsx::Reason::RootCap,
+        });
+    }
+    let (allow, scan_roots): (Vec<Root>, Vec<Root>) =
+        all.into_iter().partition(|r| r.kind == Kind::Allow);
+    for root in scan_roots {
+        scanner.scan_root(root, !explicit);
+    }
+    let baseline = match &opts.state_dir {
+        None => BaselineState::NotConfigured,
+        Some(dir) => match baseline::load(dir) {
+            baseline::Loaded::FirstRun => {
+                let written = baseline::write(dir, &skill_hashes(&scanner), &rfc3339(collected_at));
+                if let Err(r) = written {
+                    scanner.gaps.push(scan::Gap {
+                        path: dir.join(baseline::FILE_NAME),
+                        reason: r,
+                    });
+                }
+                BaselineState::FirstRun(written)
+            }
+            baseline::Loaded::Present(s) => BaselineState::Present(s),
+            baseline::Loaded::Unreadable(r) => {
+                scanner.gaps.push(scan::Gap {
+                    path: dir.join(baseline::FILE_NAME),
+                    reason: r,
+                });
+                BaselineState::Unreadable(r)
+            }
+        },
+    };
+    let findings = findings(&scanner, &baseline);
+    Report {
+        scanner,
+        allow,
+        baseline,
+        findings,
+        collected_at,
+        limits,
+    }
+}
+
+/// Skill canonical path to hash, for skills that have a hash.
+fn skill_hashes(scanner: &Scanner) -> baseline::Skills {
+    scanner
+        .items
+        .values()
+        .filter(|i| i.kind == ItemKind::Skill)
+        .filter_map(|i| {
+            Some((
+                i.path.to_string_lossy().into_owned(),
+                i.content_hash.clone()?,
+            ))
+        })
+        .collect()
+}
+
+/// A skill's provenance against the baseline.
+fn provenance(item: &Item, baseline: &BaselineState) -> &'static str {
+    match baseline {
+        BaselineState::NotConfigured => "unrecorded",
+        BaselineState::FirstRun(_) => "first_run",
+        BaselineState::Unreadable(_) => "unknown",
+        BaselineState::Present(skills) => {
+            match (
+                &item.content_hash,
+                skills.get(item.path.to_string_lossy().as_ref()),
+            ) {
+                (None, _) => "unknown",
+                (Some(_), None) => "new_since_baseline",
+                (Some(h), Some(b)) if h == b => "baseline",
+                (Some(_), Some(_)) => "changed_since_baseline",
+            }
+        }
+    }
+}
+
+/// Advisory matches for packages, provenance findings for skills.
+fn findings(scanner: &Scanner, baseline: &BaselineState) -> Vec<Value> {
+    let mut out = Vec::new();
+    for item in scanner.items.values() {
+        let path = item.path.to_string_lossy();
+        match item.kind {
+            ItemKind::NpmPackage => {
+                let version = item.version.as_deref().unwrap_or_default();
+                for a in catalog::advisories_for(&item.name, version) {
+                    out.push(json!({
+                        "rule": "package.advisory_match", "severity": "high",
+                        "name": item.name, "version": version, "path": path,
+                        "advisory": {"id": a.id, "kind": a.kind, "reference": a.reference},
+                    }));
+                }
+            }
+            ItemKind::Skill => {
+                let rule = match provenance(item, baseline) {
+                    "new_since_baseline" => "skill.unknown_provenance",
+                    "changed_since_baseline" => "skill.changed_since_baseline",
+                    _ => continue,
+                };
+                let BaselineState::Present(skills) = baseline else {
+                    continue;
+                };
+                out.push(json!({
+                    "rule": rule, "severity": "medium", "name": item.name, "path": path,
+                    "content_hash": item.content_hash,
+                    "baseline_hash": skills.get(path.as_ref()),
+                }));
+            }
+            ItemKind::CliLauncher => {}
+        }
+    }
+    out
+}
+
+impl Report {
+    /// 0 when at least one root was scanned, 1 when none was.
+    pub fn exit_code(&self) -> u8 {
+        u8::from(!self.scanner.roots.iter().any(|r| r.outcome == Ok(true)))
+    }
+
+    fn coverage(&self) -> &'static str {
+        if self.scanner.gaps.is_empty() {
+            "ok"
+        } else {
+            "degraded"
+        }
+    }
+
+    fn baseline_json(&self) -> Value {
+        match &self.baseline {
+            BaselineState::NotConfigured => json!({"status": "not_configured"}),
+            BaselineState::FirstRun(w) => json!({"status": "first_run", "written": w.is_ok()}),
+            BaselineState::Present(s) => json!({"status": "loaded", "skills": s.len()}),
+            BaselineState::Unreadable(r) => json!({"status": "unreadable", "reason": r.as_str()}),
+        }
+    }
+
+    fn item_json(&self, item: &Item) -> Value {
+        let aliases: Vec<Value> = item
+            .aliases
+            .iter()
+            .map(
+                |a| json!({"path": a.path.to_string_lossy(), "linked": a.hops > 0, "hops": a.hops}),
+            )
+            .collect();
+        let mut v = json!({
+            "kind": item.kind.as_str(), "name": item.name, "version": item.version,
+            "harness": item.harness, "location_class": item.location_class,
+            "source": item.source, "path": item.path.to_string_lossy(),
+            "aliases": aliases, "content_hash": item.content_hash,
+        });
+        match item.kind {
+            ItemKind::Skill => v["provenance"] = json!(provenance(item, &self.baseline)),
+            ItemKind::NpmPackage => v["bins"] = json!(item.bins),
+            ItemKind::CliLauncher => {}
+        }
+        v
+    }
+
+    fn value(&self) -> Value {
+        let s = &self.scanner;
+        let mut roots: Vec<Value> = s
+            .roots
+            .iter()
+            .map(|r| {
+                let mut v = json!({"kind": r.root.kind.as_str(), "class": r.root.class,
+                    "path": r.root.path.to_string_lossy()});
+                match r.outcome {
+                    Ok(true) => v["status"] = json!("scanned"),
+                    Ok(false) => v["status"] = json!("absent"),
+                    Err(reason) => {
+                        v["status"] = json!("gap");
+                        v["reason"] = json!(reason.as_str());
+                    }
+                }
+                v
+            })
+            .collect();
+        roots.extend(self.allow.iter().map(|r| {
+            json!({"kind": "allow", "class": r.class, "path": r.path.to_string_lossy(), "status": "allow"})
+        }));
+        let unresolved: BTreeMap<&str, usize> = s
+            .links
+            .unresolved
+            .iter()
+            .map(|(r, n)| (r.as_str(), *n))
+            .collect();
+        let l = self.limits;
+        json!({
+            "schema_version": 1,
+            "agentdog_version": env!("CARGO_PKG_VERSION"),
+            "collected_at": rfc3339(self.collected_at),
+            "coverage": self.coverage(),
+            "limits": {"max_files": l.max_files, "max_bytes": l.max_bytes,
+                "max_file_bytes": l.max_file_bytes, "max_time_ms": l.max_time.as_millis() as u64,
+                "max_dir_candidates": l.max_dir_candidates, "max_roots": l.max_roots},
+            "usage": {"files": s.files, "bytes": s.bytes,
+                "elapsed_ms": s.elapsed().as_millis() as u64},
+            "baseline": self.baseline_json(),
+            "roots": roots,
+            "links": {"entries": s.links.entries, "resolved": s.links.resolved,
+                "unresolved": unresolved},
+            "items": s.items.values().map(|i| self.item_json(i)).collect::<Vec<_>>(),
+            "findings": self.findings,
+            "gaps": s.gaps.iter().map(|g| json!({"path": g.path.to_string_lossy(),
+                "reason": g.reason.as_str()})).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The JSON document followed by a newline.
+    pub fn to_json(&self) -> String {
+        format!("{}\n", self.value())
+    }
+
+    /// A human-readable summary: counts, items, findings and gaps.
+    pub fn to_text(&self) -> String {
+        let s = &self.scanner;
+        let mut out = String::new();
+        let _ = writeln!(out, "agentdog inventory");
+        let _ = writeln!(out, "coverage: {}", self.coverage());
+        let _ = writeln!(
+            out,
+            "baseline: {}",
+            self.baseline_json()["status"].as_str().unwrap_or("?")
+        );
+        let _ = writeln!(
+            out,
+            "items: {}  findings: {}  gaps: {}  links: {} ({} resolved)",
+            s.items.len(),
+            self.findings.len(),
+            s.gaps.len(),
+            s.links.entries,
+            s.links.resolved
+        );
+        out.push('\n');
+        for i in s.items.values() {
+            let _ = writeln!(
+                out,
+                "{:<13} {:<32} {:<14} {:<26} aliases={} {}",
+                i.kind.as_str(),
+                i.name,
+                i.version.as_deref().unwrap_or("-"),
+                i.location_class,
+                i.aliases.len(),
+                i.path.display()
+            );
+        }
+        for f in &self.findings {
+            let _ = writeln!(
+                out,
+                "FINDING {} {} {}",
+                f["rule"].as_str().unwrap_or("?"),
+                f["name"].as_str().unwrap_or("?"),
+                f["path"].as_str().unwrap_or("?")
+            );
+        }
+        for g in &s.gaps {
+            let _ = writeln!(out, "GAP {} {}", g.reason.as_str(), g.path.display());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_inventory_options() {
+        let o = parse(&words(&[
+            "--text",
+            "--skill-root",
+            "/s",
+            "--state-dir",
+            "/st",
+        ]))
+        .unwrap();
+        assert!(o.text);
+        assert_eq!(o.roots, vec![(Kind::Skills, PathBuf::from("/s"))]);
+        assert_eq!(o.state_dir, Some(PathBuf::from("/st")));
+        for bad in [
+            &["--skill-root"][..],
+            &["--bogus"],
+            &["--state-dir", "/a", "--state-dir", "/b"],
+        ] {
+            assert_eq!(parse(&words(bad)), Err(()), "{bad:?}");
+        }
+        assert_eq!(parse(&[]), Ok(Options::default()));
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("agentdog-inv-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Every budget overrun shows up as a gap with its reason, never as a silent drop.
+    #[test]
+    fn budgets_emit_gaps_not_silence() {
+        let d = tmp("budget");
+        let skills = d.join("skills");
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(skills.join(name)).unwrap();
+            std::fs::write(skills.join(name).join("SKILL.md"), "---\nname: x\n---\n").unwrap();
+        }
+        let opts = Options {
+            roots: vec![(Kind::Skills, skills.clone())],
+            ..Options::default()
+        };
+        let no_env = |_: &str| None;
+        let reasons = |limits: Limits| -> Vec<&'static str> {
+            let r = run(&opts, limits, &no_env);
+            r.scanner.gaps.iter().map(|g| g.reason.as_str()).collect()
+        };
+        let base = Limits::default();
+        assert_eq!(
+            reasons(Limits {
+                max_files: 2,
+                ..base
+            }),
+            vec!["file_budget"]
+        );
+        assert_eq!(
+            reasons(Limits {
+                max_bytes: 30,
+                ..base
+            }),
+            vec!["byte_budget"; 2]
+        );
+        assert_eq!(
+            reasons(Limits {
+                max_file_bytes: 4,
+                ..base
+            }),
+            vec!["over_size_cap"; 3]
+        );
+        assert_eq!(
+            reasons(Limits {
+                max_dir_candidates: 1,
+                ..base
+            }),
+            vec!["dir_entry_cap"; 2]
+        );
+        assert_eq!(
+            reasons(Limits {
+                max_time: Duration::ZERO,
+                ..base
+            }),
+            vec!["time_budget"]
+        );
+        let two = Options {
+            roots: vec![(Kind::Skills, skills.clone()); 2],
+            ..Options::default()
+        };
+        let r = run(
+            &two,
+            Limits {
+                max_roots: 1,
+                ..base
+            },
+            &no_env,
+        );
+        let got: Vec<_> = r.scanner.gaps.iter().map(|g| g.reason.as_str()).collect();
+        assert_eq!(got, vec!["root_cap"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
