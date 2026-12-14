@@ -635,3 +635,64 @@ fn default_window_skips_old_transcripts() {
     assert_eq!(source(&v, "claude-code")["files"], 1);
     assert_eq!(rows(&v, "claude-code")[0]["requests"], 2);
 }
+
+/// #32 critic 3: a runtime that accepts and never replies is `unresponsive`, and the
+/// whole run stays inside a wall-clock bound (2 s read timeout, 3 s total per probe).
+#[test]
+fn silent_runtime_is_unresponsive_within_bound() {
+    let t = Tmp::new("silent");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in listener.incoming().flatten() {
+            held.push(s); // accept, read nothing, write nothing
+        }
+    });
+    let start = Instant::now();
+    let (code, out, _) = models(&t, port, dead_port(), &[]);
+    let elapsed = start.elapsed();
+    assert_eq!(code, 0);
+    assert_eq!(source(&json(&out), "ollama")["status"], "unresponsive");
+    assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
+}
+
+/// #32 critic 3: a response over the 1 MiB cap is not parsed: the runtime reads as
+/// `unrecognized` with no model rows.
+#[test]
+fn oversized_runtime_response_is_unrecognized() {
+    let t = Tmp::new("huge");
+    let name = "m".repeat(2 * 1024 * 1024);
+    let body = format!(r#"{{"models":[{{"name":"{name}"}}]}}"#);
+    let mock = MockRuntime::start(vec![("/api/ps", 200, body)], false);
+    let (code, out, _) = models(&t, mock.port, dead_port(), &[]);
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(source(&v, "ollama")["status"], "unrecognized");
+    assert!(rows(&v, "ollama").is_empty());
+}
+
+/// #32 critic 3: requests that report no usage leave the token counts null (not 0),
+/// with `requests_without_usage` and `counts: partial`.
+#[test]
+fn requests_without_usage_have_null_tokens() {
+    let t = Tmp::new("nousage");
+    transcript(
+        &t,
+        "a.jsonl",
+        &[
+            r#"{"type":"assistant","requestId":"r1","message":{"id":"m1","model":"bare-model"}}"#,
+            r#"{"type":"assistant","requestId":"r2","message":{"id":"m2","model":"bare-model","usage":{}}}"#,
+        ],
+    );
+    let (_, out, _) = models(&t, dead_port(), dead_port(), &[]);
+    let v = json(&out);
+    let m = rows(&v, "claude-code")[0];
+    assert_eq!(m["requests"], 2);
+    assert!(
+        m["input_tokens"].is_null() && m["output_tokens"].is_null(),
+        "{m}"
+    );
+    assert_eq!(m["requests_without_usage"], 2);
+    assert_eq!(m["counts"], "partial");
+}
