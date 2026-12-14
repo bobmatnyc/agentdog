@@ -418,6 +418,47 @@ fn unreadable_roots_degrade_coverage() {
     assert!(t.markers().is_empty(), "ran {:?}", t.markers());
 }
 
+/// #38: a config error names the offending key or value; a credential-shaped one is
+/// redacted on stderr, for `first-run` and `explain` alike.
+#[test]
+fn config_errors_are_redacted() {
+    let t = Tmp::new("cfgerr");
+    let key = format!("sk-ant-api03-{}", "A".repeat(40));
+    let incident =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/incidents/disk-reserve.json");
+    for (name, text) in [
+        ("value.toml", format!("provider = \"{key}\"\n")),
+        ("key.toml", format!("{key} = 1\n")),
+    ] {
+        std::fs::write(t.p(name), text).unwrap();
+        let cfg = t.p(name);
+        let cfg = cfg.to_str().unwrap();
+        let (code, _, err) = t.run(&["--config", cfg]);
+        assert_eq!(code, 2, "{name}");
+        assert!(
+            !err.contains(&key) && err.contains("config"),
+            "{name}: {err}"
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_agentdog"))
+            .env_clear()
+            .args([
+                "explain",
+                "--incident",
+                incident.to_str().unwrap(),
+                "--config",
+                cfg,
+            ])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        assert!(
+            !err.contains(&key) && err.contains("config"),
+            "explain {name}: {err}"
+        );
+    }
+}
+
 /// `--assist` binds consent to the printed hash: a wrong hash is exit 2 and calls nothing;
 /// the right one is `accepted_pending` and still calls nothing in V1.
 #[test]

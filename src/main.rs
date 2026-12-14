@@ -158,6 +158,13 @@ fn version_line() -> String {
     }
 }
 
+/// Prints an error to stderr through the credential redactor and returns `code`.
+// #38: config errors quote the offending key or value from the file.
+fn fail(command: &str, message: &str, code: u8) -> ExitCode {
+    eprintln!("agentdog {command}: {}", redact::redact(message).0);
+    ExitCode::from(code)
+}
+
 /// Writes to stdout, ignoring a closed pipe so `agentdog health | head` does not panic.
 fn emit(text: &str) {
     let mut out = std::io::stdout().lock();
@@ -174,10 +181,7 @@ fn main() -> ExitCode {
                 emit(&format!("{report}\n"));
                 ExitCode::SUCCESS
             }
-            Err(reason) => {
-                eprintln!("agentdog account: {reason}");
-                ExitCode::FAILURE
-            }
+            Err(reason) => fail("account", &reason, 1),
         },
         #[cfg(feature = "cloud-account")]
         Ok(Command::AccountCloud(opts)) => match account::run_cloud(&opts) {
@@ -190,10 +194,7 @@ fn main() -> ExitCode {
                 });
                 ExitCode::SUCCESS
             }
-            Err(message) => {
-                eprintln!("agentdog account: {message}");
-                ExitCode::from(2)
-            }
+            Err(message) => fail("account", &message, 2),
         },
         Ok(Command::Version) => {
             emit(&format!("{}\n", version_line()));
@@ -240,10 +241,7 @@ fn main() -> ExitCode {
                     });
                     ExitCode::SUCCESS
                 }
-                Err(message) => {
-                    eprintln!("agentdog explain: {message}");
-                    ExitCode::from(2)
-                }
+                Err(message) => fail("explain", &message, 2),
             }
         }
         Ok(Command::Models(opts)) => {
@@ -277,10 +275,7 @@ fn main() -> ExitCode {
                     });
                     ExitCode::from(report.exit_code())
                 }
-                Err((code, message)) => {
-                    eprintln!("agentdog first-run: {message}");
-                    ExitCode::from(code)
-                }
+                Err((code, message)) => fail("first-run", &message, code),
             }
         }
         Err(()) => {
