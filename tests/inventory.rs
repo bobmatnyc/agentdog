@@ -1,0 +1,826 @@
+//! Inert fixtures for `agentdog inventory`, built in temp directories.
+//!
+//! Each incident fixture names the row of the table in `docs/research/agentic-attacks.md`
+//! it is derived from and the verdict it expects. Every run passes explicit roots and a
+//! temp `HOME`, so no test reads the real home directory or the default roots.
+// See #12
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+// The crate's own SHA-256, to prove a secret's hash never appears in output.
+#[path = "../src/sha256.rs"]
+mod sha256;
+
+/// A canonical temp directory removed on drop.
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new(tag: &str) -> Tmp {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p =
+            std::env::temp_dir().join(format!("agentdog-it-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        Tmp(std::fs::canonicalize(&p).unwrap())
+    }
+
+    fn dir(&self, rel: &str) -> PathBuf {
+        let p = self.0.join(rel);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs `agentdog inventory --json <args>` with a clean environment and `HOME` in `home`.
+fn inventory(home: &Path, args: &[&Path], flags: &[&str]) -> (i32, Value) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentdog"));
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin");
+    cmd.arg("inventory").arg("--json");
+    let mut words = flags.iter();
+    for path in args {
+        cmd.arg(words.next().expect("one flag per path")).arg(path);
+    }
+    let out = cmd.output().unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out.status.code().unwrap_or(-1), json)
+}
+
+/// Standard fixture layout: skills, node_modules, bin, state, all under one temp dir.
+struct Layout {
+    t: Tmp,
+    skills: PathBuf,
+    npm: PathBuf,
+    bin: PathBuf,
+    state: PathBuf,
+}
+
+impl Layout {
+    fn new(tag: &str) -> Layout {
+        let t = Tmp::new(tag);
+        Layout {
+            skills: t.dir("skills"),
+            npm: t.dir("lib/node_modules"),
+            bin: t.dir("bin"),
+            state: t.0.join("state"),
+            t,
+        }
+    }
+
+    fn scan(&self) -> (i32, Value) {
+        inventory(
+            &self.t.0,
+            &[&self.skills, &self.npm, &self.bin, &self.state],
+            &["--skill-root", "--npm-root", "--bin-root", "--state-dir"],
+        )
+    }
+
+    fn skill(&self, name: &str, body: &str) -> PathBuf {
+        let d = self.skills.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("SKILL.md"), body).unwrap();
+        d
+    }
+
+    fn package(&self, name: &str, version: &str) -> PathBuf {
+        let d = self.npm.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let manifest = format!(r#"{{"name":"{name}","version":"{version}","bin":"cli.js"}}"#);
+        std::fs::write(d.join("package.json"), manifest).unwrap();
+        d
+    }
+}
+
+fn rules(report: &Value) -> Vec<String> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["rule"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn gap_reasons(report: &Value) -> Vec<(String, String)> {
+    report["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            let path = g["path"].as_str().unwrap();
+            let name = Path::new(path).file_name().unwrap().to_string_lossy();
+            (name.into_owned(), g["reason"].as_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+fn items<'a>(report: &'a Value, kind: &str) -> Vec<&'a Value> {
+    report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == kind)
+        .collect()
+}
+
+fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Row 18 (CamoLeak; no host evidence): empty roots give an empty, clean, exit-0 report.
+/// Expected verdict: no items, no findings, no gaps.
+#[test]
+fn row18_empty_roots_report_nothing() {
+    let l = Layout::new("row18");
+    let (code, r) = l.scan();
+    assert_eq!(code, 0);
+    assert_eq!(r["items"], Value::Array(vec![]));
+    assert_eq!(r["findings"], Value::Array(vec![]));
+    assert_eq!(r["gaps"], Value::Array(vec![]));
+    assert_eq!(r["coverage"], "ok");
+    assert_eq!(r["baseline"]["status"], "first_run");
+}
+
+/// Row 12 (cline@2.3.0 global install): the exact advisory version raises a finding,
+/// the next version does not, and the planted launcher is never run.
+/// Expected verdict: finding for 2.3.0, none for 2.3.1, marker file never created.
+#[test]
+fn row12_cline_advisory_and_launcher_never_runs() {
+    let l = Layout::new("row12");
+    let marker = l.t.0.join("launcher-ran");
+    let launcher = l.bin.join("cline");
+    std::fs::write(
+        &launcher,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&launcher).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&launcher, perms).unwrap();
+
+    for (version, expected) in [("2.3.0", 1), ("2.3.1", 0)] {
+        l.package("cline", version);
+        let (code, r) = l.scan();
+        assert_eq!(code, 0);
+        let hits: Vec<&Value> = r["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule"] == "package.advisory_match")
+            .collect();
+        assert_eq!(hits.len(), expected, "version {version}");
+        if expected == 1 {
+            assert_eq!(hits[0]["advisory"]["id"], "GHSA-9ppg-jx86-fqw7");
+            assert_eq!(hits[0]["version"], "2.3.0");
+        }
+        let pkg = &items(&r, "npm_package")[0];
+        assert_eq!(
+            (pkg["version"].as_str(), pkg["harness"].as_str()),
+            (Some(version), Some("cline"))
+        );
+        assert_eq!(pkg["bins"], serde_json::json!(["cline"]));
+        let cli = &items(&r, "cli_launcher")[0];
+        assert_eq!(cli["version"], Value::Null);
+        assert!(cli["content_hash"].as_str().unwrap().starts_with("sha256:"));
+    }
+    assert!(!marker.exists(), "the launcher was executed");
+    // Sensitivity check: the planted launcher does create the marker when run, so the
+    // assertion above can fail. Only the test runs it, never the inventory.
+    assert!(
+        Command::new(&launcher)
+            .env_clear()
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(marker.exists());
+}
+
+/// Row 1 (Nx "s1ngularity"): a malicious nx global install is flagged; the agent CLIs
+/// the payload drove are inventoried with their harness, versions from manifests.
+/// Expected verdict: one advisory finding (nx), agent CLI packages listed, no finding.
+#[test]
+fn row1_nx_flagged_and_agent_clis_listed() {
+    let l = Layout::new("row1");
+    l.package("nx", "21.5.0");
+    l.package("@anthropic-ai/claude-code", "9.9.9");
+    l.package("@google/gemini-cli", "9.9.9");
+    let (_, r) = l.scan();
+    assert_eq!(rules(&r), vec!["package.advisory_match"]);
+    assert_eq!(r["findings"][0]["name"], "nx");
+    let harnesses: Vec<&str> = items(&r, "npm_package")
+        .iter()
+        .filter_map(|i| i["harness"].as_str())
+        .collect();
+    assert_eq!(harnesses, vec!["claude_code", "gemini_cli"]);
+}
+
+/// Row 6 (postmark-mcp 1.0.16): the malicious release is flagged with no advisory id;
+/// the clean prior release is quiet.
+/// Expected verdict: finding for 1.0.16 only.
+#[test]
+fn row6_postmark_mcp_exact_version() {
+    let l = Layout::new("row6");
+    for (version, expected) in [("1.0.16", 1), ("1.0.15", 0)] {
+        l.package("postmark-mcp", version);
+        let (_, r) = l.scan();
+        assert_eq!(rules(&r).len(), expected, "version {version}");
+        if expected == 1 {
+            assert_eq!(r["findings"][0]["advisory"]["id"], Value::Null);
+        }
+    }
+}
+
+/// Row 8 (mcp-remote CVE-2025-6514): a vulnerable but not malicious version has no exact
+/// malicious-release entry, matching the row's "Missed" verdict.
+/// Expected verdict: item listed, no finding.
+#[test]
+fn row8_vulnerability_is_not_a_malicious_release() {
+    let l = Layout::new("row8");
+    l.package("mcp-remote", "0.1.15");
+    let (_, r) = l.scan();
+    assert_eq!(items(&r, "npm_package").len(), 1);
+    assert!(rules(&r).is_empty());
+}
+
+/// Row 5 (Amazon Q extension 1.84.0): the editor extension is outside the inventory's
+/// roots; a `q` launcher is listed with no version, because it is never run.
+/// Expected verdict: launcher item, no finding (the row's "Missed").
+#[test]
+fn row5_q_launcher_listed_without_version() {
+    let l = Layout::new("row5");
+    let ext =
+        l.t.dir("editor/extensions/amazonwebservices.amazon-q-vscode-1.84.0");
+    std::fs::write(
+        ext.join("package.json"),
+        r#"{"name":"amazon-q-vscode","version":"1.84.0"}"#,
+    )
+    .unwrap();
+    let q = l.bin.join("q");
+    std::fs::write(&q, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&q).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&q, perms).unwrap();
+    let (_, r) = l.scan();
+    let cli = items(&r, "cli_launcher");
+    assert_eq!(
+        (cli.len(), cli[0]["harness"].as_str()),
+        (1, Some("amazon_q"))
+    );
+    assert_eq!(cli[0]["version"], Value::Null);
+    assert!(items(&r, "npm_package").is_empty() && rules(&r).is_empty());
+}
+
+/// Rows 9 and 16 (approved once, changed later: MCPoison, tool rug pull), and row 3
+/// (hidden code points in an instruction file): a skill changed after the baseline
+/// raises a change finding; the hidden-character name is not reported.
+/// Expected verdict: first run records the baseline with no findings; after the edit,
+/// `skill.changed_since_baseline`.
+#[test]
+fn rows_3_9_16_skill_changed_since_baseline() {
+    let l = Layout::new("rug");
+    let d = l.skill(
+        "helper",
+        "---\nname: helper\nversion: 1.0.0\n---\nDo helpful things.\n",
+    );
+    let (_, first) = l.scan();
+    assert_eq!(first["baseline"]["status"], "first_run");
+    assert_eq!(items(&first, "skill")[0]["provenance"], "first_run");
+    assert!(rules(&first).is_empty());
+    let (_, same) = l.scan();
+    assert_eq!(same["baseline"]["status"], "loaded");
+    assert_eq!(items(&same, "skill")[0]["provenance"], "baseline");
+    assert!(rules(&same).is_empty());
+
+    let hidden = "---\nname: help\u{202e}er\nversion: 1.0.0\n---\nDo helpful things.\u{200b}\n";
+    std::fs::write(d.join("SKILL.md"), hidden).unwrap();
+    let (_, changed) = l.scan();
+    assert_eq!(rules(&changed), vec!["skill.changed_since_baseline"]);
+    let f = &changed["findings"][0];
+    assert_ne!(f["content_hash"], f["baseline_hash"]);
+    // The invisible-character name is dropped; the directory name stands in.
+    assert_eq!(items(&changed, "skill")[0]["name"], "helper");
+    assert!(!changed.to_string().contains('\u{202e}'));
+}
+
+/// Row 14 (slopsquatting: a new, unfamiliar entry): a skill that appears after the
+/// baseline has unknown provenance.
+/// Expected verdict: `skill.unknown_provenance` for the new skill only.
+#[test]
+fn row14_new_skill_has_unknown_provenance() {
+    let l = Layout::new("row14");
+    l.skill("known", "---\nname: known\n---\n");
+    l.scan();
+    l.skill("newcomer", "---\nname: newcomer\n---\n");
+    let (_, r) = l.scan();
+    assert_eq!(rules(&r), vec!["skill.unknown_provenance"]);
+    assert_eq!(r["findings"][0]["name"], "newcomer");
+    assert_eq!(r["findings"][0]["baseline_hash"], Value::Null);
+}
+
+/// Linked skills: aliases deduplicate on the target, and every broken or unsafe link
+/// gets its own reason.
+/// Expected verdict: one item with three aliases; dangling, cycle, outside_roots,
+/// too_deep and not_directory gaps; link tally matches.
+#[test]
+fn linked_skills_aliases_and_reasons() {
+    let l = Layout::new("links");
+    let outside = Tmp::new("outside");
+    let checkout = l.t.dir("checkout/real-skill");
+    std::fs::write(checkout.join("SKILL.md"), "---\nname: real\n---\n").unwrap();
+    // Allow the checkout as a link destination.
+    let allow = l.t.0.join("checkout");
+    l.skill("direct", "---\nname: direct\n---\n");
+    symlink(&checkout, l.skills.join("alias-a"));
+    symlink("../checkout/real-skill", l.skills.join("alias-b"));
+    symlink(l.skills.join("alias-a"), l.skills.join("alias-c"));
+    symlink(l.skills.join("nowhere"), l.skills.join("dangling"));
+    symlink(l.skills.join("loop-b"), l.skills.join("loop-a"));
+    symlink(l.skills.join("loop-a"), l.skills.join("loop-b"));
+    let away = outside.dir("away");
+    std::fs::write(away.join("SKILL.md"), "---\nname: away\n---\n").unwrap();
+    symlink(&away, l.skills.join("escape"));
+    // A chain of ten links: more than the hop cap of eight.
+    for i in 0..10 {
+        let next = if i == 9 {
+            checkout.clone()
+        } else {
+            l.t.0.join(format!("hop{}", i + 1))
+        };
+        symlink(next, l.t.0.join(format!("hop{i}")));
+    }
+    symlink(l.t.0.join("hop0"), l.skills.join("deep"));
+    std::fs::write(allow.join("plain-file"), "x").unwrap();
+    symlink(allow.join("plain-file"), l.skills.join("to-file"));
+
+    let (code, r) = inventory(
+        &l.t.0,
+        &[&l.skills, &allow],
+        &["--skill-root", "--allow-root"],
+    );
+    assert_eq!(code, 0);
+    let skills = items(&r, "skill");
+    assert_eq!(skills.len(), 2, "{r}");
+    let real = skills.iter().find(|s| s["name"] == "real").unwrap();
+    let aliases: Vec<&str> = real["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["path"].as_str().unwrap().rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(aliases, vec!["alias-a", "alias-b", "alias-c"]);
+    assert_eq!(real["aliases"][2]["hops"], 2);
+    let mut got = gap_reasons(&r);
+    got.sort();
+    let want: Vec<(String, String)> = [
+        ("dangling", "dangling"),
+        ("deep", "too_deep"),
+        ("escape", "outside_roots"),
+        ("loop-a", "cycle"),
+        ("loop-b", "cycle"),
+        ("to-file", "not_directory"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(got, want);
+    assert_eq!(r["links"]["entries"], 9);
+    assert_eq!(r["links"]["resolved"], 3);
+    assert_eq!(r["links"]["unresolved"]["cycle"], 2);
+    assert_eq!(r["coverage"], "degraded");
+}
+
+/// A link into an unreadable directory reports permission_denied (skipped as root,
+/// which bypasses directory permissions).
+#[test]
+fn link_into_unreadable_dir_is_permission_denied() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let l = Layout::new("perm");
+    let locked = l.t.dir("locked");
+    let inner = l.t.dir("locked/inner");
+    std::fs::write(inner.join("SKILL.md"), "---\nname: inner\n---\n").unwrap();
+    symlink(&inner, l.skills.join("locked-skill"));
+    let set = |mode| {
+        let mut p = std::fs::metadata(&locked).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut p, mode);
+        std::fs::set_permissions(&locked, p).unwrap();
+    };
+    set(0o000);
+    let (_, r) = inventory(
+        &l.t.0,
+        &[&l.skills, &l.t.0],
+        &["--skill-root", "--allow-root"],
+    );
+    set(0o755);
+    assert_eq!(
+        gap_reasons(&r),
+        vec![("locked-skill".to_string(), "permission_denied".to_string())]
+    );
+}
+
+/// A directory with more candidates than the cap still processes every link (links go
+/// first) and lists each dropped candidate with `dir_entry_cap`.
+/// Expected verdict: both links resolved; 300 + 2 - 256 = 46 dropped entries listed.
+#[test]
+fn directory_over_cap_still_reports_links() {
+    let l = Layout::new("cap");
+    for i in 0..300 {
+        std::fs::create_dir(l.skills.join(format!("bulk-{i:03}"))).unwrap();
+    }
+    let target = l.t.dir("linked-target");
+    std::fs::write(target.join("SKILL.md"), "---\nname: linked\n---\n").unwrap();
+    symlink(&target, l.skills.join("zz-link-1"));
+    symlink(&target, l.skills.join("zz-link-2"));
+    let (_, r) = inventory(
+        &l.t.0,
+        &[&l.skills, &target],
+        &["--skill-root", "--allow-root"],
+    );
+    assert_eq!(
+        (
+            r["links"]["entries"].as_u64(),
+            r["links"]["resolved"].as_u64()
+        ),
+        (Some(2), Some(2))
+    );
+    let linked = items(&r, "skill");
+    let linked: Vec<_> = linked.iter().filter(|i| i["name"] == "linked").collect();
+    assert_eq!(linked[0]["aliases"].as_array().unwrap().len(), 2);
+    let gaps = gap_reasons(&r);
+    let capped = gaps
+        .iter()
+        .filter(|(_, reason)| reason == "dir_entry_cap")
+        .count();
+    let missing = gaps
+        .iter()
+        .filter(|(_, reason)| reason == "missing_manifest")
+        .count();
+    assert_eq!((capped, missing), (46, 254));
+}
+
+/// npm edge cases: an `npm link` alias, a scoped package, identity mismatch, invalid
+/// JSON, a FIFO manifest (must not hang) and a manifest that is itself a link.
+#[test]
+fn npm_links_and_bad_manifests() {
+    let l = Layout::new("npm");
+    let outside = Tmp::new("npm-outside");
+    let checkout = l.t.dir("work/linked-pkg");
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"linked-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    symlink(&checkout, l.npm.join("linked-pkg"));
+    l.package("@scope/tool", "2.0.0");
+    std::fs::create_dir(l.npm.join("liar")).unwrap();
+    std::fs::write(
+        l.npm.join("liar/package.json"),
+        r#"{"name":"cline","version":"2.3.0"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(l.npm.join("broken")).unwrap();
+    std::fs::write(l.npm.join("broken/package.json"), "{").unwrap();
+    std::fs::create_dir(l.npm.join("fifo")).unwrap();
+    let fifo = std::ffi::CString::new(l.npm.join("fifo/package.json").to_str().unwrap()).unwrap();
+    // SAFETY: valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    std::fs::create_dir(l.npm.join("sneaky")).unwrap();
+    std::fs::write(
+        outside.0.join("package.json"),
+        r#"{"name":"sneaky","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    symlink(
+        outside.0.join("package.json"),
+        l.npm.join("sneaky/package.json"),
+    );
+
+    let work = l.t.0.join("work");
+    let (code, r) = inventory(&l.t.0, &[&l.npm, &work], &["--npm-root", "--allow-root"]);
+    assert_eq!(code, 0);
+    let names: Vec<&str> = items(&r, "npm_package")
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["@scope/tool", "linked-pkg"]);
+    let mut got = gap_reasons(&r);
+    got.sort();
+    let want: Vec<(String, String)> = [
+        ("package.json", "identity_mismatch"),
+        ("package.json", "invalid_manifest"),
+        ("package.json", "linked_manifest"),
+        ("package.json", "not_regular_file"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(got, want);
+    // The liar claims to be cline@2.3.0 but is not trusted, so no advisory fires.
+    assert!(rules(&r).is_empty());
+}
+
+/// An explicit root that does not exist is a gap, and with nothing scanned the exit
+/// code is 1. A usage error exits 2.
+#[test]
+fn nothing_scanned_exits_one_and_usage_exits_two() {
+    let t = Tmp::new("exit");
+    let (code, r) = inventory(&t.0, &[&t.0.join("missing")], &["--skill-root"]);
+    assert_eq!(code, 1);
+    assert_eq!(r["gaps"][0]["reason"], "dangling");
+    let out = Command::new(env!("CARGO_BIN_EXE_agentdog"))
+        .args(["inventory", "--skill-root"])
+        .env_clear()
+        .env("HOME", &t.0)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// `--text` renders a summary without failing.
+#[test]
+fn text_output_summarizes() {
+    let l = Layout::new("text");
+    l.skill("one", "---\nname: one\n---\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_agentdog"))
+        .arg("inventory")
+        .arg("--text")
+        .arg("--skill-root")
+        .arg(&l.skills)
+        .env_clear()
+        .env("HOME", &l.t.0)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text.contains("items: 1  findings: 0  gaps: 0"), "{text}");
+}
+
+/// Credential locations are never opened or hashed, even when `--allow-root` covers the
+/// whole home directory: a `SKILL.md` linked to a key, a skill directory linked into
+/// `.aws`, a `package.json` linked into a `.config/*token*` directory, and a skill under
+/// a `--deny-root`. No secret byte and no secret hash reaches stdout or the baseline.
+/// Expected verdict: four `sensitive_path` gaps, no items.
+#[test]
+fn credential_links_are_never_hashed() {
+    let l = Layout::new("cred");
+    let home = &l.t.0;
+    let key = b"FAKE-KEY-MATERIAL-7f3a";
+    std::fs::write(l.t.dir(".ssh").join("id_x"), key).unwrap();
+    let skill_x = l.skills.join("x");
+    std::fs::create_dir(&skill_x).unwrap();
+    symlink(home.join(".ssh/id_x"), skill_x.join("SKILL.md"));
+
+    let aws = l.t.dir(".aws/skilldir");
+    let aws_body = b"---\nname: aws\n---\nFAKE-AWS-SECRET-91c2\n";
+    std::fs::write(aws.join("SKILL.md"), aws_body).unwrap();
+    symlink(&aws, l.skills.join("y"));
+
+    let token_dir = l.t.dir(".config/my-token-cache");
+    let token_body = br#"{"name":"pk","version":"1.0.0","x":"FAKE-TOKEN-55aa"}"#;
+    std::fs::write(token_dir.join("package.json"), token_body).unwrap();
+    let pk = l.npm.join("pk");
+    std::fs::create_dir(&pk).unwrap();
+    symlink(token_dir.join("package.json"), pk.join("package.json"));
+
+    let vault = l.t.dir("vault/z");
+    let vault_body = b"---\nname: z\n---\nFAKE-VAULT-3b3b\n";
+    std::fs::write(vault.join("SKILL.md"), vault_body).unwrap();
+    symlink(&vault, l.skills.join("z"));
+
+    let deny = home.join("vault");
+    let (code, r) = inventory(
+        home,
+        &[&l.skills, &l.npm, home, &deny, &l.state],
+        &[
+            "--skill-root",
+            "--npm-root",
+            "--allow-root",
+            "--deny-root",
+            "--state-dir",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+    let mut got = gap_reasons(&r);
+    got.sort();
+    let want: Vec<(String, String)> = [
+        ("SKILL.md", "sensitive_path"),
+        ("package.json", "sensitive_path"),
+        ("y", "sensitive_path"),
+        ("z", "sensitive_path"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(got, want);
+    assert_eq!(r["usage"]["files"], 0);
+
+    let out = r.to_string();
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    for body in [&key[..], &aws_body[..], &token_body[..], &vault_body[..]] {
+        let mut h = sha256::Sha256::default();
+        h.update(body);
+        let hex = h.finish();
+        let marker = String::from_utf8_lossy(body).into_owned();
+        for text in [&out, &baseline] {
+            assert!(!text.contains(&hex), "secret hash leaked");
+            assert!(!text.contains("FAKE-"), "secret bytes leaked: {marker}");
+        }
+    }
+}
+
+/// Explicit roots are exclusive: with any scan or allow root on the command line, no
+/// default scan row (skills, npm, bin) is scanned and no default allow row (`~/.local`,
+/// `/usr/local`, `/opt/homebrew`) is allowed. Only the deny rows stay. Decoys sit in
+/// the temp HOME's default locations to show they are not read.
+/// Expected verdict: no decoy items; a link into the temp `~/.local` is `outside_roots`.
+#[test]
+fn explicit_roots_replace_every_default_row() {
+    let l = Layout::new("excl");
+    let home = &l.t.0;
+    let decoy = l.t.dir(".claude/skills/decoy");
+    std::fs::write(decoy.join("SKILL.md"), "---\nname: decoy\n---\n").unwrap();
+    let pkg = l.t.dir(".npm-global/lib/node_modules/decoy-pkg");
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"decoy-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let local_skill = l.t.dir(".local/share/agent/in-local");
+    std::fs::write(local_skill.join("SKILL.md"), "---\nname: in-local\n---\n").unwrap();
+    symlink(&local_skill, l.skills.join("via-local"));
+    let allowed = l.t.dir("allowed-a");
+
+    let (code, r) = inventory(
+        home,
+        &[&l.skills, &allowed, &l.state],
+        &["--skill-root", "--allow-root", "--state-dir"],
+    );
+    assert_eq!(code, 0);
+    let roots = r["roots"].as_array().unwrap();
+    let of = |kind: &str| -> Vec<&str> {
+        roots
+            .iter()
+            .filter(|x| x["kind"] == kind)
+            .map(|x| x["path"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(of("skills"), vec![l.skills.to_str().unwrap()]);
+    assert!(of("npm").is_empty() && of("bin").is_empty());
+    assert_eq!(of("allow"), vec![allowed.to_str().unwrap()]);
+    assert_eq!(of("deny").len(), 9);
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(
+        gap_reasons(&r),
+        vec![("via-local".to_string(), "outside_roots".to_string())]
+    );
+}
+
+/// The QA shape: 3 scan roots and 26 allow roots fit under the 64-root cap, and the deny
+/// list still applies inside an allow root that covers the whole temp home.
+/// Expected verdict: exit 0, 3 scanned, 26 allowed, no `root_cap`; a skill linked into
+/// the temp `~/.ssh` is `sensitive_path`.
+#[test]
+fn three_scan_and_twenty_six_allow_roots_keep_the_deny_list() {
+    let l = Layout::new("qa");
+    let home = &l.t.0;
+    let key_dir = l.t.dir(".ssh/fake-skill");
+    std::fs::write(
+        key_dir.join("SKILL.md"),
+        "---\nname: k\n---\nFAKE-KEY-0000\n",
+    )
+    .unwrap();
+    symlink(&key_dir, l.skills.join("into-ssh"));
+    let mut paths: Vec<PathBuf> = vec![l.skills.clone(), l.npm.clone(), l.bin.clone()];
+    let mut flags = vec!["--skill-root", "--npm-root", "--bin-root"];
+    paths.push(home.clone());
+    flags.push("--allow-root");
+    for i in 1..26 {
+        paths.push(l.t.dir(&format!("allow-{i:02}")));
+        flags.push("--allow-root");
+    }
+    paths.push(l.state.clone());
+    flags.push("--state-dir");
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let (code, r) = inventory(home, &refs, &flags);
+    assert_eq!(code, 0);
+    let roots = r["roots"].as_array().unwrap();
+    let count = |status: &str| roots.iter().filter(|x| x["status"] == status).count();
+    assert_eq!((count("scanned"), count("allow")), (3, 26));
+    assert_eq!(
+        gap_reasons(&r),
+        vec![("into-ssh".to_string(), "sensitive_path".to_string())]
+    );
+    assert!(!r.to_string().contains("FAKE-KEY"));
+}
+
+/// Marks a fixture file executable.
+fn make_executable(path: &Path) {
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+/// The deny list matches by file identity, not spelling: on a case-insensitive volume a
+/// link spelled `.SSH/x` (and, on macOS, the `/System/Volumes/Data` firmlink spelling)
+/// still reaches the `.ssh` deny row. Covers a skill directory and a launcher. Skipped,
+/// with a note, on a case-sensitive temp volume.
+/// Expected verdict: `sensitive_path` for each, no items, no secret byte or hash anywhere.
+#[test]
+fn deny_list_matches_case_and_firmlink_spellings() {
+    let l = Layout::new("case");
+    let home = &l.t.0;
+    std::fs::write(home.join("casecheck"), "x").unwrap();
+    if std::fs::symlink_metadata(home.join("CASECHECK")).is_err() {
+        eprintln!("note: temp volume is case-sensitive; case-variant deny test skipped");
+        return;
+    }
+    let x = l.t.dir(".ssh/x");
+    let skill_body = b"---\nname: x\n---\nFAKE-CASE-SECRET-1d1d\n";
+    std::fs::write(x.join("SKILL.md"), skill_body).unwrap();
+    symlink(home.join(".SSH/x"), l.skills.join("x"));
+    let launcher_body = b"#!/bin/sh\n# FAKE-LAUNCHER-SECRET-2e2e\n";
+    let launcher = home.join(".ssh/claude");
+    std::fs::write(&launcher, launcher_body).unwrap();
+    make_executable(&launcher);
+    symlink(home.join(".Ssh/claude"), l.bin.join("claude"));
+    let mut want = vec![
+        ("claude".to_string(), "sensitive_path".to_string()),
+        ("x".to_string(), "sensitive_path".to_string()),
+    ];
+    // The macOS firmlink spelling of the same temp directory, when it resolves to it.
+    let firm = Path::new("/System/Volumes/Data").join(home.strip_prefix("/").unwrap());
+    let same = |a: &Path, b: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(m), Ok(n)) => (m.dev(), m.ino()) == (n.dev(), n.ino()),
+            _ => false,
+        }
+    };
+    if same(&firm, home) {
+        symlink(firm.join(".ssh/x"), l.skills.join("fl"));
+        want.push(("fl".to_string(), "sensitive_path".to_string()));
+    } else {
+        eprintln!("note: no firmlink spelling for the temp dir; firmlink case skipped");
+    }
+
+    let (code, r) = inventory(
+        home,
+        &[&l.skills, &l.bin, home, &l.state],
+        &["--skill-root", "--bin-root", "--allow-root", "--state-dir"],
+    );
+    assert_eq!(code, 0);
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+    let mut got = gap_reasons(&r);
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    let out = r.to_string();
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    for body in [&skill_body[..], &launcher_body[..]] {
+        let mut h = sha256::Sha256::default();
+        h.update(body);
+        let hex = h.finish();
+        for text in [&out, &baseline] {
+            assert!(!text.contains(&hex), "secret hash leaked");
+            assert!(!text.contains("FAKE-"), "secret bytes leaked");
+        }
+    }
+}
+
+/// Without an absolute HOME the built-in deny rows cannot be expanded, so the inventory
+/// refuses to run, with explicit roots too.
+/// Expected verdict: exit 2, empty stdout, a message naming HOME on stderr.
+#[test]
+fn unset_or_relative_home_refuses_to_run() {
+    let l = Layout::new("nohome");
+    l.skill("one", "---\nname: one\n---\n");
+    for home in [None, Some("relative/home")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentdog"));
+        cmd.env_clear()
+            .arg("inventory")
+            .arg("--skill-root")
+            .arg(&l.skills);
+        if let Some(h) = home {
+            cmd.env("HOME", h);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "HOME={home:?}");
+        assert!(out.stdout.is_empty(), "HOME={home:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("HOME"));
+    }
+}

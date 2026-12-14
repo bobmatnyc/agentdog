@@ -1,10 +1,13 @@
-//! `agentdog` command-line entry point: `version` and read-only `health`.
+//! `agentdog` command-line entry point: `version`, read-only `health` and `inventory`.
 // See #1
+// See #12
 
 mod collect;
 mod health;
+mod inventory;
 mod json;
 mod parse;
+mod sha256;
 mod time;
 
 use std::io::Write;
@@ -15,20 +18,35 @@ Usage: agentdog <command>
 
 Commands:
   health [--json | --text]  Print read-only host health (JSON by default)
+  inventory [--json | --text] [options]
+                            List installed agent skills, global npm packages and
+                            agent CLI launchers (JSON by default); nothing found
+                            is ever run
   version                   Print the agentdog version
   help                      Print this help
 
 Options:
   -V, --version             Same as `version`
   -h, --help                Same as `help`
+
+Inventory options (each root option repeats; any scan or allow root replaces all
+default scan and allow roots):
+  --skill-root DIR          Scan DIR for skill directories holding SKILL.md
+  --npm-root DIR            Scan DIR as a global node_modules
+  --bin-root DIR            Scan DIR for agent CLI launchers
+  --allow-root DIR          Allow links to resolve into DIR without scanning it
+  --deny-root DIR           Never open anything under DIR (adds to the built-in
+                            credential deny list)
+  --state-dir DIR           Keep the skill baseline in DIR
 ";
 
 /// A parsed command line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Version,
     Help,
     Health { text: bool },
+    Inventory(inventory::Options),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -39,6 +57,7 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         ["help" | "--help" | "-h"] => Ok(Command::Help),
         ["health"] | ["health", "--json"] => Ok(Command::Health { text: false }),
         ["health", "--text"] => Ok(Command::Health { text: true }),
+        ["inventory", ..] => inventory::parse(&args[1..]).map(Command::Inventory),
         _ => Err(()),
     }
 }
@@ -79,6 +98,22 @@ fn main() -> ExitCode {
             });
             ExitCode::from(report.exit_code())
         }
+        Ok(Command::Inventory(opts)) => {
+            let env = |k: &str| std::env::var_os(k);
+            let report = match inventory::run(&opts, inventory::Limits::default(), &env) {
+                Ok(r) => r,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
+            };
+            emit(&if opts.text {
+                report.to_text()
+            } else {
+                report.to_json()
+            });
+            ExitCode::from(report.exit_code())
+        }
         Err(()) => {
             eprint!("{USAGE}");
             ExitCode::from(2)
@@ -92,7 +127,7 @@ mod tests {
 
     #[test]
     fn parse_args_accepts_known_commands_only() {
-        let cases: [(&[&str], Result<Command, ()>); 10] = [
+        let cases: [(&[&str], Result<Command, ()>); 12] = [
             (&["version"], Ok(Command::Version)),
             (&["--version"], Ok(Command::Version)),
             (&["help"], Ok(Command::Help)),
@@ -103,6 +138,14 @@ mod tests {
             (&[], Err(())),
             (&["health", "--bogus"], Err(())),
             (&["frobnicate"], Err(())),
+            (
+                &["inventory", "--text"],
+                Ok(Command::Inventory(inventory::Options {
+                    text: true,
+                    ..Default::default()
+                })),
+            ),
+            (&["inventory", "--bogus"], Err(())),
         ];
         for (input, want) in cases {
             let args: Vec<String> = input.iter().map(|s| s.to_string()).collect();

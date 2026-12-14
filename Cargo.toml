@@ -11,6 +11,10 @@ build = "build.rs"
 
 [dependencies]
 libc = "0.2.155"
+# Exact pin: serde_json 1.0.147 and later pull in a crate the owner has not approved.
+# The pin lifts once that crate is approved. Used only to parse package.json and the
+# baseline, and to render the inventory JSON.
+serde_json = "=1.0.146"
 
 [profile.release]
 codegen-units = 1
