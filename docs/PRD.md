@@ -2,6 +2,8 @@
 
 Agentdog is a standalone personal laptop monitor for macOS and Linux. Use it to check host health, identify installed agent tools, and investigate an incident from local evidence.
 
+Host health, installed-tool inventory, and redacted incident evidence must work on a machine with no provider account, cloud CLI, or inference service. Cloud usage and billing are optional integrations.
+
 ## Available today
 
 | Question | Command | What you get |

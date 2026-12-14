@@ -20,7 +20,7 @@ body { margin: 0; }
 header, main, footer { max-width: 1180px; margin: auto; padding: 1rem clamp(1rem, 5vw, 4rem); }
 header, nav, footer { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
 header { border-bottom: 1px solid var(--rule); }
-header > a { font-size: 1.25rem; font-weight: 550; letter-spacing: -.04em; }
+header > a { display: inline-flex; align-items: center; gap: .45rem; font-size: 1.25rem; font-weight: 550; letter-spacing: -.04em; }
 header b, article a, .incident a, .directory a { color: var(--accent); }
 nav { gap: clamp(.65rem, 2vw, 1.65rem); font-size: .9rem; }
 a { color: inherit; text-underline-offset: .22em; }
