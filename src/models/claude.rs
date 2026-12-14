@@ -67,9 +67,13 @@ impl Row {
     }
 }
 
-/// The outcome of one scan.
+/// Rows keyed by model; `None` holds prompts no request answered.
+pub type Rows = BTreeMap<Option<String>, Row>;
+
+/// What one projects directory yielded.
 #[derive(Debug, Default)]
-pub struct Scan {
+pub struct Dir {
+    pub path: PathBuf,
     /// `read`, `absent` or `unreadable`.
     pub status: &'static str,
     pub files: u64,
@@ -77,7 +81,13 @@ pub struct Scan {
     pub oversize: u64,
     pub unreadable: u64,
     pub truncated: bool,
-    pub rows: BTreeMap<Option<String>, Row>,
+}
+
+/// The outcome of one scan over every projects directory.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub dirs: Vec<Dir>,
+    pub rows: Rows,
 }
 
 /// Token counts one model request reported.
@@ -116,9 +126,9 @@ struct Seen {
 }
 
 /// Adds each request's final usage to its row.
-fn finish(out: &mut Scan, seen: Seen) {
+fn finish(rows: &mut Rows, seen: Seen) {
     for r in seen.list {
-        let row = out.rows.entry(Some(r.model)).or_default();
+        let row = rows.entry(Some(r.model)).or_default();
         let u = r.usage;
         match (u.input, u.output) {
             (Some(i), Some(o)) => {
@@ -144,9 +154,24 @@ fn hash_of(parts: &[Option<&str>]) -> u64 {
     h.finish()
 }
 
-/// Reads every transcript under `dir`. A missing directory is `absent`, not an error.
-pub fn scan(dir: &Path) -> Scan {
+/// Reads every transcript under each of `dirs`, de-duplicating requests and prompts
+/// across them. A missing directory is `absent`, not an error.
+pub fn scan(dirs: &[PathBuf]) -> Scan {
     let mut out = Scan::default();
+    let mut seen = Seen::default();
+    for dir in dirs {
+        let d = scan_dir(dir, &mut out.rows, &mut seen);
+        out.dirs.push(d);
+    }
+    finish(&mut out.rows, seen);
+    out
+}
+
+fn scan_dir(dir: &Path, rows: &mut Rows, seen: &mut Seen) -> Dir {
+    let mut out = Dir {
+        path: dir.to_path_buf(),
+        ..Dir::default()
+    };
     let mut files = Vec::new();
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() => {}
@@ -169,25 +194,23 @@ pub fn scan(dir: &Path) -> Scan {
     }
     out.status = "read";
     files.sort();
-    let mut seen = Seen::default();
     for path in files {
         match File::open(&path) {
             Ok(f) => {
                 out.files += 1;
-                if read_file(BufReader::new(f), &mut out, &mut seen).is_err() {
+                if read_file(BufReader::new(f), &mut out, rows, seen).is_err() {
                     out.unreadable += 1;
                 }
             }
             Err(_) => out.unreadable += 1,
         }
     }
-    finish(&mut out, seen);
     out
 }
 
 /// Collects `*.jsonl` regular files; links are never followed. `Err` only for `dir`
 /// itself at depth 0; a deeper unreadable directory is counted.
-fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, out: &mut Scan) -> Result<(), ()> {
+fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, out: &mut Dir) -> Result<(), ()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) if depth > 0 => {
@@ -262,14 +285,19 @@ struct Pending {
     row: Row,
 }
 
-fn read_file<R: BufRead>(r: R, out: &mut Scan, seen: &mut Seen) -> std::io::Result<()> {
+fn read_file<R: BufRead>(
+    r: R,
+    out: &mut Dir,
+    rows: &mut Rows,
+    seen: &mut Seen,
+) -> std::io::Result<()> {
     let mut pending = Pending::default();
     for_each_line(r, MAX_LINE, |line| match line {
         None => out.oversize += 1,
-        Some(line) => record(line, out, seen, &mut pending),
+        Some(line) => record(line, out, rows, seen, &mut pending),
     })?;
     if pending.prompts > 0 {
-        merge_pending(out.rows.entry(None).or_default(), &mut pending);
+        merge_pending(rows.entry(None).or_default(), &mut pending);
     }
     Ok(())
 }
@@ -285,7 +313,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-fn record(line: &[u8], out: &mut Scan, seen: &mut Seen, pending: &mut Pending) {
+fn record(line: &[u8], out: &mut Dir, rows: &mut Rows, seen: &mut Seen, pending: &mut Pending) {
     if line.iter().all(u8::is_ascii_whitespace) {
         return;
     }
@@ -304,7 +332,7 @@ fn record(line: &[u8], out: &mut Scan, seen: &mut Seen, pending: &mut Pending) {
     };
     let ts = timestamp(&v);
     match v["type"].as_str() {
-        Some("assistant") => request(&v, ts.as_deref(), out, seen, pending),
+        Some("assistant") => request(&v, ts.as_deref(), rows, seen, pending),
         Some("user") if is_human_prompt(&v) => {
             let uuid = v["uuid"].as_str();
             if uuid.is_some() && !seen.prompts.insert(hash_of(&[uuid])) {
@@ -317,7 +345,7 @@ fn record(line: &[u8], out: &mut Scan, seen: &mut Seen, pending: &mut Pending) {
     }
 }
 
-fn request(v: &Value, ts: Option<&str>, out: &mut Scan, seen: &mut Seen, pending: &mut Pending) {
+fn request(v: &Value, ts: Option<&str>, rows: &mut Rows, seen: &mut Seen, pending: &mut Pending) {
     let m = &v["message"];
     let Some(model) = m["model"]
         .as_str()
@@ -337,7 +365,7 @@ fn request(v: &Value, ts: Option<&str>, out: &mut Scan, seen: &mut Seen, pending
     if let Some(&i) = key.and_then(|k| seen.requests.get(&k)) {
         let r = &mut seen.list[i];
         r.usage = usage;
-        out.rows.entry(Some(r.model.clone())).or_default().seen(ts);
+        rows.entry(Some(r.model.clone())).or_default().seen(ts);
         return;
     }
     let model = clean(model);
@@ -348,7 +376,7 @@ fn request(v: &Value, ts: Option<&str>, out: &mut Scan, seen: &mut Seen, pending
         model: model.clone(),
         usage,
     });
-    let row = out.rows.entry(Some(model)).or_default();
+    let row = rows.entry(Some(model)).or_default();
     row.requests += 1;
     row.seen(ts);
     if pending.prompts > 0 {
@@ -413,13 +441,18 @@ fn typed_text(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Reads `lines` as one file; returns the file's stats and the finished rows.
     fn run(lines: &[&str]) -> Scan {
-        let mut out = Scan::default();
+        let mut dir = Dir::default();
+        let mut rows = Rows::new();
         let mut seen = Seen::default();
         let text = lines.join("\n");
-        read_file(text.as_bytes(), &mut out, &mut seen).unwrap();
-        finish(&mut out, seen);
-        out
+        read_file(text.as_bytes(), &mut dir, &mut rows, &mut seen).unwrap();
+        finish(&mut rows, seen);
+        Scan {
+            dirs: vec![dir],
+            rows,
+        }
     }
 
     fn user(extra: &str, content: &str) -> String {
@@ -530,7 +563,7 @@ mod tests {
         let out = run(&[&assistant("m1", "r1", "m", "{}"), "{not json \"user\""]);
         let row = &out.rows[&Some("m".to_string())];
         assert_eq!((row.requests, row.without_usage), (1, 1));
-        assert_eq!(out.malformed, 1);
+        assert_eq!(out.dirs[0].malformed, 1);
     }
 
     /// #32: a tool-result line is skipped before parsing, so even a broken one is not
@@ -541,7 +574,7 @@ mod tests {
             r#"{"type":"user","toolUseResult":{"x":1},"message":{"role":"user","content":[{"type":"tool_result"#,
             &user("p1", r#""see \"toolUseResult\": in docs""#),
         ]);
-        assert_eq!(out.malformed, 0);
+        assert_eq!(out.dirs[0].malformed, 0);
         assert_eq!(out.rows[&None].prompts, 1);
     }
 

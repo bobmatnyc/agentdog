@@ -466,3 +466,75 @@ fn local_binary_has_no_hosted_path() {
         assert_eq!(has(n), cfg!(feature = "cloud-account"), "{n}");
     }
 }
+
+/// Runs `models` with no `--claude-projects`, so the defaults apply, plus `vars`.
+fn models_default_dirs(t: &Tmp, vars: &[(&str, String)]) -> Value {
+    let (bin, o, l) = (
+        t.path("bin"),
+        dead_port().to_string(),
+        dead_port().to_string(),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_agentdog"))
+        .env_clear()
+        .env("HOME", t.path("home"))
+        .envs(vars.iter().map(|(k, v)| (*k, v.as_str())))
+        .args([
+            "models",
+            "--bin-root",
+            &bin,
+            "--ollama-port",
+            &o,
+            "--llama-server-port",
+            &l,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    json(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn claude_sources(v: &Value) -> Vec<&Value> {
+    v["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["source"] == "claude-code")
+        .collect()
+}
+
+/// #32 ruling 5: both `CLAUDE_CONFIG_DIR` and `~/.claude` are read, one source entry
+/// each; a copy of the same transcript in both counts once; a config dir that links to
+/// `~/.claude` is read once.
+#[test]
+fn reads_config_dir_and_home_dir_once_each() {
+    let t = Tmp::new("dirs");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/local-usage/claude.jsonl");
+    for root in ["home/.claude/projects/a", "cfg/projects/b"] {
+        std::fs::create_dir_all(t.0.join(root)).unwrap();
+        std::fs::copy(&fixture, t.0.join(root).join("s.jsonl")).unwrap();
+    }
+    let v = models_default_dirs(&t, &[("CLAUDE_CONFIG_DIR", t.path("cfg"))]);
+    let dirs: Vec<&str> = claude_sources(&v)
+        .iter()
+        .map(|s| s["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        dirs,
+        [t.path("cfg/projects"), t.path("home/.claude/projects")]
+    );
+    let m = rows(&v, "claude-code");
+    assert_eq!(m.len(), 1);
+    assert_eq!(
+        (m[0]["prompts"].as_u64(), m[0]["requests"].as_u64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(m[0]["input_tokens"], 24);
+
+    std::os::unix::fs::symlink(t.0.join("home/.claude"), t.0.join("link")).unwrap();
+    let v = models_default_dirs(&t, &[("CLAUDE_CONFIG_DIR", t.path("link"))]);
+    let dirs: Vec<&str> = claude_sources(&v)
+        .iter()
+        .map(|s| s["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(dirs, [t.path("home/.claude/projects")]);
+}

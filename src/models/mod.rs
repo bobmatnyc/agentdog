@@ -97,16 +97,32 @@ pub(crate) fn clean(s: &str) -> String {
         .collect()
 }
 
-/// The Claude Code projects directory: the flag, else `$CLAUDE_CONFIG_DIR/projects`,
-/// else `$HOME/.claude/projects`. Relative environment values are ignored.
-fn claude_dir(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    if let Some(p) = &opts.claude_projects {
-        return Some(p.clone());
+/// The Claude Code projects directories: the flag alone, else both
+/// `$CLAUDE_CONFIG_DIR/projects` and `$HOME/.claude/projects`, each in canonical form
+/// when it exists, without duplicates. Relative environment values are ignored.
+// #32: Architect ruling 21:14Z, read both locations.
+fn claude_dirs(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let candidates: Vec<PathBuf> = match &opts.claude_projects {
+        Some(p) => vec![p.clone()],
+        None => {
+            let abs = |k: &str| env(k).map(PathBuf::from).filter(|p| p.is_absolute());
+            [
+                abs("CLAUDE_CONFIG_DIR").map(|d| d.join("projects")),
+                abs("HOME").map(|h| h.join(".claude").join("projects")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        }
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for c in candidates {
+        let c = std::fs::canonicalize(&c).unwrap_or(c);
+        if !out.contains(&c) {
+            out.push(c);
+        }
     }
-    let abs = |k: &str| env(k).map(PathBuf::from).filter(|p| p.is_absolute());
-    abs("CLAUDE_CONFIG_DIR")
-        .map(|d| d.join("projects"))
-        .or_else(|| abs("HOME").map(|h| h.join(".claude").join("projects")))
+    out
 }
 
 /// Agent clients the inventory finds, other than those with a reader here.
@@ -150,13 +166,7 @@ pub struct Report {
 
 /// Runs every source once. Never fails: an absent or unreadable source is reported.
 pub fn run(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Report {
-    let claude = match claude_dir(opts, env) {
-        Some(dir) => claude::scan(&dir),
-        None => claude::Scan {
-            status: "unavailable",
-            ..Default::default()
-        },
-    };
+    let claude = claude::scan(&claude_dirs(opts, env));
     Report {
         claude,
         runtimes: vec![
@@ -174,16 +184,27 @@ fn known(n: u64, ok: bool) -> Value {
 
 impl Report {
     fn sources(&self) -> Vec<Value> {
-        let c = &self.claude;
-        let mut out = vec![json!({
-            "source": "claude-code",
-            "status": c.status,
-            "files": c.files,
-            "malformed_lines": c.malformed,
-            "oversize_lines": c.oversize,
-            "unreadable_files": c.unreadable,
-            "truncated": c.truncated,
-        })];
+        let mut out: Vec<Value> = self
+            .claude
+            .dirs
+            .iter()
+            .map(|d| {
+                json!({
+                    "source": "claude-code",
+                    "status": d.status,
+                    "path": d.path.to_string_lossy(),
+                    "files": d.files,
+                    "malformed_lines": d.malformed,
+                    "oversize_lines": d.oversize,
+                    "unreadable_files": d.unreadable,
+                    "truncated": d.truncated,
+                })
+            })
+            .collect();
+        if out.is_empty() {
+            // Neither HOME nor CLAUDE_CONFIG_DIR names a directory to read.
+            out.push(json!({"source": "claude-code", "status": "unavailable"}));
+        }
         for r in &self.runtimes {
             out.push(json!({
                 "source": r.source,
@@ -210,7 +231,7 @@ impl Report {
         let mut out = Vec::new();
         for (model, row) in &self.claude.rows {
             let tokens_ok = row.without_usage == 0;
-            let complete = tokens_ok && !self.claude.truncated;
+            let complete = tokens_ok && !self.claude.dirs.iter().any(|d| d.truncated);
             out.push(json!({
                 "model": model,
                 "source": "claude-code",
@@ -274,12 +295,14 @@ impl Report {
         let mut s = String::from("SOURCE              STATUS        DETAIL\n");
         for src in self.sources() {
             let detail = match src["source"].as_str() {
-                Some("claude-code") => format!(
-                    "{} files, {} malformed lines, {} oversize lines{}",
+                Some("claude-code") if src.get("path").is_some() => format!(
+                    "{}: {} files, {} malformed lines, {} oversize lines, {} unreadable files{}",
+                    cell(&src["path"]),
                     src["files"],
                     src["malformed_lines"],
                     src["oversize_lines"],
-                    if self.claude.truncated {
+                    src["unreadable_files"],
+                    if src["truncated"] == true {
                         ", truncated"
                     } else {
                         ""
@@ -378,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_dir_precedence() {
+    fn claude_dirs_reads_both_and_dedupes() {
         let env = |vars: &'static [(&'static str, &'static str)]| {
             move |k: &str| {
                 vars.iter()
@@ -388,18 +411,22 @@ mod tests {
         };
         let o = Options::default();
         let both = env(&[("CLAUDE_CONFIG_DIR", "/cfg"), ("HOME", "/h")]);
-        assert_eq!(claude_dir(&o, &both), Some(PathBuf::from("/cfg/projects")));
-        let home = env(&[("CLAUDE_CONFIG_DIR", "rel"), ("HOME", "/h")]);
+        let p = |s: &str| PathBuf::from(s);
         assert_eq!(
-            claude_dir(&o, &home),
-            Some(PathBuf::from("/h/.claude/projects"))
+            claude_dirs(&o, &both),
+            [p("/cfg/projects"), p("/h/.claude/projects")]
         );
-        assert_eq!(claude_dir(&o, &env(&[])), None);
+        let home = env(&[("CLAUDE_CONFIG_DIR", "rel"), ("HOME", "/h")]);
+        assert_eq!(claude_dirs(&o, &home), [p("/h/.claude/projects")]);
+        // CLAUDE_CONFIG_DIR naming ~/.claude is read once.
+        let same = env(&[("CLAUDE_CONFIG_DIR", "/h/.claude"), ("HOME", "/h")]);
+        assert_eq!(claude_dirs(&o, &same), [p("/h/.claude/projects")]);
+        assert!(claude_dirs(&o, &env(&[])).is_empty());
         let flagged = Options {
-            claude_projects: Some(PathBuf::from("/x")),
+            claude_projects: Some(p("/x")),
             ..Options::default()
         };
-        assert_eq!(claude_dir(&flagged, &both), Some(PathBuf::from("/x")));
+        assert_eq!(claude_dirs(&flagged, &both), [p("/x")]);
     }
 
     #[test]
