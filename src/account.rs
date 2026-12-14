@@ -1,4 +1,17 @@
 //! On-demand provider account telemetry. Only aggregate numbers leave this module.
+//!
+//! `openrouter` reads the activity API with a management key; `bedrock` and `vertex`
+//! read usage and cost through the cloud CLIs, read-only, with an explicitly named
+//! identity. Docs: docs/agent/account.md.
+
+// #26: read-only Bedrock and Vertex usage and cost receipts.
+mod bedrock;
+mod cli;
+mod cloud;
+mod report;
+mod vertex;
+
+pub use cloud::{Cloud, Options, parse as parse_cloud, run as run_cloud};
 
 use crate::{explain, time};
 use serde_json::{Value, json};

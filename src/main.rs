@@ -1,5 +1,5 @@
 //! `agentdog` command-line entry point: `version`, read-only `health` and `inventory`,
-//! and the off-by-default `explain`.
+//! the off-by-default `explain`, and on-demand `account` usage readers.
 // See #1
 // See #12
 // See #3
@@ -33,6 +33,14 @@ Commands:
                             default). Off unless configured; see
                             docs/agent/explain-config.md
   account openrouter        Read the last completed UTC day's provider usage (JSON)
+  account bedrock --aws-profile NAME [--since WINDOW] [--config FILE]
+                  [--json | --text]
+  account vertex --gcp-project ID (--gcloud-config NAME | --gcloud-account EMAIL)
+                 [--since WINDOW] [--config FILE] [--json | --text]
+                            Read-only model usage and billed cost through the
+                            aws or gcloud CLI, for the named identity only
+                            (window like 24h or 7d, default 24h); see
+                            docs/agent/account.md
   version                   Print the agentdog version
   help                      Print this help
 
@@ -55,6 +63,7 @@ default scan and allow roots):
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     AccountOpenRouter,
+    AccountCloud(account::Options),
     Version,
     Help,
     Health { text: bool },
@@ -67,6 +76,13 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["account", "openrouter"] => Ok(Command::AccountOpenRouter),
+        // #26: read-only cloud usage and cost receipts.
+        ["account", "bedrock", ..] => {
+            account::parse_cloud(account::Cloud::Bedrock, &args[2..]).map(Command::AccountCloud)
+        }
+        ["account", "vertex", ..] => {
+            account::parse_cloud(account::Cloud::Vertex, &args[2..]).map(Command::AccountCloud)
+        }
         ["version" | "--version" | "-V"] => Ok(Command::Version),
         ["help" | "--help" | "-h"] => Ok(Command::Help),
         ["health"] | ["health", "--json"] => Ok(Command::Health { text: false }),
@@ -104,6 +120,21 @@ fn main() -> ExitCode {
             Err(reason) => {
                 eprintln!("agentdog account: {reason}");
                 ExitCode::FAILURE
+            }
+        },
+        Ok(Command::AccountCloud(opts)) => match account::run_cloud(&opts) {
+            // Exit 0 for any report, including a typed failure status, as `explain` does.
+            Ok(report) => {
+                emit(&if opts.text {
+                    report.to_text()
+                } else {
+                    report.to_json()
+                });
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("agentdog account: {message}");
+                ExitCode::from(2)
             }
         },
         Ok(Command::Version) => {
