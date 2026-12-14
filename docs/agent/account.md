@@ -59,7 +59,9 @@ All calls are read-only. A fixed allowlist is checked before each process starts
 
 `gcloud monitoring` has no verb that reads time series. Agentdog therefore gets a token with `gcloud auth print-access-token` and sends one GET through `curl`. The URL and the token go to `curl` on stdin, not on its command line. The Vertex metric names and the billing-export column names have not yet been checked against a live account.
 
-Bedrock usage lists only models that have CloudWatch metrics from the last 14 days. Cost is reported per UTC calendar day: the query covers the start day through today. `provider_estimated` is `true` when Cost Explorer marks part of the amount as not final. Agentdog computes no cost of its own.
+Bedrock usage lists only models that have CloudWatch metrics from the last 14 days. At most 100 models are read. When there are more, `usage.detail` says so, for example "truncated at 100 models; 3 of 103 not read".
+
+Vertex runs `bq` only after gcloud has issued a token for the named identity and Monitoring has not rejected it as a credential. Otherwise the cost is reported with the usage failure status and a "skipped" detail. Cost is reported per UTC calendar day: the query covers the start day through today. `provider_estimated` is `true` when Cost Explorer marks part of the amount as not final. Agentdog computes no cost of its own.
 
 Both cost sources leave credits out: Bedrock reads usage line items only, so credits, refunds and tax are excluded, and the Vertex query does not subtract the `credits` column. The JSON therefore carries `cost.basis: "before_credits"`, and the text reads `cost 1.5 USD before credits`. When there is no cost source, `basis` is `null`. Agentdog has not yet confirmed on a live run that `bq` uses `CLOUDSDK_ACTIVE_CONFIG_NAME` and `CLOUDSDK_CORE_ACCOUNT` the way gcloud does.
 
@@ -79,4 +81,12 @@ Each figure and section carries a status. The report's top-level `status` is the
 
 ## Privacy
 
-Every string taken from CLI output is cleaned before it is stored or printed. Any 12-digit run, such as an AWS account id, becomes `[REDACTED:account_id]`. The named project id becomes `[REDACTED:project]`. Credentials are redacted. The report names the identity only by the profile name or `gcp_project_label`.
+Every string taken from CLI output is cleaned before it is stored or printed:
+
+- The named gcloud account becomes `[REDACTED:account]`, and any other email address becomes `[REDACTED:email]`.
+- The named project id becomes `[REDACTED:project]`.
+- A 12-digit run, such as an AWS account id, becomes `[REDACTED:account_id]`.
+- Any other run of 10 or more digits, such as a GCP project number, becomes `[REDACTED:id]`. So does any number right after `project ` or `projects/`.
+- Credentials are redacted.
+
+The report names the identity only by the profile name or `gcp_project_label`.
