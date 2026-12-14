@@ -4,6 +4,7 @@
 // See #12
 // See #3
 
+mod account;
 mod collect;
 mod explain;
 mod health;
@@ -31,6 +32,7 @@ Commands:
                             provider is configured, its explanation (JSON by
                             default). Off unless configured; see
                             docs/agent/explain-config.md
+  account openrouter        Read the last completed UTC day's provider usage (JSON)
   version                   Print the agentdog version
   help                      Print this help
 
@@ -52,6 +54,7 @@ default scan and allow roots):
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
+    AccountOpenRouter,
     Version,
     Help,
     Health { text: bool },
@@ -63,6 +66,7 @@ enum Command {
 fn parse_args(args: &[String]) -> Result<Command, ()> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["account", "openrouter"] => Ok(Command::AccountOpenRouter),
         ["version" | "--version" | "-V"] => Ok(Command::Version),
         ["help" | "--help" | "-h"] => Ok(Command::Help),
         ["health"] | ["health", "--json"] => Ok(Command::Health { text: false }),
@@ -92,6 +96,16 @@ fn emit(text: &str) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
+        Ok(Command::AccountOpenRouter) => match account::openrouter() {
+            Ok(report) => {
+                emit(&format!("{report}\n"));
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("agentdog account: {reason}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Command::Version) => {
             emit(&format!("{}\n", version_line()));
             ExitCode::SUCCESS

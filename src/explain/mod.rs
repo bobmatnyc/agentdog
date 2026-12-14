@@ -25,7 +25,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) use child::run as run_bounded;
 pub use config::Provider;
+pub(crate) use http::{SYSTEM_CURL, discover_curl};
 use incident::Explanation;
 pub use receipt::Receipt;
 

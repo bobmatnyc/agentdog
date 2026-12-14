@@ -12,6 +12,12 @@ Agentdog is a standalone personal laptop monitor for macOS and Linux. Use it to 
 
 For example, a compiler can exhaust its build’s 8 GiB memory limit while the host still has 41 GiB available. The kernel record identifies the affected build. The host pressure reading tells you whether other workloads are also short of memory. You can inspect both pieces of evidence in the [sample incident](../fixtures/incidents/build-oom.json).
 
+## AI threats and provider access
+
+Agentdog helps you investigate prompt injection and credential exposure. A suspicious instruction, an agent action and subsequent provider usage are separate observations. Preserve those distinctions when reporting what happened. [Threat guide](agent/ai-threats.md)
+
+Provider account monitoring is optional and must use a dedicated credential with provider-enforced read-only grants. Use the narrowest available scope. Keep management credentials separate from inference credentials, prompts, incident files and website configuration. The first integration reads OpenRouter activity on demand. Additional providers require a documented read-only permission for the specific data collected.
+
 ## Privacy and control
 
 Health checks and inventory run locally. Inventory reads manifests and hashes files without executing the tools it finds. To track skill changes, set a state directory so later scans can compare each skill manifest with its baseline. The report distinguishes a change from a match against a known malicious package release. [Inventory reference](agent/inventory.md)

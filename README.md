@@ -4,6 +4,8 @@ Agentdog is a standalone personal laptop monitor for macOS and Linux. Use it to 
 
 Start with `agentdog health --text` for a readable snapshot. Use `agentdog inventory` to inspect installed tools, or `agentdog explain` to examine a specific incident.
 
+For suspected prompt injection or API key theft, review the local evidence and check provider usage with a dedicated read-only management key. [AI threat guide](docs/agent/ai-threats.md)
+
 ## Build from source
 
 Prerequisites:

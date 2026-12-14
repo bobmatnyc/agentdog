@@ -1,4 +1,5 @@
 [
+  ["ai-threats", "Prompt injection and API key theft", "docs/agent/ai-threats.md"],
   ["requirements", "Product requirements", "docs/PRD.md"],
   ["inventory", "Skills and CLI inventory", "docs/agent/inventory.md"],
   ["explain", "Incident explanations", "docs/agent/explain-config.md"],
