@@ -4,13 +4,15 @@
 //! record each request, and local runtimes answer on loopback. Reporting it needs no
 //! account, and a count that is not knowable must read as unknown, never as zero.
 //! What: `parse` reads the options; `run` reads Claude Code transcripts
-//! (`claude::scan`), probes Ollama and llama-server on 127.0.0.1 (`probe`), and lists
-//! other agent clients the inventory finds as discovered with unknown usage. It writes
+//! (`claude::scan`) and Codex session files (`codex::scan`), probes Ollama and llama-server on 127.0.0.1 (`probe`), and lists
+//! other agent clients the inventory finds as discovered with unknown usage, except
+//! Codex when its session files were found. It writes
 //! no file and keeps no state, so two runs over unchanged input print the same report.
 //! Test: `parse_models_options`, `claude_dir_precedence`, and `tests/models.rs`.
 // #32: docs/agent/models.md is the contract.
 
 mod claude;
+mod codex;
 mod probe;
 
 use std::collections::BTreeSet;
@@ -168,6 +170,7 @@ fn clients(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Clients {
 pub struct Report {
     all: bool,
     claude: claude::Scan,
+    codex: codex::Scan,
     runtimes: Vec<probe::Runtime>,
     clients: Clients,
 }
@@ -180,9 +183,12 @@ pub fn run(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Report {
             .unwrap_or(SystemTime::UNIX_EPOCH)
     });
     let claude = claude::scan(&claude_dirs(opts, env), since);
+    // #33: Codex session files, under the same window.
+    let codex = codex::scan(codex::home(env).as_deref(), since);
     Report {
         all: opts.all,
         claude,
+        codex,
         runtimes: vec![
             probe::ollama(opts.ollama_port),
             probe::llama_server(opts.llama_server_port),
@@ -227,9 +233,27 @@ impl Report {
                 "endpoint": format!("127.0.0.1:{}", r.port),
             }));
         }
+        // #33: Codex is read, not merely discovered, once a session file is found.
+        let codex_read = self.codex.found();
+        if codex_read {
+            let (d, c) = (&self.codex.dir, &self.codex);
+            out.push(json!({
+                "source": "codex",
+                "status": d.status,
+                "path": d.path.to_string_lossy(),
+                "files": d.files,
+                "files_outside_window": d.outside_window,
+                "compressed_files": c.compressed,
+                "malformed_lines": d.malformed,
+                "oversize_lines": d.oversize,
+                "unreadable_files": d.unreadable,
+                "unattributed_usage": c.unattributed,
+                "truncated": d.truncated,
+            }));
+        }
         match &self.clients {
             Clients::Found(names) => {
-                for n in names {
+                for n in names.iter().filter(|n| !(codex_read && *n == "codex")) {
                     out.push(json!({"source": n, "status": "discovered", "usage": "unknown"}));
                 }
             }
@@ -273,10 +297,12 @@ impl Report {
                 "output_tokens": known(row.output, tokens_ok),
                 "cache_read_input_tokens": row.cache_read,
                 "cache_creation_input_tokens": row.cache_creation,
+                "reasoning_output_tokens": null,
                 "requests_without_usage": if answered { json!(row.without_usage) } else { Value::Null },
                 "counts": counts,
             }));
         }
+        out.extend(self.codex_rows());
         for r in &self.runtimes {
             for (model, state) in &r.models {
                 out.push(json!({
@@ -291,10 +317,47 @@ impl Report {
                     "output_tokens": null,
                     "cache_read_input_tokens": null,
                     "cache_creation_input_tokens": null,
+                    "reasoning_output_tokens": null,
                     "requests_without_usage": null,
                     "counts": "unknown",
                 }));
             }
+        }
+        out
+    }
+
+    /// Codex rows. Requests are known only from `token_usage_record` records.
+    // #33: a row counted from cumulative samples has `requests: null` and is `partial`.
+    fn codex_rows(&self) -> Vec<Value> {
+        let dropped = self.codex.dropped();
+        let mut out = Vec::new();
+        for (model, row) in &self.codex.rows {
+            let answered = model.is_some();
+            let tokens_ok = answered && row.without_usage == 0;
+            let requests_ok = answered && !row.sampled;
+            let counts = match (answered, tokens_ok && requests_ok && !dropped) {
+                (false, _) => "unknown",
+                (true, true) => "reported",
+                (true, false) => "partial",
+            };
+            let t = &row.tokens;
+            let opt = |n: Option<u64>| if answered { json!(n) } else { Value::Null };
+            out.push(json!({
+                "model": model,
+                "source": "codex",
+                "state": null,
+                "first_seen": row.first,
+                "last_seen": row.last,
+                "prompts": row.prompts,
+                "requests": known(row.requests, requests_ok),
+                "input_tokens": known(t.input, tokens_ok),
+                "output_tokens": known(t.output, tokens_ok),
+                "cache_read_input_tokens": opt(t.cached),
+                "cache_creation_input_tokens": opt(t.cache_write),
+                "reasoning_output_tokens": opt(t.reasoning),
+                "requests_without_usage": known(row.without_usage, requests_ok),
+                "counts": counts,
+            }));
         }
         out
     }
@@ -341,14 +404,23 @@ impl Report {
         s.push_str("SOURCE              STATUS        DETAIL\n");
         for src in self.sources() {
             let detail = match src["source"].as_str() {
-                Some("claude-code") if src.get("path").is_some() => format!(
-                    "{}: {} files, {} outside window, {} malformed lines, {} oversize lines, {} unreadable files{}",
+                // #33: Codex adds compressed files and unattributed usage.
+                Some("claude-code" | "codex") if src.get("path").is_some() => format!(
+                    "{}: {} files, {} outside window, {} malformed lines, {} oversize lines, {} unreadable files{}{}{}",
                     cell(&src["path"]),
                     src["files"],
                     src["files_outside_window"],
                     src["malformed_lines"],
                     src["oversize_lines"],
                     src["unreadable_files"],
+                    match src.get("compressed_files") {
+                        Some(n) => format!(", {n} compressed files"),
+                        None => String::new(),
+                    },
+                    match src.get("unattributed_usage") {
+                        Some(n) => format!(", {n} unattributed usage records"),
+                        None => String::new(),
+                    },
                     if src["truncated"] == true {
                         ", truncated"
                     } else {
