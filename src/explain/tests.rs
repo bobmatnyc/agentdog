@@ -212,6 +212,37 @@ fn codex_is_unavailable_without_host_access() {
     assert!(host.reads().is_empty());
 }
 
+/// Bedrock is bearer-only: a config asking for the AWS credential chain is unavailable
+/// without any host access, and every Bedrock receipt states the limit.
+#[test]
+fn bedrock_credential_chain_is_unavailable() {
+    let t = Tmp::new("bedrock-chain");
+    let curl = fake_curl(&t);
+    respond(&t, 200, &bedrock_body(&good_answer()), 0);
+    for extra in ["aws_profile = \"default\"", "bedrock_auth = \"sigv4\""] {
+        let host = TestHost::with_canary();
+        let r = explain_with(
+            &t,
+            &format!("{}{extra}\n", http_config("bedrock", &curl)),
+            &host,
+            None,
+        );
+        let v = receipt_json(&r);
+        assert_eq!(v["status"], "unavailable", "{extra}");
+        assert_eq!(v["error"]["detail"], config::AWS_CHAIN_UNSUPPORTED);
+        assert_eq!(v["auth"], "bedrock_api_key");
+        assert_eq!(v["limits"], json!([config::AWS_CHAIN_UNSUPPORTED]));
+        assert!(host.reads().is_empty() && !t.0.join("argv").exists());
+    }
+    let config = http_config("bedrock", &curl) + "bedrock_auth = \"api_key\"\n";
+    let v = receipt_json(&explain_with(&t, &config, &TestHost::with_canary(), None));
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["auth"], "bedrock_api_key");
+    assert_eq!(v["limits"], json!([config::AWS_CHAIN_UNSUPPORTED]));
+    let v = receipt_json(&explain_with(&t, "", &TestHost::with_canary(), None));
+    assert!(v["auth"].is_null() && v["limits"] == json!([]));
+}
+
 /// Item 4: each HTTP provider returns a schema-checked explanation through curl.
 #[test]
 fn http_providers_return_schema_checked_explanation() {

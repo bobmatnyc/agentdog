@@ -36,7 +36,7 @@ fn executable(p: &Path) -> bool {
 
 /// Picks the curl executable: `configured` if set, else the first of `candidates`.
 ///
-/// Test: `discover_curl_ignores_path`.
+/// Test: `discover_curl_ignores_path`, `path_curl_is_never_used` (tests/explain.rs).
 pub fn discover_curl(configured: Option<&Path>, candidates: &[&str]) -> Result<PathBuf, Failure> {
     if let Some(p) = configured {
         return if executable(p) {
@@ -263,7 +263,7 @@ fn send(cfg: &Config, curl: &Path, url: &str, body: &str, secret: &str) -> Resul
 /// What: finds curl (fixed paths or `curl_path`), records its version, reads the
 /// credential, posts the prompt and schema-checks the answer. The credential is read
 /// only after a transport is found.
-/// Test: `tests/explain.rs`: `http_providers_return_schema_checked_explanation`,
+/// Test: (src/explain/tests.rs) `http_providers_return_schema_checked_explanation`,
 /// `http_status_codes_map_to_typed_errors`, `canary_secret_never_on_argv_or_receipt`.
 pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Host) -> Call {
     let model = cfg.model().unwrap_or_default();

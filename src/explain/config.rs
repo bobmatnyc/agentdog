@@ -67,6 +67,9 @@ impl Provider {
     }
 }
 
+/// The Bedrock limit stated in every Bedrock receipt. See #3.
+pub const AWS_CHAIN_UNSUPPORTED: &str = "AWS credential chain (profiles, SigV4) not supported";
+
 /// Where a credential is read from. Holds a name, never a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credential {
@@ -90,6 +93,9 @@ pub struct Config {
     pub claude_path: Option<PathBuf>,
     pub claude_pass_env: Vec<String>,
     pub claude_max_budget_usd: Option<String>,
+    /// Set when the config asks for the AWS credential chain (`aws_profile`, or
+    /// `bedrock_auth = "sigv4"`), which this cut does not support.
+    pub aws_chain_requested: bool,
 }
 
 impl Default for Config {
@@ -108,6 +114,7 @@ impl Default for Config {
             claude_path: None,
             claude_pass_env: Vec::new(),
             claude_max_budget_usd: None,
+            aws_chain_requested: false,
         }
     }
 }
@@ -336,6 +343,16 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 }
                 _ => return Err(at(format!("{key}: expected a decimal amount"))),
             },
+            // #3: accepted so the adapter can report them as unsupported, not as typos.
+            "aws_profile" => {
+                string(key, &v).map_err(at)?;
+                cfg.aws_chain_requested = true;
+            }
+            "bedrock_auth" => match string(key, &v).map_err(at)?.as_str() {
+                "api_key" => {}
+                "sigv4" => cfg.aws_chain_requested = true,
+                _ => return Err(at(format!("{key}: expected \"api_key\" or \"sigv4\""))),
+            },
             _ => return Err(at(format!("unknown key `{key}`"))),
         }
     }
@@ -407,6 +424,7 @@ endpoint = "https://example.invalid/v1/chat/completions"
             "curl_path = \"curl\"".to_string(),
             "[other]".to_string(),
             "region = \"US EAST\"".to_string(),
+            "bedrock_auth = \"iam\"".to_string(),
             format!("api_key_keychain = \"{secret}\""),
             format!("model = \"{secret}\""),
         ];

@@ -189,7 +189,7 @@ fn parse_result(
 /// What: finds the executable, records `claude --version`, then runs it with the
 /// conditioning flags, the fixed system prompt, and the user prompt on stdin, in a new
 /// empty directory with a scrubbed environment, killing the process group at `timeout_s`.
-/// Test: `tests/explain.rs`: `claude_runs_conditioned_and_records_version`,
+/// Test: (src/explain/tests.rs) `claude_runs_conditioned_and_records_version`,
 /// `claude_tool_activity_and_timeout_are_typed`.
 pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Host) -> Call {
     let mut call = Call {

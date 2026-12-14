@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::config::Provider;
+use super::config::{AWS_CHAIN_UNSUPPORTED, Provider};
 use super::incident::{Explanation, Incident};
 use super::{Failure, Transport};
 use crate::inventory::printable;
@@ -40,6 +40,19 @@ impl Receipt {
         }
     }
 
+    /// Credential scheme of the call; Bedrock is bearer API key only in this cut.
+    pub fn auth(&self) -> Option<&'static str> {
+        (self.provider == Provider::Bedrock).then_some("bedrock_api_key")
+    }
+
+    /// Known limits of the selected adapter.
+    pub fn limits(&self) -> Vec<&'static str> {
+        match self.provider {
+            Provider::Bedrock => vec![AWS_CHAIN_UNSUPPORTED],
+            _ => Vec::new(),
+        }
+    }
+
     /// `ok`, `off`, or the failure kind.
     pub fn status(&self) -> &'static str {
         match &self.outcome {
@@ -62,6 +75,8 @@ impl Receipt {
             "model": self.model,
             "agentdog": build(),
             "transport": self.transport.as_ref().map(|t| json!({"path": t.path, "version": t.version})),
+            "auth": self.auth(),
+            "limits": self.limits(),
             "latency_ms": self.latency_ms,
             "explanation": explanation,
             "error": error,
@@ -101,6 +116,9 @@ impl Receipt {
             env!("CARGO_PKG_VERSION"),
             option_env!("AGENTDOG_GIT_COMMIT").unwrap_or("unknown build")
         );
+        if let Some(a) = self.auth() {
+            out += &format!("auth       {a}; {}\n", self.limits().join("; "));
+        }
         if let Some(t) = &self.transport {
             out += &format!("transport  {} ({})\n", p(&t.path), p(&t.version));
         }

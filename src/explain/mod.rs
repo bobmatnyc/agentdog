@@ -224,7 +224,7 @@ fn read_small(path: &PathBuf, max: u64, what: &str) -> Result<String, String> {
 /// `codex` return before any credential, environment or process access; other providers
 /// make at most `max_calls_per_run` bounded calls under the single-flight limiter.
 /// Test: `off_reads_nothing_and_spawns_nothing`, `codex_is_unavailable_without_host_access`,
-/// and the provider tests in `tests/explain.rs`.
+/// the provider tests in src/explain/tests.rs, and `path_curl_is_never_used` (tests/explain.rs).
 pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt, String> {
     let mut cfg = match &opts.config {
         Some(p) => config::parse(&read_small(p, 64 * 1024, "config")?)?,
@@ -245,6 +245,13 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
             receipt.outcome = Err(Failure::new(
                 Kind::Unavailable,
                 "codex headless cannot remove its shell tool, so the adapter is disabled",
+            ));
+            return Ok(receipt);
+        }
+        Provider::Bedrock if cfg.aws_chain_requested => {
+            receipt.outcome = Err(Failure::new(
+                Kind::Unavailable,
+                config::AWS_CHAIN_UNSUPPORTED,
             ));
             return Ok(receipt);
         }
