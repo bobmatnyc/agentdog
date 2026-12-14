@@ -21,15 +21,15 @@ Agentdog has a local-only build that needs no cloud account, cloud CLI or sign-i
 
 V1 of the local build answers one question: which models are used on this machine, and how much. `agentdog models` reports:
 
-- Model use recorded by local clients. V1 reads Claude Code session logs: per model, first and last time, human prompts, model requests and input, output and cache tokens.
+- Model use recorded by local clients. V1 reads Claude Code session logs from both `$CLAUDE_CONFIG_DIR` and `~/.claude`, each once: per model, first and last time, human prompts, model requests and input, output and cache tokens. By default it reads transcripts modified in the last 7 days; `--all` reads all history. The report states the window.
 - Local runtimes. V1 probes Ollama and llama-server on their default loopback ports and lists the models they have loaded or installed. A runtime does not record how often a model was used, so those counts are unknown.
 - Other agent clients found by the inventory, such as Codex, as discovered with unknown usage. V1 has no reader for their logs.
 
 Rules for V1:
 
 - A count Agentdog cannot know is reported as unknown, never as zero.
-- No prompt text, response text or tool output appears in the output, and `models` writes no file. Each run reads the logs from the start, so two runs over unchanged logs give identical output. There is no cursor, cache, daemon or database.
-- Follow-ups, not V1: a Codex session reader, a `--since` window, and LM Studio probes.
+- No prompt text, response text or tool output appears in the output, and `models` writes no file. Each run reads the logs in its window from the start, so two runs over unchanged logs give identical output. There is no cursor, cache, daemon or database.
+- Follow-ups, not V1: a Codex session reader, a configurable window, and LM Studio probes.
 
 ## AI threats and provider access
 
