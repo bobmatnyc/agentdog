@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {esc} from './lib/roadmap.js';
 const pages = JSON.parse(await readFile('pages.json','utf8'));
 test('published routes and internal links exist', async () => {
-  const routes = ['', 'docs/', 'roadmap/', ...pages.map(([slug]) => 'docs/'+slug+'/')];
+  const routes = ['', 'install/', 'docs/', 'roadmap/', ...pages.map(([slug]) => 'docs/'+slug+'/')];
   assert.equal(new Set(routes).size,routes.length);
   for (const route of routes) {
     const html = await readFile('dist/'+route+'index.html','utf8');

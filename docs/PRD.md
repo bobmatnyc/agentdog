@@ -44,3 +44,7 @@ For continuous monitoring, the targets are average idle CPU below 0.5% of one co
 ## Builds and downloads
 
 Build the native CLI from source on macOS or Linux. Published milestone previews include platform-specific archives and SHA-256 checksums. [Build instructions](../README.md#build-from-source) · [Downloads](https://github.com/bobmatnyc/agentdog/releases)
+
+## First-run configuration
+
+The website offers a verified download and an interactive first-run preview. The installed app discovers supported local clients and offers local monitoring on every path. Model-assisted setup requires a one-time grant. Ongoing model assistance requires its own revocable grant and token budget. Show the redacted input, estimated input and output tokens, and any known price before the user decides. Local deterministic monitoring uses zero model tokens. [First-run specification](../engineering/first-run.md)

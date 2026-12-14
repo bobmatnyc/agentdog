@@ -41,7 +41,7 @@ await page('', 'Personal laptop monitor', `
     <p class="kicker">PERSONAL LAPTOP MONITOR · macOS / Linux</p>
     <h1>${tagline}</h1>
     <p>Investigate prompt injection, exposed API keys, and unfamiliar agent tools on your laptop. Start with local evidence. Connect a provider when you want to check usage.</p>
-    <a class="button" href="/docs/">Get started →</a><a class="secondary" href="/docs/ai-threats/">Explore AI threats ↗</a>
+    <a class="button" href="/install/">Get started →</a><a class="secondary" href="/docs/ai-threats/">Explore AI threats ↗</a>
   </div>
   <figure class="mascot"><img src="/assets/agentdog-hero.webp" alt="AgentDog, a friendly shepherd wearing a teal cape with an AD shield clasp." fetchpriority="high"></figure>
 </section>
@@ -52,13 +52,14 @@ await page('', 'Personal laptop monitor', `
 </div></section>
 <section class="local"><div><h2>Start on your laptop</h2><p>Health, inventory, and incident evidence work locally, even without a cloud account.</p></div><pre><code>agentdog health --text
 agentdog inventory</code></pre></section>`);
-await page('docs','Documentation', '<p class="kicker">DOCUMENTATION</p><h1>Operator guide</h1><p>Agentdog is a standalone personal laptop monitor for macOS and Linux. Health checks, skill inventory, and incident evidence work locally without cloud credentials or cloud CLIs. Build the CLI, then run a health check.</p><pre><code>cargo build --release --locked\n./target/release/agentdog health --text</code></pre><p><a href="' + repo + '#build-from-source">Build prerequisites ↗</a></p><ul class="directory">' + docIndex + '</ul>');
+await page('install', 'Installation and first-run setup', await readFile('install.html', 'utf8'));
+await page('docs','Documentation', '<p class="kicker">DOCUMENTATION</p><h1>Operator guide</h1><p>Agentdog is a standalone personal laptop monitor for macOS and Linux. Health checks, skill inventory, and incident evidence work locally without cloud credentials or cloud CLIs. <a href="/install/">Install the macOS preview</a> or build the CLI, then run a health check.</p><pre><code>cargo build --release --locked\n./target/release/agentdog health --text</code></pre><p><a href="' + repo + '#build-from-source">Build prerequisites ↗</a></p><ul class="directory">' + docIndex + '</ul>');
 for (const [slug,title,file] of pages) {
   if (!/^[a-z0-9-]+$/.test(slug) || !file.startsWith('docs/') || file.includes('..') || !file.endsWith('.md')) throw new Error('Invalid public page: ' + file);
   const source = await readFile(path.join(repository,file),'utf8');
   await page('docs/'+slug, title, '<article><a href="/docs/">← Documentation</a>' + (slug === 'prompt' ? '<h1>' + esc(title) + '</h1>' : '') + render(source,file) + '<p><a href="' + repo + '/blob/main/' + file + '">View source ↗</a></p></article>');
 }
 await page('roadmap','Roadmap and builds','<p class="kicker">ROADMAP</p><h1>Roadmap &amp; builds</h1><p>Explore upcoming capabilities and find macOS and Linux preview downloads.</p><div id="roadmap">' + await roadmap() + '</div><script src="/roadmap-refresh.js" defer></script>');
-await Promise.all(['style.css','roadmap-refresh.js'].map(file => cp(file,path.join(output,file))));
+await Promise.all(['style.css','roadmap-refresh.js','install.js'].map(file => cp(file,path.join(output,file))));
 
 await cp('assets', path.join(output, 'assets'), {recursive:true});

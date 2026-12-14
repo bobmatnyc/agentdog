@@ -87,3 +87,14 @@ header > a, .footer-brand { font-weight: 720; letter-spacing: -.045em; }
   .mascot { width: min(70%, 280px); justify-self: center; }
   .local { grid-template-columns: 1fr; gap: 0; }
 }
+
+.install-intro { padding: 2rem 0 1rem; }
+.install-panel { margin: 1.5rem 0; padding: clamp(1rem, 3vw, 2rem); border: 1px solid var(--rule); border-radius: 1rem; background: var(--panel); }
+.install-panel summary { cursor: pointer; font-weight: 600; }
+.install-panel label, .install-panel output { display: block; margin: .8rem 0; }
+.install-panel input { max-width: 7em; color: var(--ink); background: var(--paper); border: 1px solid var(--rule); padding: .4em; }
+.install-panel select { max-width: 100%; }
+.install-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#wizard { border-top: 1px solid var(--rule); margin-top: 1rem; }
+#wizard button { font: inherit; cursor: pointer; border: 1px solid var(--accent); background: var(--paper); color: var(--ink); border-radius: .5rem; padding: .45rem .85rem; margin: .4rem .5rem .4rem 0; }
+#wizard button:first-of-type { background: var(--action); color: var(--action-text); }
