@@ -1,0 +1,86 @@
+{
+  "assist": {
+    "detail": null,
+    "status": "not_attempted"
+  },
+  "build_sha": "@BUILD_SHA@",
+  "clients": {
+    "claude_code": {
+      "assistable": true,
+      "detected": true,
+      "reason": null,
+      "signals": [
+        {
+          "path": "~/bin/claude",
+          "signal": "launcher"
+        },
+        {
+          "path": "~/.claude/projects",
+          "signal": "session_dir",
+          "status": "read"
+        },
+        {
+          "path": "~/.claude",
+          "signal": "config_dir"
+        }
+      ],
+      "signin": "unverified"
+    },
+    "codex": {
+      "assistable": false,
+      "detected": false,
+      "reason": "not_detected",
+      "signals": [],
+      "signin": "unverified"
+    }
+  },
+  "consent": "non_interactive_default",
+  "estimate": {
+    "calls": 1,
+    "input_tokens": "@N@",
+    "inputs": {
+      "bytes_per_token": 3,
+      "instructions_bytes": 222,
+      "max_output_tokens": 600,
+      "payload_bytes": "@N@",
+      "schema_bytes": 317
+    },
+    "method": "input = ceil(utf8 bytes of instructions + schema + payload / 3); output = max_output_tokens cap; the client's tokenizer and overhead are unknown",
+    "monitor": {
+      "events_per_day": null,
+      "local_rules_tokens": 0,
+      "projected_30_day_tokens": null
+    },
+    "output_tokens": 600,
+    "price": null
+  },
+  "monitoring": {
+    "commands": [
+      "agentdog health",
+      "agentdog inventory --state-dir DIR",
+      "agentdog models"
+    ],
+    "mode": "local_rules",
+    "transcript_rules": "not_built"
+  },
+  "payload": {
+    "agentdog_version": "@VERSION@",
+    "explain_keys_set": [],
+    "harnesses": [
+      "claude_code"
+    ],
+    "os": "@OS@",
+    "signals": {
+      "claude_code": [
+        "launcher",
+        "session_dir",
+        "config_dir"
+      ],
+      "codex": []
+    }
+  },
+  "payload_sha256": "@SHA256@",
+  "schema": "agentdog.first-run/v1",
+  "state": "claude_only",
+  "version": "@VERSION@"
+}

@@ -1,0 +1,67 @@
+{
+  "assist": {
+    "detail": null,
+    "status": "not_attempted"
+  },
+  "build_sha": "@BUILD_SHA@",
+  "clients": {
+    "claude_code": {
+      "assistable": false,
+      "detected": true,
+      "reason": "local_only_build",
+      "signals": [
+        {
+          "path": "~/bin/claude",
+          "signal": "launcher"
+        },
+        {
+          "path": "~/.claude/projects",
+          "signal": "session_dir",
+          "status": "read"
+        },
+        {
+          "path": "~/.claude",
+          "signal": "config_dir"
+        }
+      ],
+      "signin": "unverified"
+    },
+    "codex": {
+      "assistable": false,
+      "detected": true,
+      "reason": "no_tool_less_adapter",
+      "signals": [
+        {
+          "path": "~/npm/@openai/codex",
+          "signal": "npm_package"
+        },
+        {
+          "path": "~/.codex",
+          "signal": "session_dir",
+          "status": "read"
+        },
+        {
+          "path": "~/.codex",
+          "signal": "config_dir"
+        }
+      ],
+      "signin": "unverified"
+    }
+  },
+  "consent": "not_asked",
+  "estimate": null,
+  "monitoring": {
+    "commands": [
+      "agentdog health",
+      "agentdog inventory --state-dir DIR",
+      "agentdog models"
+    ],
+    "mode": "local_rules",
+    "transcript_rules": "not_built"
+  },
+  "payload": null,
+  "payload_sha256": null,
+  "schema": "agentdog.first-run/v1",
+  "state": "both",
+  "version": "@VERSION@"
+}

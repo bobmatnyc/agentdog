@@ -14,6 +14,11 @@
 mod claude;
 mod codex;
 mod probe;
+// #38: first-run's session-directory signal, in its own file so it can be checked for
+// network and exec code on its own.
+mod sessions;
+
+pub use sessions::session_dirs;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;

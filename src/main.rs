@@ -4,11 +4,14 @@
 // See #12
 // See #3
 // #32: `account` exists only with the `cloud-account` feature; `models` in every build.
+// #38: `first-run` in every build; only the default build can prompt.
 
 #[cfg(feature = "cloud-account")]
 mod account;
 mod collect;
 mod explain;
+// #38: detection, consent and the decline path.
+mod first_run;
 mod health;
 mod inventory;
 mod json;
@@ -37,6 +40,11 @@ Commands:
                             logs (last 7 days; --all for all history) and
                             loopback Ollama and llama-server (JSON by default);
                             an unknown count is never 0; see docs/agent/models.md
+  first-run [--json | --text] [--no-prompt] [--config FILE] [--bin-root DIR]...
+            [--npm-root DIR]...
+                            Detect Claude Code and Codex from local files only,
+                            then start on local rules (text on a terminal, JSON
+                            otherwise); see docs/agent/first-run.md
 ";
 
 #[cfg(feature = "hosted-explain")]
@@ -111,6 +119,7 @@ enum Command {
     Inventory(inventory::Options),
     Explain(explain::Options),
     Models(models::Options),
+    FirstRun(first_run::Options),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -135,6 +144,7 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         ["inventory", ..] => inventory::parse(&args[1..]).map(Command::Inventory),
         ["explain", ..] => explain::parse(&args[1..]).map(Command::Explain),
         ["models", ..] => models::parse(&args[1..]).map(Command::Models),
+        ["first-run", ..] => first_run::parse(&args[1..]).map(Command::FirstRun),
         _ => Err(()),
     }
 }
@@ -246,6 +256,31 @@ fn main() -> ExitCode {
                 report.to_json()
             });
             ExitCode::SUCCESS
+        }
+        // #38: exit 0 for any report, including a decline; 1 when detection cannot run
+        // (HOME unset); 2 for a usage or config error.
+        Ok(Command::FirstRun(opts)) => {
+            let env = |k: &str| std::env::var_os(k);
+            // SAFETY: isatty only inspects the descriptor.
+            let tty = |fd| unsafe { libc::isatty(fd) } == 1;
+            let interactive = tty(0) && tty(1) && !opts.no_prompt;
+            let text = opts.text.unwrap_or_else(|| tty(1));
+            let mut prompt = std::io::stderr();
+            let mut answer = std::io::stdin().lock();
+            match first_run::run(&opts, &env, interactive, &mut prompt, &mut answer) {
+                Ok(report) => {
+                    emit(&if text {
+                        report.to_text()
+                    } else {
+                        report.to_json()
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err((code, message)) => {
+                    eprintln!("agentdog first-run: {message}");
+                    ExitCode::from(code)
+                }
+            }
         }
         Err(()) => {
             eprint!("{}", usage());

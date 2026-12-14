@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "cloud-account")]
 pub(crate) use child::{ChildError, run as run_bounded};
 pub use config::Provider;
+// #38: `first-run` names the keys a config sets in its payload.
+pub(crate) use config::keys_set;
 // #26: the account cloud readers reuse the config value parser.
 #[cfg(feature = "cloud-account")]
 pub(crate) use config::{Val, abs_path, parse_value, string, strip_comment};

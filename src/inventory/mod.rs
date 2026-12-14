@@ -84,6 +84,21 @@ fn absolute(p: &Path) -> PathBuf {
     std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
 }
 
+/// #38: the default roots of the given kinds, for `first-run`'s launcher and package
+/// signals. A row whose variable is unset is left out; `run` still refuses an unset
+/// `HOME`.
+pub fn default_roots(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    kinds: &[Kind],
+) -> Vec<(Kind, PathBuf)> {
+    roots::defaults(env)
+        .0
+        .into_iter()
+        .filter(|r| kinds.contains(&r.kind))
+        .map(|r| (r.kind, r.path))
+        .collect()
+}
+
 /// Baseline state for the report.
 enum BaselineState {
     NotConfigured,
@@ -288,6 +303,25 @@ impl Report {
             .items
             .values()
             .filter_map(|i| i.harness)
+            .collect()
+    }
+
+    /// #38: agent launchers and npm packages found, as `(signal, harness, entry path)`
+    /// with signal `launcher` or `npm_package`. The entry path is the first directory
+    /// entry that reached the item, not its resolved target.
+    pub fn agent_entries(&self) -> Vec<(&'static str, &'static str, PathBuf)> {
+        let signal = |k: ItemKind| match k {
+            ItemKind::CliLauncher => Some("launcher"),
+            ItemKind::NpmPackage => Some("npm_package"),
+            ItemKind::Skill => None,
+        };
+        self.scanner
+            .items
+            .values()
+            .filter_map(|i| {
+                let path = i.aliases.first().map_or(&i.path, |a| &a.path);
+                Some((signal(i.kind)?, i.harness?, path.clone()))
+            })
             .collect()
     }
 

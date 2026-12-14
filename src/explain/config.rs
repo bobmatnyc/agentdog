@@ -359,9 +359,28 @@ pub fn parse(text: &str) -> Result<Config, String> {
     Ok(cfg)
 }
 
+/// #38: the names (never the values) of the keys a valid config sets, in file order.
+/// `Err` is the same error `parse` gives.
+/// Test: `keys_set_names_keys_of_a_valid_config_only`.
+pub fn keys_set(text: &str) -> Result<Vec<String>, String> {
+    parse(text)?;
+    Ok(text
+        .lines()
+        .filter_map(|l| strip_comment(l).trim().split_once('='))
+        .map(|(k, _)| k.trim().to_string())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_set_names_keys_of_a_valid_config_only() {
+        let text = "[explain]\nprovider = \"off\" # c\n\ntimeout_s = 20\n";
+        assert_eq!(keys_set(text).unwrap(), ["provider", "timeout_s"]);
+        assert!(keys_set("bogus = 1\n").is_err());
+    }
 
     #[test]
     fn parse_reads_every_key() {
