@@ -252,8 +252,15 @@ impl Report {
             .iter()
             .any(|d| d.truncated || d.malformed > 0 || d.oversize > 0 || d.unreadable > 0);
         for (model, row) in &self.claude.rows {
-            let tokens_ok = row.without_usage == 0;
-            let complete = tokens_ok && !dropped;
+            // #32 critic 2: the row of prompts no request answered has no token count to
+            // report; its tokens are unknown, not 0.
+            let answered = model.is_some();
+            let tokens_ok = answered && row.without_usage == 0;
+            let counts = match (answered, tokens_ok && !dropped) {
+                (false, _) => "unknown",
+                (true, true) => "reported",
+                (true, false) => "partial",
+            };
             out.push(json!({
                 "model": model,
                 "source": "claude-code",
@@ -266,8 +273,8 @@ impl Report {
                 "output_tokens": known(row.output, tokens_ok),
                 "cache_read_input_tokens": row.cache_read,
                 "cache_creation_input_tokens": row.cache_creation,
-                "requests_without_usage": row.without_usage,
-                "counts": if complete { "reported" } else { "partial" },
+                "requests_without_usage": if answered { json!(row.without_usage) } else { Value::Null },
+                "counts": counts,
             }));
         }
         for r in &self.runtimes {

@@ -201,6 +201,33 @@ fn dropped_input_makes_counts_partial() {
     assert_eq!(m["counts"], "partial");
 }
 
+/// #32 critic 2: a prompt with no request in its file lands in the row whose model is
+/// null; its token counts are null and `counts` is `unknown`, never 0.
+#[test]
+fn unanswered_prompt_row_has_unknown_tokens() {
+    let t = Tmp::new("unanswered");
+    transcript(
+        &t,
+        "a.jsonl",
+        &[
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-14T12:00:00Z","message":{"role":"user","content":"PRIVATE_UNANSWERED_452"}}"#,
+        ],
+    );
+    let (_, out, _) = models(&t, dead_port(), dead_port(), &[]);
+    let v = json(&out);
+    let m = rows(&v, "claude-code")[0];
+    assert!(m["model"].is_null());
+    assert_eq!(
+        (m["prompts"].as_u64(), m["requests"].as_u64()),
+        (Some(1), Some(0))
+    );
+    for k in ["input_tokens", "output_tokens", "requests_without_usage"] {
+        assert!(m[k].is_null(), "{k}: {m}");
+    }
+    assert_eq!(m["counts"], "unknown");
+    assert!(!out.contains("PRIVATE_UNANSWERED"));
+}
+
 /// A missing projects directory is `absent`, still exit 0.
 #[test]
 fn missing_claude_dir_is_absent() {
