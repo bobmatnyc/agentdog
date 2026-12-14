@@ -29,6 +29,9 @@ The executable is `target/release/agentdog`. Run it:
 ./target/release/agentdog version        # version and build commit
 ./target/release/agentdog health         # read-only host health as JSON
 ./target/release/agentdog health --text  # the same report as a table
+./target/release/agentdog inventory      # installed skills, global npm packages, agent CLIs
 ```
 
 `health` only reads the host. It exits 0 when at least one measurement was read and 1 when none could be. A measurement it cannot read is listed under `unavailable` with a reason, and `coverage` becomes `degraded`.
+
+`inventory` lists installed agent skills, global npm packages and agent CLI launchers from manifests only; it never runs or sources anything it finds. See [docs/agent/inventory.md](docs/agent/inventory.md).
