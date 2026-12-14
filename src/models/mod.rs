@@ -244,9 +244,16 @@ impl Report {
 
     fn models(&self) -> Vec<Value> {
         let mut out = Vec::new();
+        // #32: any dropped input (malformed, oversize or unreadable lines or files, or a
+        // truncated walk) may have held requests, so no row can read as complete.
+        let dropped = self
+            .claude
+            .dirs
+            .iter()
+            .any(|d| d.truncated || d.malformed > 0 || d.oversize > 0 || d.unreadable > 0);
         for (model, row) in &self.claude.rows {
             let tokens_ok = row.without_usage == 0;
-            let complete = tokens_ok && !self.claude.dirs.iter().any(|d| d.truncated);
+            let complete = tokens_ok && !dropped;
             out.push(json!({
                 "model": model,
                 "source": "claude-code",

@@ -157,13 +157,48 @@ fn fixture_totals_and_absent_runtimes() {
     assert_eq!(m["input_tokens"], 24);
     assert_eq!(m["output_tokens"], 8);
     assert!(m["cache_read_input_tokens"].is_null() && m["cache_creation_input_tokens"].is_null());
-    assert_eq!(m["counts"], "reported");
+    // The cut-short line may have held a request, so the row is not complete.
+    assert_eq!(m["counts"], "partial");
     assert_eq!(m["first_seen"], "2026-12-14T12:00:00Z");
     assert_eq!(m["last_seen"], "2026-12-14T12:00:03Z");
     // (c) nothing listening: absent, not an error, and no runtime rows.
     assert_eq!(source(&v, "ollama")["status"], "absent");
     assert_eq!(source(&v, "llama-server")["status"], "absent");
     assert_eq!(v["models"].as_array().unwrap().len(), 1);
+}
+
+/// Writes `lines` as `projects/p/<name>` under `t`.
+fn transcript(t: &Tmp, name: &str, lines: &[&str]) -> PathBuf {
+    let dir = t.0.join("projects/p");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    path
+}
+
+const CLEAN_REQUEST: &str = r#"{"type":"assistant","timestamp":"2026-12-14T12:00:01Z","requestId":"r1","message":{"id":"m1","model":"clean-model","usage":{"input_tokens":3,"output_tokens":2}}}"#;
+
+/// #32 critic 1: with every line read the row is `reported`; an unreadable transcript
+/// makes it `partial`, because the dropped file may have held requests.
+#[test]
+fn dropped_input_makes_counts_partial() {
+    let t = Tmp::new("dropped");
+    transcript(&t, "a.jsonl", &[CLEAN_REQUEST]);
+    let (_, out, _) = models(&t, dead_port(), dead_port(), &[]);
+    assert_eq!(rows(&json(&out), "claude-code")[0]["counts"], "reported");
+    let locked = transcript(&t, "b.jsonl", &[CLEAN_REQUEST]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, out, _) = models(&t, dead_port(), dead_port(), &[]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(source(&v, "claude-code")["unreadable_files"], 1);
+    let m = rows(&v, "claude-code")[0];
+    assert_eq!(
+        (m["requests"].as_u64(), m["input_tokens"].as_u64()),
+        (Some(1), Some(3))
+    );
+    assert_eq!(m["counts"], "partial");
 }
 
 /// A missing projects directory is `absent`, still exit 0.
