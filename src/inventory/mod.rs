@@ -14,6 +14,7 @@
 mod baseline;
 mod catalog;
 mod fsx;
+mod manifest;
 mod roots;
 mod scan;
 
@@ -58,6 +59,7 @@ pub fn parse(args: &[String]) -> Result<Options, ()> {
             "--npm-root" => Some(Kind::Npm),
             "--bin-root" => Some(Kind::Bin),
             "--allow-root" => Some(Kind::Allow),
+            "--deny-root" => Some(Kind::Deny),
             "--state-dir" => None,
             _ => return Err(()),
         };
@@ -102,19 +104,25 @@ pub struct Report {
 pub fn run(opts: &Options, limits: Limits, env: &dyn Fn(&str) -> Option<OsString>) -> Report {
     let collected_at = SystemTime::now();
     let explicit = !opts.roots.is_empty();
-    let (mut all, mut env_gaps) = if explicit {
+    let (all, mut env_gaps) = if explicit {
         let class = |k: Kind| match k {
             Kind::Skills => "explicit_skills",
             Kind::Npm => "explicit_npm",
             Kind::Bin => "explicit_bin",
             Kind::Allow => "explicit_allow",
+            Kind::Deny => "explicit_deny",
         };
         let roots = opts.roots.iter().map(|(k, p)| Root {
             kind: *k,
             class: class(*k),
             path: p.clone(),
         });
-        (roots.collect(), BTreeSet::new())
+        // The built-in deny list applies with explicit roots too.
+        let deny = roots::defaults(env)
+            .0
+            .into_iter()
+            .filter(|r| r.kind == Kind::Deny);
+        (roots.chain(deny).collect(), BTreeSet::new())
     } else {
         let (roots, skipped) = roots::defaults(env);
         let gaps = skipped
@@ -124,13 +132,22 @@ pub fn run(opts: &Options, limits: Limits, env: &dyn Fn(&str) -> Option<OsString
             .collect();
         (roots, gaps)
     };
+    // Deny roots never count against the root cap and are never dropped.
+    let (deny, mut all): (Vec<Root>, Vec<Root>) =
+        all.into_iter().partition(|r| r.kind == Kind::Deny);
     let dropped = all.split_off(all.len().min(limits.max_roots));
     // Scan roots and allow roots are both allowed link destinations, in canonical form.
-    let allowed = all
-        .iter()
-        .filter_map(|r| fsx::resolve(&r.path).ok().map(|x| x.canonical))
-        .collect();
-    let mut scanner = Scanner::new(limits, allowed);
+    // A deny root is matched both as given and resolved.
+    let canonical = |r: &Root| fsx::resolve(&r.path).ok().map(|x| x.canonical);
+    let policy = fsx::Policy {
+        allowed: all.iter().filter_map(canonical).collect(),
+        denied: deny
+            .iter()
+            .flat_map(|r| [Some(r.path.clone()), canonical(r)])
+            .flatten()
+            .collect(),
+    };
+    let mut scanner = Scanner::new(limits, policy);
     for var in std::mem::take(&mut env_gaps) {
         scanner.gaps.push(scan::Gap {
             path: PathBuf::from(format!("${var}")),
@@ -143,8 +160,9 @@ pub fn run(opts: &Options, limits: Limits, env: &dyn Fn(&str) -> Option<OsString
             reason: fsx::Reason::RootCap,
         });
     }
-    let (allow, scan_roots): (Vec<Root>, Vec<Root>) =
+    let (mut allow, scan_roots): (Vec<Root>, Vec<Root>) =
         all.into_iter().partition(|r| r.kind == Kind::Allow);
+    allow.extend(deny);
     for root in scan_roots {
         scanner.scan_root(root, !explicit);
     }
@@ -319,7 +337,7 @@ impl Report {
             })
             .collect();
         roots.extend(self.allow.iter().map(|r| {
-            json!({"kind": "allow", "class": r.class, "path": r.path.to_string_lossy(), "status": "allow"})
+            json!({"kind": r.kind.as_str(), "class": r.class, "path": r.path.to_string_lossy(), "status": r.kind.as_str()})
         }));
         let unresolved: BTreeMap<&str, usize> = s
             .links
@@ -354,8 +372,10 @@ impl Report {
         format!("{}\n", self.value())
     }
 
-    /// A human-readable summary: counts, items, findings and gaps.
+    /// A human-readable summary: counts, items, findings and gaps. Names and paths are
+    /// escaped with `manifest::printable`, since a directory name is attacker-chosen.
     pub fn to_text(&self) -> String {
+        use manifest::printable as p;
         let s = &self.scanner;
         let mut out = String::new();
         let _ = writeln!(out, "agentdog inventory");
@@ -380,11 +400,11 @@ impl Report {
                 out,
                 "{:<13} {:<32} {:<14} {:<26} aliases={} {}",
                 i.kind.as_str(),
-                i.name,
-                i.version.as_deref().unwrap_or("-"),
+                p(&i.name),
+                p(i.version.as_deref().unwrap_or("-")),
                 i.location_class,
                 i.aliases.len(),
-                i.path.display()
+                p(&i.path.to_string_lossy())
             );
         }
         for f in &self.findings {
@@ -392,12 +412,17 @@ impl Report {
                 out,
                 "FINDING {} {} {}",
                 f["rule"].as_str().unwrap_or("?"),
-                f["name"].as_str().unwrap_or("?"),
-                f["path"].as_str().unwrap_or("?")
+                p(f["name"].as_str().unwrap_or("?")),
+                p(f["path"].as_str().unwrap_or("?"))
             );
         }
         for g in &s.gaps {
-            let _ = writeln!(out, "GAP {} {}", g.reason.as_str(), g.path.display());
+            let _ = writeln!(
+                out,
+                "GAP {} {}",
+                g.reason.as_str(),
+                p(&g.path.to_string_lossy())
+            );
         }
         out
     }

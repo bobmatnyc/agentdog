@@ -31,6 +31,10 @@ pub enum Reason {
     Cycle,
     /// The canonical target lies outside every allowed root.
     OutsideRoots,
+    /// The canonical target lies in a credential location on the deny list.
+    SensitivePath,
+    /// A manifest (`SKILL.md`, `package.json`) is itself a link; it is never opened.
+    LinkedManifest,
     /// The process may not stat, list or open the path.
     PermissionDenied,
     /// More than `MAX_HOPS` links were followed.
@@ -72,6 +76,8 @@ impl Reason {
             Reason::Dangling => "dangling",
             Reason::Cycle => "cycle",
             Reason::OutsideRoots => "outside_roots",
+            Reason::SensitivePath => "sensitive_path",
+            Reason::LinkedManifest => "linked_manifest",
             Reason::PermissionDenied => "permission_denied",
             Reason::TooDeep => "too_deep",
             Reason::NotRegularFile => "not_regular_file",
@@ -174,21 +180,73 @@ pub fn within(canonical: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| canonical.starts_with(r))
 }
 
-/// Resolves `path`, checks it against `allowed`, and opens the canonical target.
+/// Where a canonical path may be opened: under an allowed root and under no denied one.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    pub allowed: Vec<PathBuf>,
+    pub denied: Vec<PathBuf>,
+}
+
+impl Policy {
+    /// True for a credential location: under a denied root, or under `.config/<name>`
+    /// where the name contains "token" (any case).
+    pub fn sensitive(&self, canonical: &Path) -> bool {
+        if within(canonical, &self.denied) {
+            return true;
+        }
+        let comps: Vec<&OsStr> = canonical.iter().collect();
+        comps.windows(2).any(|w| {
+            w[0] == ".config"
+                && w[1]
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("token")
+        })
+    }
+
+    /// Checks a canonical path: the deny list first, then the allowed roots.
+    pub fn check(&self, canonical: &Path) -> Result<(), Reason> {
+        if self.sensitive(canonical) {
+            Err(Reason::SensitivePath)
+        } else if !within(canonical, &self.allowed) {
+            Err(Reason::OutsideRoots)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Resolves `path`, checks it against `policy`, and opens the canonical target.
 ///
-/// Returns the open file, the resolution, and the target type was checked: a directory
-/// when `want_dir`, a regular file otherwise.
+/// Returns the open file and the resolution; the target type was checked: a directory
+/// when `want_dir`, a regular file otherwise. Nothing is opened before the check.
 pub fn open_checked(
     path: &Path,
-    allowed: &[PathBuf],
+    policy: &Policy,
     want_dir: bool,
 ) -> Result<(File, Resolved), Reason> {
     let resolved = resolve(path)?;
-    if !within(&resolved.canonical, allowed) {
-        return Err(Reason::OutsideRoots);
-    }
+    policy.check(&resolved.canonical)?;
     let file = open_canonical(&resolved.canonical, want_dir)?;
     Ok((file, resolved))
+}
+
+/// Opens the manifest `name` inside the canonical directory `dir`.
+///
+/// A manifest that is a link is never opened: it is `SensitivePath` when its target is a
+/// credential location (found with `lstat`/`readlink` only), else `LinkedManifest`.
+pub fn open_manifest(dir: &Path, name: &str, policy: &Policy) -> Result<File, Reason> {
+    let path = dir.join(name);
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| Reason::from_io(&e))?;
+    if meta.file_type().is_symlink() {
+        return Err(match resolve(&path) {
+            Ok(r) if policy.sensitive(&r.canonical) => Reason::SensitivePath,
+            _ => Reason::LinkedManifest,
+        });
+    }
+    policy.check(&path)?;
+    // O_NOFOLLOW on every component: a link swapped in since the lstat fails here.
+    open_canonical(&path, false)
 }
 
 /// Opens a canonical path from `/` with `O_NOFOLLOW` on every component.
@@ -420,11 +478,28 @@ mod tests {
             open_canonical(&d.join("b/f"), true).err(),
             Some(Reason::NotDirectory)
         );
-        let outside = vec![d.join("elsewhere")];
+        let outside = Policy {
+            allowed: vec![d.join("elsewhere")],
+            denied: vec![],
+        };
         assert_eq!(
             open_checked(&d.join("b/f"), &outside, false).err(),
             Some(Reason::OutsideRoots)
         );
+        let denied = Policy {
+            allowed: vec![d.clone()],
+            denied: vec![d.join("b")],
+        };
+        assert_eq!(
+            open_checked(&d.join("b/f"), &denied, false).err(),
+            Some(Reason::SensitivePath)
+        );
+        let token = Policy {
+            allowed: vec![PathBuf::from("/")],
+            denied: vec![],
+        };
+        assert!(token.sensitive(Path::new("/h/.config/My-Token-Store/x")));
+        assert!(!token.sensitive(Path::new("/h/.config/tools/x")));
     }
 
     #[test]

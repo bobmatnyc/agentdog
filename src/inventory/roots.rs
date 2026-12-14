@@ -3,10 +3,11 @@
 //! Why: every location the inventory reads by default lives in one table, so a reviewer
 //! can see the whole read surface in one place.
 //! What: `DEFAULT_ROOTS` lists per-user skill directories, global npm `node_modules`
-//! directories, bin directories that may hold an agent CLI launcher, and extra allowed
-//! roots that a link may resolve into. `defaults` expands the table with an injected
-//! environment lookup and returns a gap for a required variable that is unset.
-//! Test: `defaults_expand_home_and_report_unset_home`.
+//! directories, bin directories that may hold an agent CLI launcher, extra allowed roots
+//! that a link may resolve into, and the credential deny list. `defaults` expands the
+//! table with an injected environment lookup and returns a gap for a required variable
+//! that is unset.
+//! Test: `defaults_expand_home_deny_credentials_and_report_unset_home`.
 // See #12
 
 use std::ffi::OsString;
@@ -25,6 +26,8 @@ pub enum Kind {
     Bin,
     /// Not scanned; a link may resolve into it.
     Allow,
+    /// Never listed or opened, even under an allowed root: a credential location.
+    Deny,
 }
 
 impl Kind {
@@ -35,6 +38,7 @@ impl Kind {
             Kind::Npm => "npm",
             Kind::Bin => "bin",
             Kind::Allow => "allow",
+            Kind::Deny => "deny",
         }
     }
 }
@@ -145,11 +149,25 @@ const DEFAULT_ROOTS: &[Spec] = &[
     spec(Kind::Bin, "usr_local_bin", Base::Abs, "/usr/local/bin"),
     spec(Kind::Bin, "homebrew_bin", Base::Abs, "/opt/homebrew/bin"),
     spec(Kind::Bin, "usr_bin", Base::Abs, "/usr/bin"),
-    // Link targets: a skill linked to a checkout in the home directory, a launcher
-    // linked into its package or Homebrew Cellar.
-    spec(Kind::Allow, "home", Base::Home, ""),
+    // Link targets beyond the scan roots: per-user installs under ~/.local (a native
+    // agent CLI's versions directory), and the /usr/local and Homebrew prefixes a
+    // launcher links into. The whole home directory is deliberately not allowed; a
+    // skill linked to a checkout elsewhere needs --allow-root.
+    spec(Kind::Allow, "user_local", Base::Home, ".local"),
     spec(Kind::Allow, "usr_local", Base::Abs, "/usr/local"),
     spec(Kind::Allow, "homebrew", Base::Abs, "/opt/homebrew"),
+    // Credential locations, checked on the canonical path before any open, so a
+    // planted link cannot get a key hashed or its hash printed. Also denied without a
+    // row: any `.config/<name>` whose name contains "token" (see `fsx::Policy`).
+    spec(Kind::Deny, "ssh", Base::Home, ".ssh"),
+    spec(Kind::Deny, "gnupg", Base::Home, ".gnupg"),
+    spec(Kind::Deny, "aws", Base::Home, ".aws"),
+    spec(Kind::Deny, "gcloud", Base::Home, ".config/gcloud"),
+    spec(Kind::Deny, "gh", Base::Home, ".config/gh"),
+    spec(Kind::Deny, "kube", Base::Home, ".kube"),
+    spec(Kind::Deny, "docker", Base::Home, ".docker"),
+    spec(Kind::Deny, "netrc", Base::Home, ".netrc"),
+    spec(Kind::Deny, "keychains", Base::Home, "Library/Keychains"),
 ];
 
 /// A root to scan or allow.
@@ -214,7 +232,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_expand_home_and_report_unset_home() {
+    fn defaults_expand_home_deny_credentials_and_report_unset_home() {
         let home = |v: &str| (v == "HOME").then(|| OsString::from("/home/example"));
         let (roots, skipped) = defaults(&home);
         assert!(roots.contains(&Root {
@@ -227,6 +245,21 @@ mod tests {
                 .iter()
                 .all(|u| u.variable == "NPM_CONFIG_PREFIX" && u.gap.is_none())
         );
+
+        // The home directory itself is never an allow root; credential dirs are denied.
+        let home_dir = PathBuf::from("/home/example");
+        assert!(roots.iter().all(|r| r.path != home_dir));
+        assert!(
+            roots
+                .iter()
+                .filter(|r| r.kind == Kind::Allow)
+                .all(|r| !home_dir.starts_with(&r.path))
+        );
+        assert!(roots.contains(&Root {
+            kind: Kind::Deny,
+            class: "ssh",
+            path: home_dir.join(".ssh"),
+        }));
 
         let relative = |v: &str| (v == "HOME").then(|| OsString::from("relative"));
         let (roots, skipped) = defaults(&relative);

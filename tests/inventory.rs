@@ -10,6 +10,10 @@ use std::process::Command;
 
 use serde_json::Value;
 
+// The crate's own SHA-256, to prove a secret's hash never appears in output.
+#[path = "../src/sha256.rs"]
+mod sha256;
+
 /// A canonical temp directory removed on drop.
 struct Tmp(PathBuf);
 
@@ -469,7 +473,7 @@ fn directory_over_cap_still_reports_links() {
 }
 
 /// npm edge cases: an `npm link` alias, a scoped package, identity mismatch, invalid
-/// JSON, a FIFO manifest (must not hang) and a manifest linked outside the roots.
+/// JSON, a FIFO manifest (must not hang) and a manifest that is itself a link.
 #[test]
 fn npm_links_and_bad_manifests() {
     let l = Layout::new("npm");
@@ -518,8 +522,8 @@ fn npm_links_and_bad_manifests() {
     let want: Vec<(String, String)> = [
         ("package.json", "identity_mismatch"),
         ("package.json", "invalid_manifest"),
+        ("package.json", "linked_manifest"),
         ("package.json", "not_regular_file"),
-        ("package.json", "outside_roots"),
     ]
     .iter()
     .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -563,4 +567,163 @@ fn text_output_summarizes() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(text.contains("items: 1  findings: 0  gaps: 0"), "{text}");
+}
+
+/// Credential locations are never opened or hashed, even when `--allow-root` covers the
+/// whole home directory: a `SKILL.md` linked to a key, a skill directory linked into
+/// `.aws`, a `package.json` linked into a `.config/*token*` directory, and a skill under
+/// a `--deny-root`. No secret byte and no secret hash reaches stdout or the baseline.
+/// Expected verdict: four `sensitive_path` gaps, no items.
+#[test]
+fn credential_links_are_never_hashed() {
+    let l = Layout::new("cred");
+    let home = &l.t.0;
+    let key = b"FAKE-KEY-MATERIAL-7f3a";
+    std::fs::write(l.t.dir(".ssh").join("id_x"), key).unwrap();
+    let skill_x = l.skills.join("x");
+    std::fs::create_dir(&skill_x).unwrap();
+    symlink(home.join(".ssh/id_x"), skill_x.join("SKILL.md"));
+
+    let aws = l.t.dir(".aws/skilldir");
+    let aws_body = b"---\nname: aws\n---\nFAKE-AWS-SECRET-91c2\n";
+    std::fs::write(aws.join("SKILL.md"), aws_body).unwrap();
+    symlink(&aws, l.skills.join("y"));
+
+    let token_dir = l.t.dir(".config/my-token-cache");
+    let token_body = br#"{"name":"pk","version":"1.0.0","x":"FAKE-TOKEN-55aa"}"#;
+    std::fs::write(token_dir.join("package.json"), token_body).unwrap();
+    let pk = l.npm.join("pk");
+    std::fs::create_dir(&pk).unwrap();
+    symlink(token_dir.join("package.json"), pk.join("package.json"));
+
+    let vault = l.t.dir("vault/z");
+    let vault_body = b"---\nname: z\n---\nFAKE-VAULT-3b3b\n";
+    std::fs::write(vault.join("SKILL.md"), vault_body).unwrap();
+    symlink(&vault, l.skills.join("z"));
+
+    let deny = home.join("vault");
+    let (code, r) = inventory(
+        home,
+        &[&l.skills, &l.npm, home, &deny, &l.state],
+        &[
+            "--skill-root",
+            "--npm-root",
+            "--allow-root",
+            "--deny-root",
+            "--state-dir",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+    let mut got = gap_reasons(&r);
+    got.sort();
+    let want: Vec<(String, String)> = [
+        ("SKILL.md", "sensitive_path"),
+        ("package.json", "sensitive_path"),
+        ("y", "sensitive_path"),
+        ("z", "sensitive_path"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(got, want);
+    assert_eq!(r["usage"]["files"], 0);
+
+    let out = r.to_string();
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    for body in [&key[..], &aws_body[..], &token_body[..], &vault_body[..]] {
+        let mut h = sha256::Sha256::default();
+        h.update(body);
+        let hex = h.finish();
+        let marker = String::from_utf8_lossy(body).into_owned();
+        for text in [&out, &baseline] {
+            assert!(!text.contains(&hex), "secret hash leaked");
+            assert!(!text.contains("FAKE-"), "secret bytes leaked: {marker}");
+        }
+    }
+}
+
+/// Explicit roots are exclusive: with any scan or allow root on the command line, no
+/// default scan row (skills, npm, bin) is scanned and no default allow row (`~/.local`,
+/// `/usr/local`, `/opt/homebrew`) is allowed. Only the deny rows stay. Decoys sit in
+/// the temp HOME's default locations to show they are not read.
+/// Expected verdict: no decoy items; a link into the temp `~/.local` is `outside_roots`.
+#[test]
+fn explicit_roots_replace_every_default_row() {
+    let l = Layout::new("excl");
+    let home = &l.t.0;
+    let decoy = l.t.dir(".claude/skills/decoy");
+    std::fs::write(decoy.join("SKILL.md"), "---\nname: decoy\n---\n").unwrap();
+    let pkg = l.t.dir(".npm-global/lib/node_modules/decoy-pkg");
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"decoy-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let local_skill = l.t.dir(".local/share/agent/in-local");
+    std::fs::write(local_skill.join("SKILL.md"), "---\nname: in-local\n---\n").unwrap();
+    symlink(&local_skill, l.skills.join("via-local"));
+    let allowed = l.t.dir("allowed-a");
+
+    let (code, r) = inventory(
+        home,
+        &[&l.skills, &allowed, &l.state],
+        &["--skill-root", "--allow-root", "--state-dir"],
+    );
+    assert_eq!(code, 0);
+    let roots = r["roots"].as_array().unwrap();
+    let of = |kind: &str| -> Vec<&str> {
+        roots
+            .iter()
+            .filter(|x| x["kind"] == kind)
+            .map(|x| x["path"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(of("skills"), vec![l.skills.to_str().unwrap()]);
+    assert!(of("npm").is_empty() && of("bin").is_empty());
+    assert_eq!(of("allow"), vec![allowed.to_str().unwrap()]);
+    assert_eq!(of("deny").len(), 9);
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(
+        gap_reasons(&r),
+        vec![("via-local".to_string(), "outside_roots".to_string())]
+    );
+}
+
+/// The QA shape: 3 scan roots and 26 allow roots fit under the 64-root cap, and the deny
+/// list still applies inside an allow root that covers the whole temp home.
+/// Expected verdict: exit 0, 3 scanned, 26 allowed, no `root_cap`; a skill linked into
+/// the temp `~/.ssh` is `sensitive_path`.
+#[test]
+fn three_scan_and_twenty_six_allow_roots_keep_the_deny_list() {
+    let l = Layout::new("qa");
+    let home = &l.t.0;
+    let key_dir = l.t.dir(".ssh/fake-skill");
+    std::fs::write(
+        key_dir.join("SKILL.md"),
+        "---\nname: k\n---\nFAKE-KEY-0000\n",
+    )
+    .unwrap();
+    symlink(&key_dir, l.skills.join("into-ssh"));
+    let mut paths: Vec<PathBuf> = vec![l.skills.clone(), l.npm.clone(), l.bin.clone()];
+    let mut flags = vec!["--skill-root", "--npm-root", "--bin-root"];
+    paths.push(home.clone());
+    flags.push("--allow-root");
+    for i in 1..26 {
+        paths.push(l.t.dir(&format!("allow-{i:02}")));
+        flags.push("--allow-root");
+    }
+    paths.push(l.state.clone());
+    flags.push("--state-dir");
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let (code, r) = inventory(home, &refs, &flags);
+    assert_eq!(code, 0);
+    let roots = r["roots"].as_array().unwrap();
+    let count = |status: &str| roots.iter().filter(|x| x["status"] == status).count();
+    assert_eq!((count("scanned"), count("allow")), (3, 26));
+    assert_eq!(
+        gap_reasons(&r),
+        vec![("into-ssh".to_string(), "sensitive_path".to_string())]
+    );
+    assert!(!r.to_string().contains("FAKE-KEY"));
 }

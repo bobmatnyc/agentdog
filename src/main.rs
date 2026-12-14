@@ -29,11 +29,14 @@ Options:
   -V, --version             Same as `version`
   -h, --help                Same as `help`
 
-Inventory options (each root option repeats; any root option replaces the defaults):
+Inventory options (each root option repeats; any scan or allow root replaces all
+default scan and allow roots):
   --skill-root DIR          Scan DIR for skill directories holding SKILL.md
   --npm-root DIR            Scan DIR as a global node_modules
   --bin-root DIR            Scan DIR for agent CLI launchers
   --allow-root DIR          Allow links to resolve into DIR without scanning it
+  --deny-root DIR           Never open anything under DIR (adds to the built-in
+                            credential deny list)
   --state-dir DIR           Keep the skill baseline in DIR
 ";
 

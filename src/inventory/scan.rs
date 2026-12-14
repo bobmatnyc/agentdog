@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::catalog;
-use super::fsx::{self, EntryType, Reason};
+use super::fsx::{self, EntryType, Policy, Reason};
+use super::manifest::{bin_names, field, front_matter};
 use super::roots::{Kind, Root};
 use crate::sha256::Sha256;
 
@@ -64,8 +65,6 @@ impl Default for Limits {
 
 /// Bytes of `SKILL.md` kept for front-matter parsing; the rest is hashed and dropped.
 const FRONT_MATTER_BYTES: usize = 8 * 1024;
-/// Longest manifest string reported.
-const MAX_FIELD: usize = 128;
 
 /// What an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -132,13 +131,13 @@ pub struct RootStatus {
     pub outcome: Result<bool, Reason>,
 }
 
-/// Scan state: limits, usage counters, allowed roots and results.
+/// Scan state: limits, usage counters, the open policy and results.
 pub struct Scanner {
     limits: Limits,
     start: Instant,
     pub files: usize,
     pub bytes: u64,
-    allowed: Vec<PathBuf>,
+    policy: Policy,
     pub items: BTreeMap<(ItemKind, PathBuf), Item>,
     pub gaps: Vec<Gap>,
     pub links: LinkTally,
@@ -146,14 +145,14 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    /// Starts the clock. `allowed` must already hold canonical paths.
-    pub fn new(limits: Limits, allowed: Vec<PathBuf>) -> Scanner {
+    /// Starts the clock. `policy` roots must already be canonical.
+    pub fn new(limits: Limits, policy: Policy) -> Scanner {
         Scanner {
             limits,
             start: Instant::now(),
             files: 0,
             bytes: 0,
-            allowed,
+            policy,
             items: BTreeMap::new(),
             gaps: Vec::new(),
             links: LinkTally::default(),
@@ -189,6 +188,8 @@ impl Scanner {
             return Err(Reason::TimeBudget);
         }
         let dir = match fsx::resolve(&root.path) {
+            // A root inside a credential location is never listed.
+            Ok(r) if self.policy.sensitive(&r.canonical) => Err(Reason::SensitivePath),
             Ok(r) => fsx::open_canonical(&r.canonical, true).map(|f| (f, r.canonical)),
             Err(e) => Err(e),
         };
@@ -207,7 +208,7 @@ impl Scanner {
                 Kind::Skills => self.skill(&path, is_link, root.class),
                 Kind::Npm => self.npm_entry(&path, is_link, root.class),
                 Kind::Bin => self.launcher(&path, is_link, root.class),
-                Kind::Allow => {}
+                Kind::Allow | Kind::Deny => {}
             }
         }
         Ok(true)
@@ -252,7 +253,7 @@ impl Scanner {
 
     /// Resolves a candidate under the allowed roots; tallies link outcomes.
     fn open_entry(&mut self, path: &Path, is_link: bool, want_dir: bool) -> Option<fsx::Resolved> {
-        let result = fsx::open_checked(path, &self.allowed, want_dir);
+        let result = fsx::open_checked(path, &self.policy, want_dir);
         if is_link {
             self.links.entries += 1;
             match &result {
@@ -293,11 +294,12 @@ impl Scanner {
             return;
         }
         let manifest = resolved.canonical.join("SKILL.md");
-        let (hash, prefix) = match self.read_checked(&manifest, FRONT_MATTER_BYTES as u64, false) {
-            Ok(r) => r,
-            Err(Reason::Dangling) => return self.gap(manifest, Reason::MissingManifest),
-            Err(r) => return self.gap(manifest, r),
-        };
+        let (hash, prefix) =
+            match self.read_checked(&manifest, FRONT_MATTER_BYTES as u64, false, true) {
+                Ok(r) => r,
+                Err(Reason::Dangling) => return self.gap(manifest, Reason::MissingManifest),
+                Err(r) => return self.gap(manifest, r),
+            };
         let (name, version) = front_matter(&prefix.unwrap_or_default());
         let fallback = || {
             field(
@@ -374,7 +376,7 @@ impl Scanner {
         }
         let manifest = resolved.canonical.join("package.json");
         let cap = self.limits.max_manifest_bytes;
-        let (hash, body) = match self.read_checked(&manifest, cap, true) {
+        let (hash, body) = match self.read_checked(&manifest, cap, true, true) {
             Ok((Some(h), Some(b))) => (Some(h), b),
             // The read already recorded its gap.
             Ok((None, _)) => return,
@@ -432,7 +434,7 @@ impl Scanner {
             Ok(_) => return,
             Err(e) => return self.gap(path.to_path_buf(), Reason::from_io(&e)),
         }
-        let hash = match self.read_checked(&resolved.canonical, 0, false) {
+        let hash = match self.read_checked(&resolved.canonical, 0, false, false) {
             Ok((h, _)) => h,
             Err(r) => return self.gap(path.to_path_buf(), r),
         };
@@ -453,7 +455,8 @@ impl Scanner {
         );
     }
 
-    /// Opens a file under the allowed roots and streams it into SHA-256.
+    /// Opens a file under the policy and streams it into SHA-256. With `manifest`, the
+    /// file must not itself be a link (`fsx::open_manifest`).
     ///
     /// Returns the hash and the first `keep` bytes. With `whole`, the kept bytes are
     /// `None` when the file is longer than `keep`. A per-file or byte-budget overrun
@@ -465,11 +468,18 @@ impl Scanner {
         path: &Path,
         keep: u64,
         whole: bool,
+        manifest: bool,
     ) -> Result<(Option<String>, Option<Vec<u8>>), Reason> {
         if self.files >= self.limits.max_files {
             return Err(Reason::FileBudget);
         }
-        let (mut file, _) = fsx::open_checked(path, &self.allowed, false)?;
+        let mut file = if manifest {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let dir = path.parent().unwrap_or(Path::new("/"));
+            fsx::open_manifest(dir, &name, &self.policy)?
+        } else {
+            fsx::open_checked(path, &self.policy, false)?.0
+        };
         self.files += 1;
         let size = file.metadata().map_err(|e| Reason::from_io(&e))?.len();
         let over = if size > self.limits.max_file_bytes {
@@ -518,88 +528,5 @@ fn is_candidate_name(name: &OsStr, kind: Kind) -> bool {
     match kind {
         Kind::Bin => catalog::harness_for_launcher(&s).is_some(),
         _ => !s.starts_with('.'),
-    }
-}
-
-/// Validates one manifest string: trimmed, unquoted, 1..=128 chars, no control or
-/// invisible formatting characters. Anything else is dropped, not reported.
-pub fn field(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    let t = t
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(t)
-        .trim();
-    let invisible = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
-    let ok = !t.is_empty() && t.chars().count() <= MAX_FIELD && !t.chars().any(invisible);
-    ok.then(|| t.to_string())
-}
-
-/// Reads `name` and `version` from YAML front matter (top level, or `version` under a
-/// top-level `metadata:` block). Every other key is ignored.
-pub fn front_matter(prefix: &[u8]) -> (Option<String>, Option<String>) {
-    let text = String::from_utf8_lossy(prefix);
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
-        return (None, None);
-    }
-    let (mut name, mut version) = (None, None);
-    let mut in_metadata = false;
-    for line in lines {
-        if line.trim_end() == "---" {
-            break;
-        }
-        let indented = line.starts_with(' ') || line.starts_with('\t');
-        let Some((key, value)) = line.trim().split_once(':') else {
-            continue;
-        };
-        match (indented, key.trim()) {
-            (false, "name") => name = field(value),
-            (false, "version") => version = field(value),
-            (false, "metadata") => in_metadata = true,
-            (false, _) => in_metadata = false,
-            (true, "version") if in_metadata && version.is_none() => version = field(value),
-            _ => {}
-        }
-    }
-    (name, version)
-}
-
-/// Executable names from a `package.json` `bin` field (string or object).
-fn bin_names(package: &str, bin: Option<&Value>) -> Vec<String> {
-    match bin {
-        Some(Value::String(_)) => field(package.rsplit('/').next().unwrap_or(package))
-            .into_iter()
-            .collect(),
-        Some(Value::Object(map)) => map.keys().take(16).filter_map(|k| field(k)).collect(),
-        _ => Vec::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn front_matter_reads_only_name_and_version() {
-        let md =
-            b"---\nname: demo\ndescription: ignore me\nmetadata:\n  version: \"1.2\"\n---\nbody";
-        assert_eq!(front_matter(md), (Some("demo".into()), Some("1.2".into())));
-        assert_eq!(front_matter(b"name: x\n"), (None, None));
-        let hidden = "---\nname: de\u{202e}mo\n---\n";
-        assert_eq!(front_matter(hidden.as_bytes()).0, None);
-    }
-
-    #[test]
-    fn bin_names_handle_string_and_object() {
-        let s = Value::String("cli.js".into());
-        assert_eq!(bin_names("@openai/codex", Some(&s)), vec!["codex"]);
-        let o: Value = serde_json::from_str(r#"{"a":"x","b":"y"}"#).unwrap();
-        assert_eq!(bin_names("p", Some(&o)), vec!["a", "b"]);
     }
 }
