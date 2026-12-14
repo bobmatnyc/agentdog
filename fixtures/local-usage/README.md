@@ -12,3 +12,5 @@ Place `claude.jsonl` under the test user's `.claude/projects/fixture/` directory
 | Additional activity on the second scan | 0 |
 
 A tool result has the user role in this format. Counting all user-role messages would incorrectly report two human prompts. The three private canaries belong only in the synthetic input. Inspect the report and any persisted AgentDog state for accidental copies.
+
+For Codex, place `codex.jsonl` under `.codex/sessions/2026/12/14/rollout-fixture.jsonl`. The same prompt is recorded as both a message and a user event. Count it once. The recorded session totals are 24 input tokens and 8 output tokens. Adding cumulative samples would incorrectly report 35 input and 11 output tokens.
