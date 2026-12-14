@@ -20,3 +20,12 @@ The file also carries the other record shapes that real Claude Code transcripts 
 - A user record with `isMeta: true`, or whose text starts with a harness tag such as `<task-notification>`, is not a human prompt.
 - An assistant record with model `<synthetic>` is a client-side error placeholder, not a model request.
 - The last line is cut short, as a transcript being written can be. It is skipped and counted.
+
+## Codex
+
+Place `codex.jsonl` under the test user's `.codex/sessions/2026/12/14/` directory. Expected: model `fixture-model`, 1 human prompt, 24 input and 8 output tokens, and an unknown request count.
+
+The file uses the Codex format that has no `token_usage_record` records:
+
+- The prompt is recorded twice, as a `response_item` user message and as an `event_msg` `user_message`. Count it once.
+- `token_count` events carry the session's cumulative `total_token_usage`. The session total is the last cumulative value, 24 input and 8 output tokens. Adding the samples would report 35 and 11.
