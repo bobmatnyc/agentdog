@@ -88,6 +88,14 @@ Example: after a job-limit kill, `incidents.get` returns `rule_id=memory.cgroup_
 
 Port generic behavior and sanitized fixtures. Keep machine names, deployment paths, provider settings, alert history and job-specific configuration in private operator profiles. First run the new collectors alongside the existing monitors in observation mode. Give each cache and service one active maintenance owner during cutover. Restore the previous owner if the pilot fails.
 
+## Build and download
+
+Ship Agentdog as a native `agentdog` executable for each supported macOS and Linux architecture. The executable provides the CLI, monitoring service, semantic API and MCP server. A downloaded release must run on a clean supported host without installing a compiler, container runtime or inference provider.
+
+Each tagged release must publish its binaries on GitHub Releases. Label downloads by OS and architecture, publish SHA-256 checksums, and list the minimum supported OS versions. The README must link to the downloads and document how to verify and run the matching binary.
+
+A developer must be able to check out the release tag and build the executable with one documented command after installing the listed prerequisites. For every advertised target, release verification must build from a clean checkout, download the published artifact, verify its checksum, and run the same smoke tests on both executables. Each must report the tagged version, return host health and complete an MCP initialization.
+
 ## Performance and release criteria
 
 These are proposed engineering targets. Each gate must pass independently on macOS and Linux. Publish measurements for each host. Measure the complete collector, its children and any active API process. Report inference time, peak RAM and GPU use separately, including the total host impact when a local provider runs.
