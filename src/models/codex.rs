@@ -145,9 +145,26 @@ impl Scan {
 
     /// Input that may have held usage was not counted, so no row is complete.
     pub fn dropped(&self) -> bool {
+        !self.partial_reasons().is_empty()
+    }
+
+    /// Every source-level cause of dropped input, in a fixed order; empty when none.
+    // #33 ruling A: `partial_reason` names each cause, not only compressed files.
+    pub fn partial_reasons(&self) -> Vec<String> {
         let d = &self.dir;
-        d.truncated
-            || d.malformed + d.oversize + d.unreadable + self.compressed + self.unattributed > 0
+        let mut out = Vec::new();
+        let mut add = |n: u64, what: &str| {
+            if n > 0 {
+                out.push(format!("{what}: {n}"));
+            }
+        };
+        add(self.compressed, "compressed sessions not read");
+        add(u64::from(d.truncated), "scan truncated at file limit");
+        add(d.malformed, "malformed lines");
+        add(d.oversize, "oversize lines");
+        add(d.unreadable, "unreadable files");
+        add(self.unattributed, "usage records with no model");
+        out
     }
 }
 

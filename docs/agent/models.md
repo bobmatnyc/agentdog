@@ -84,7 +84,11 @@ Codex `input_tokens` include `cached_input_tokens`, which Agentdog reports as `c
 
 A session with no usage record has unknown tokens: its prompts land in the `null` row. Usage that comes before any `turn_context` and names no model is counted in the source's `unattributed_usage` and makes every Codex row `partial`.
 
-Codex compresses older sessions to `*.jsonl.zst`. V1 does not read them; reading them is follow-up [#36](https://github.com/bobmatnyc/agentdog/issues/36). A compressed file in the window is counted in `compressed_files`, and its usage is missing, so every Codex row is `partial`. The `codex` source then carries `"partial_reason": "compressed sessions not read"` (otherwise `null`), and `--text` prints a line under the source: `rows partial: compressed sessions not read (N files not read)`.
+Codex compresses older sessions to `*.jsonl.zst`. V1 does not read them; reading them is follow-up [#36](https://github.com/bobmatnyc/agentdog/issues/36). A compressed file in the window is counted in `compressed_files`, and its usage is missing, so every Codex row is `partial`. The `codex` source's `partial_reason` then names it, as below.
+
+### Why Codex rows are partial
+
+`partial_reason` on the `codex` source is a JSON array of every source-level cause that makes its rows `partial`, each as `<cause>: <count>`, in this order: `compressed sessions not read: N` (files), `scan truncated at file limit: 1`, `malformed lines: N`, `oversize lines: N`, `unreadable files: N`, `usage records with no model: N`. A cause with a count of 0 is left out. It is `null` only when there is no source-level cause; a row can still be `partial` from its own counts (`requests` or token fields `null`). `--text` prints the same list under the source, joined with `; `: `rows partial: compressed sessions not read: 3; malformed lines: 1`.
 
 ## Unknown is not zero
 

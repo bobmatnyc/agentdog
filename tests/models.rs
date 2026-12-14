@@ -791,12 +791,12 @@ fn codex_compressed_window_and_empty() {
     // #33 ruling A: the source names the reason the rows are partial.
     assert_eq!(
         source(&v, "codex")["partial_reason"],
-        "compressed sessions not read"
+        serde_json::json!(["compressed sessions not read: 1"])
     );
     assert_eq!(rows(&v, "codex")[0]["counts"], "partial");
     let (_, text, _) = models(&t, dead_port(), dead_port(), &["--text"]);
     assert!(
-        text.contains("rows partial: compressed sessions not read (1 files not read)"),
+        text.contains("rows partial: compressed sessions not read: 1\n"),
         "{text}"
     );
     std::fs::remove_file(day.join("rollout-old.jsonl.zst")).unwrap();
@@ -826,4 +826,49 @@ fn codex_compressed_window_and_empty() {
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
     assert_eq!(source(&v, "codex")["status"], "discovered");
+}
+
+/// #33 ruling A: usage with no model is the only cause; the rows are `partial` and
+/// `partial_reason` names it.
+#[test]
+fn codex_unattributed_only_is_named() {
+    let t = Tmp::new("codexunattr").with_codex_fixture();
+    let day = t.0.join("home/.codex/sessions/2026/12/14");
+    std::fs::write(
+        day.join("rollout-nomodel.jsonl"),
+        r#"{"timestamp":"2026-12-14T12:00:00Z","type":"token_usage_record","payload":{"response_id":"r9","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+    )
+    .unwrap();
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    let src = source(&v, "codex");
+    assert_eq!(src["unattributed_usage"], 1);
+    assert_eq!(
+        src["partial_reason"],
+        serde_json::json!(["usage records with no model: 1"])
+    );
+    assert_eq!(rows(&v, "codex")[0]["counts"], "partial");
+}
+
+/// #33 ruling A: compressed sessions and a malformed line are both named, in order,
+/// in JSON and in `--text`.
+#[test]
+fn codex_compressed_and_malformed_both_named() {
+    let t = Tmp::new("codexboth").with_codex_fixture();
+    let day = t.0.join("home/.codex/sessions/2026/12/14");
+    std::fs::write(day.join("rollout-old.jsonl.zst"), b"\x28\xb5\x2f\xfd").unwrap();
+    std::fs::write(
+        day.join("rollout-cut.jsonl"),
+        r#"{"timestamp":"2026-12-14T12:00:00Z","type":"turn_context","payload":{"model":"#,
+    )
+    .unwrap();
+    let v = json(&models(&t, dead_port(), dead_port(), &[]).1);
+    assert_eq!(
+        source(&v, "codex")["partial_reason"],
+        serde_json::json!(["compressed sessions not read: 1", "malformed lines: 1"])
+    );
+    let (_, text, _) = models(&t, dead_port(), dead_port(), &["--text"]);
+    assert!(
+        text.contains("rows partial: compressed sessions not read: 1; malformed lines: 1\n"),
+        "{text}"
+    );
 }
