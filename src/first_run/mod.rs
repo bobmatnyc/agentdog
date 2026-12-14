@@ -146,8 +146,9 @@ pub struct Report {
     homes: Vec<PathBuf>,
 }
 
-/// Runs first-run. `interactive` is true only with a TTY on stdin and stdout and no
-/// `--no-prompt`; the prompt goes to `prompt` and the answer comes from `answer`.
+/// Runs first-run. `interactive` is true only with a TTY on stdin, stdout and stderr
+/// and no `--no-prompt`; the prompt goes to `prompt` and the answer comes from `answer`.
+/// A failed or partial prompt write declines.
 pub fn run(
     opts: &Options,
     env: &dyn Fn(&str) -> Option<OsString>,
@@ -170,9 +171,14 @@ pub fn run(
         }
         (Some(_), None) if !interactive => Consent::NonInteractiveDefault,
         (Some(o), None) => {
-            let _ = prompt.write_all(o.prompt(&found.claude).as_bytes());
-            let _ = prompt.flush();
-            consent_from_answer(answer)
+            // #38: an answer to a prompt that was not fully shown is no consent.
+            let shown = prompt
+                .write_all(o.prompt(&found.claude).as_bytes())
+                .and_then(|()| prompt.flush());
+            match shown {
+                Ok(()) => consent_from_answer(answer),
+                Err(_) => Consent::Declined,
+            }
         }
     };
     let homes = env("HOME")
@@ -397,6 +403,56 @@ mod tests {
         ] {
             assert_eq!(parse(&words(bad)), Err(()), "{bad:?}");
         }
+    }
+
+    /// Accepts `limit` bytes, then fails: a prompt cut short.
+    struct Broken(usize);
+
+    impl Write for Broken {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let n = buf.len().min(self.0);
+            self.0 -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// #38: a `y` typed after a prompt that failed or was cut short is no consent.
+    #[test]
+    fn failed_prompt_write_declines() {
+        let d = std::env::temp_dir().join(format!("agentdog-fr-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".claude")).unwrap();
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        let home = d.clone().into_os_string();
+        let env = move |k: &str| (k == "HOME").then(|| home.clone());
+        let opts = Options {
+            roots: vec![(Kind::Bin, d.join("bin"))],
+            ..Options::default()
+        };
+        let want = if ASSIST_ADAPTER {
+            Consent::Declined
+        } else {
+            Consent::NotAsked
+        };
+        for limit in [0, 10] {
+            let r = run(&opts, &env, true, &mut Broken(limit), &mut &b"y\n"[..]).unwrap();
+            assert_eq!(r.consent, want, "limit {limit}");
+        }
+        // The same answer after a whole prompt is accepted, so the check can fail.
+        let r = run(&opts, &env, true, &mut Vec::new(), &mut &b"y\n"[..]).unwrap();
+        let ok = if ASSIST_ADAPTER {
+            Consent::AcceptedPending
+        } else {
+            Consent::NotAsked
+        };
+        assert_eq!(r.consent, ok);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -143,14 +143,24 @@ impl Tmp {
         )
     }
 
-    /// Runs with stdin and stdout on a pseudo terminal; `input` is typed first.
-    /// Returns exit code, the terminal output (with echo) and stderr.
+    /// Runs with stdin, stdout and stderr on a pseudo terminal; `input` is typed first.
+    /// Returns exit code, the terminal output (with echo) and stderr (empty here).
     fn run_tty(&self, args: &[&str], input: &[u8]) -> (i32, String, String) {
+        self.run_pty(args, input, true)
+    }
+
+    /// As `run_tty`; with `stderr_tty` false, stderr is a pipe instead.
+    fn run_pty(&self, args: &[&str], input: &[u8], stderr_tty: bool) -> (i32, String, String) {
         let (master, slave) = pty();
         let mut cmd = self.command(args);
+        let stderr = if stderr_tty {
+            Stdio::from(slave.try_clone().unwrap())
+        } else {
+            Stdio::piped()
+        };
         cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave))
-            .stderr(Stdio::piped());
+            .stderr(stderr);
         let child = cmd.spawn().unwrap();
         // Close the parent's slave copies so the terminal hangs up when the child exits.
         drop(cmd);
@@ -206,9 +216,10 @@ fn json(out: &str) -> Value {
     serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out}"))
 }
 
-/// The JSON document inside terminal output that also holds the typed echo.
+/// The pretty JSON report inside terminal output that also holds the prompt (whose
+/// payload is compact JSON) and the typed echo.
 fn json_in(tty: &str) -> Value {
-    let (a, b) = (tty.find('{').unwrap(), tty.rfind('}').unwrap());
+    let (a, b) = (tty.find("{\n").unwrap(), tty.rfind('}').unwrap());
     json(&tty[a..=b])
 }
 
@@ -323,19 +334,20 @@ fn prompt_answers_call_nothing_and_write_nothing() {
         let (code, tty, err) = t.run_tty(&["--json"], input);
         assert_eq!(code, 0, "{input:?}: {err}");
         let v = json_in(&tty);
+        assert!(err.is_empty(), "{err}");
         if HOSTED {
             assert_eq!(v["consent"], want, "{input:?}");
             assert!(
-                err.contains("[y/N]") && err.contains("Price: unknown"),
-                "{err}"
+                tty.contains("[y/N]") && tty.contains("Price: unknown"),
+                "{tty}"
             );
             let sha = v["payload_sha256"].as_str().unwrap();
-            assert!(err.contains(sha), "the prompt prints the payload hash");
+            assert!(tty.contains(sha), "the prompt prints the payload hash");
             let payload = v["payload"].to_string();
-            assert!(err.contains(&payload), "the prompt prints the payload");
+            assert!(tty.contains(&payload), "the prompt prints the payload");
         } else {
             assert_eq!(v["consent"], "not_asked");
-            assert!(err.is_empty(), "the local build prompted: {err}");
+            assert!(!tty.contains("[y/N]"), "the local build prompted: {tty}");
         }
         let detail = &v["assist"]["detail"];
         assert_eq!(v["assist"]["status"], "not_attempted");
@@ -350,6 +362,27 @@ fn prompt_answers_call_nothing_and_write_nothing() {
         tty.contains("state: claude_only") && tty.contains("agentdog health"),
         "{tty}"
     );
+}
+
+/// #38: with stderr off the terminal the prompt would not be seen, so there is none,
+/// and a typed `y` is not consent.
+#[test]
+fn no_prompt_unless_stderr_is_a_terminal() {
+    let t = Tmp::new("stderr");
+    t.claude();
+    let (code, tty, err) = t.run_pty(&["--json"], b"y\n", false);
+    assert_eq!(code, 0);
+    assert!(
+        !err.contains("[y/N]") && !tty.contains("[y/N]"),
+        "{err}{tty}"
+    );
+    let want = if HOSTED {
+        "non_interactive_default"
+    } else {
+        "not_asked"
+    };
+    assert_eq!(json_in(&tty)["consent"], want);
+    assert!(t.markers().is_empty(), "ran {:?}", t.markers());
 }
 
 /// `--assist` binds consent to the printed hash: a wrong hash is exit 2 and calls nothing;

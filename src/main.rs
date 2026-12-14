@@ -263,7 +263,8 @@ fn main() -> ExitCode {
             let env = |k: &str| std::env::var_os(k);
             // SAFETY: isatty only inspects the descriptor.
             let tty = |fd| unsafe { libc::isatty(fd) } == 1;
-            let interactive = tty(0) && tty(1) && !opts.no_prompt;
+            // #38: the prompt goes to stderr, so a consent needs it on a terminal too.
+            let interactive = tty(0) && tty(1) && tty(2) && !opts.no_prompt;
             let text = opts.text.unwrap_or_else(|| tty(1));
             let mut prompt = std::io::stderr();
             let mut answer = std::io::stdin().lock();
