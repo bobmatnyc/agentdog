@@ -9,8 +9,8 @@ The [PRD](PRD.md) defines the product contract. Performance, security and mainte
 | Issue | Deliverable | Depends on |
 | --- | --- | --- |
 | [#1 Native CLI](https://github.com/bobmatnyc/agentdog/issues/1) | Build and snapshot host health on a Mac and a Linux machine | Can start now |
-| [#2 Observe](https://github.com/bobmatnyc/agentdog/issues/2) | Durable incidents from OS events, plus desktop and headless delivery | #1 |
-| [#3 Explain and integrate](https://github.com/bobmatnyc/agentdog/issues/3) | Local semantic API, MCP, optional inference adapters | #1, #2 |
+| [#2 Observe](https://github.com/bobmatnyc/agentdog/issues/2) | Harness inventory, behavioral log rules, durable OS incidents and native delivery | #1 |
+| [#3 Explain and integrate](https://github.com/bobmatnyc/agentdog/issues/3) | Local semantic API and MCP for host health, harness inventory and incidents, plus optional inference | #1, #2 |
 | [#4 Maintain](https://github.com/bobmatnyc/agentdog/issues/4) | Preview, execute and verify bounded disk cleanup, service recovery and tuning | #2, #3 |
 | [#5 Release](https://github.com/bobmatnyc/agentdog/issues/5) | Measured resource use and verified downloads for each advertised target | Build automation can begin with #1. Release after #2–4. |
 

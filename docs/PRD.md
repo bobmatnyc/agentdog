@@ -9,7 +9,7 @@ Agentdog helps operators keep Macs and Linux machines fast, secure, and healthy.
 | Responsibility | Question Agentdog should answer |
 | --- | --- |
 | Performance | Which workload is slowing down, what resource is constraining it, and did tuning improve its completion time? |
-| Security | What changed on this host, what evidence supports the finding, and what needs investigation? |
+| Security | Which agent harnesses are present or running, what did they do, and which observed actions need investigation? What other security-relevant changes occurred on this host? |
 | Maintenance | What will run out of space or fail next, which repair is authorized, and did it restore healthy operation? |
 
 ## The problem
@@ -53,6 +53,16 @@ Both adapters report evidence source, observation time and coverage through the 
 
 Linux pressure stall information measures time lost to CPU, memory or I/O contention and supports threshold-driven wakeups. Sample it alongside cgroup limits and events. A full swap device alone is insufficient evidence of current host pressure. [Kernel PSI documentation](https://www.kernel.org/doc/html/latest/accounting/psi.html)
 
+## Harness discovery and behavioral log monitoring
+
+An agent harness is software that runs an agent and mediates its tools, such as a coding-agent CLI or a background agent runner. On macOS and Linux, Agentdog must inventory supported harnesses using documented install locations, service definitions, and visible process metadata. Distinguish installed, configured to start, and observed running. Record the evidence, last observation, available log sources, and any coverage gap. Support operator-registered custom harnesses. Discovery must never launch a candidate executable. Bound discovery to declared locations and incremental updates.
+
+Tail supported harness audit and tool-event logs by cursor or file identity and offset. Correlate records with the harness, session and workload where available. Deterministic rules should flag, for example, a tool attempting to write outside a configured workspace, a change to an approval policy, or a transfer to a destination the operator has restricted. Report the rule, policy context and observed outcome: requested, denied, executed or unknown. Instruction text quoted in a transcript is insufficient evidence of execution. A log claiming success and independent OS corroboration are distinct evidence sources.
+
+Store a redacted evidence reference and minimum event metadata. Exclude raw prompts, credential values and tool payloads from notifications and inference by default. Track rotation, unreadable logs and unsupported formats as coverage gaps. Apply the same memory, retention and notification budgets as for host events.
+
+**Acceptance.** On each OS, inventory an installed inactive harness and a running harness from synthetic fixtures, then verify one real supported harness on a pilot host. Replay a quoted example, a denied tool request and a completed policy violation. Only the last may be reported as executed. Rotate the log, replay duplicates and remove read access. Verify one incident per distinct action, explicit loss of coverage, and no fixture secret in stored findings, notifications or API/MCP output.
+
 ## Detection, inference and action
 
 1. **Observe.** Read native log records incrementally and sample filesystem counters and pressure on a configurable interval. Save cursors only after durable ingestion. Bound batches and report dropped events, permission gaps and stale collectors.
@@ -69,6 +79,7 @@ One versioned local service owns incident state and policy. CLI, HTTP over a Uni
 
 | Operation | Inputs | Output |
 | --- | --- | --- |
+| `harnesses.list` | Optional runtime state or coverage filter | Harness inventory, discovery evidence, last seen and log coverage |
 | `health.get` | Optional resource or workload | Current health, last observation, coverage and relevant incident IDs |
 | `incidents.list` / `incidents.get` | Cursor and filters, or incident ID | Affected object, evidence, timestamps, status and next cursor |
 | `incidents.explain` | Incident ID and configured provider alias | Evidence-linked explanation, model identity, duration and unavailable-provider status |
