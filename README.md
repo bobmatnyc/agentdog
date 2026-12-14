@@ -5,3 +5,7 @@ Agentdog is a proposed standalone app for performance, security, and maintenance
 The first release will provide downloadable native binaries for macOS and Linux and a documented build from source.
 
 The [product requirements document](docs/PRD.md) contains the research, first-release scope, interface design, migration plan and acceptance tests. This repository is at the design stage.
+
+## Engineering handoff
+
+Start with the [handoff guide](docs/HANDOFF.md) and [first implementation issue](https://github.com/bobmatnyc/agentdog/issues/1). The guide maps the five work items to their dependencies, acceptance evidence and outstanding decisions.
