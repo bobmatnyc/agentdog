@@ -604,6 +604,29 @@ mod tests {
         assert!(wanted(br#"{"no_payload_key":1}"#));
     }
 
+    /// #33: a forked session copies its parent's history into a second file, with the
+    /// same prompt `id` and `response_id`; each is counted once across the two files.
+    #[test]
+    fn forked_session_counts_shared_ids_once() {
+        let [s1, c1] = turn("m1", "composer");
+        let u = r#"{"input_tokens":10,"output_tokens":3}"#;
+        let parent = [
+            s1.as_str(),
+            &c1,
+            &user("u1", r#"[{"type":"input_text","text":"go"}]"#),
+            &rec("r1", "null", u),
+        ]
+        .join("\n");
+        let mut out = Scan::default();
+        let mut seen = Seen::default();
+        for _ in 0..2 {
+            read_file(parent.as_bytes(), &mut out, &mut seen).unwrap();
+        }
+        let m1 = &out.rows[&Some("m1".to_string())];
+        assert_eq!((m1.prompts, m1.requests, m1.tokens.input), (1, 1, 10));
+        assert_eq!(out.rows.len(), 1);
+    }
+
     /// A cumulative total that goes down restarts; increases never go negative.
     #[test]
     fn since_handles_restart() {
