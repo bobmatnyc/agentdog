@@ -1,5 +1,5 @@
 # Agentdog
 
-Agentdog is a proposed standalone maintenance and security app for Linux hosts. It watches system events, explains incidents through a user-selected inference process, and verifies the outcome of policy-approved maintenance.
+Agentdog is a proposed standalone app for performance, security, and maintenance on macOS and Linux. It identifies workload bottlenecks, detects security-relevant changes, and keeps services and disk usage healthy. It watches system events, explains incidents through a user-selected inference process, and verifies the outcome of policy-approved maintenance.
 
 The [product requirements document](docs/PRD.md) contains the research, first-release scope, interface design, migration plan and acceptance tests. This repository is at the design stage.
