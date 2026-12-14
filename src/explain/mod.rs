@@ -25,8 +25,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub(crate) use child::run as run_bounded;
+pub(crate) use child::{ChildError, run as run_bounded};
 pub use config::Provider;
+// #26: the account cloud readers reuse the config value parser.
+pub(crate) use config::{Val, abs_path, parse_value, string, strip_comment};
 pub(crate) use http::{SYSTEM_CURL, discover_curl};
 use incident::Explanation;
 pub use receipt::Receipt;
@@ -216,7 +218,7 @@ pub fn parse(args: &[String]) -> Result<Options, ()> {
 }
 
 /// Reads at most `max` bytes of a UTF-8 file.
-fn read_small(path: &PathBuf, max: u64, what: &str) -> Result<String, String> {
+pub(crate) fn read_small(path: &PathBuf, max: u64, what: &str) -> Result<String, String> {
     let f = std::fs::File::open(path).map_err(|e| format!("{what}: {}", e.kind()))?;
     let mut text = String::new();
     f.take(max + 1)

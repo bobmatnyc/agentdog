@@ -139,7 +139,7 @@ impl Config {
 
 /// One parsed value.
 #[derive(Debug, Clone, PartialEq)]
-enum Val {
+pub(crate) enum Val {
     Str(String),
     Num(String),
     Bool(bool),
@@ -165,7 +165,7 @@ fn parse_quoted(s: &str) -> Option<(String, &str)> {
     None
 }
 
-fn parse_value(s: &str) -> Option<Val> {
+pub(crate) fn parse_value(s: &str) -> Option<Val> {
     let s = s.trim();
     if s.starts_with('"') {
         let (v, rest) = parse_quoted(s)?;
@@ -200,7 +200,7 @@ fn parse_value(s: &str) -> Option<Val> {
 }
 
 /// Strips a `#` comment that sits outside quotes.
-fn strip_comment(line: &str) -> &str {
+pub(crate) fn strip_comment(line: &str) -> &str {
     let mut quoted = false;
     let mut escaped = false;
     for (i, c) in line.char_indices() {
@@ -234,14 +234,14 @@ fn int(key: &str, v: &Val, lo: u64, hi: u64) -> Result<u64, String> {
     }
 }
 
-fn string(key: &str, v: &Val) -> Result<String, String> {
+pub(crate) fn string(key: &str, v: &Val) -> Result<String, String> {
     match v {
         Val::Str(s) if !s.is_empty() && s.len() <= 512 => Ok(s.clone()),
         _ => Err(format!("{key}: expected a non-empty string")),
     }
 }
 
-fn abs_path(key: &str, v: &Val) -> Result<PathBuf, String> {
+pub(crate) fn abs_path(key: &str, v: &Val) -> Result<PathBuf, String> {
     let p = PathBuf::from(string(key, v)?);
     if p.is_absolute() {
         Ok(p)
