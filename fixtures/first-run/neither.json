@@ -21,7 +21,9 @@
     }
   },
   "consent": "not_asked",
+  "coverage": "ok",
   "estimate": null,
+  "gaps": [],
   "monitoring": {
     "commands": [
       "agentdog health",

@@ -385,6 +385,39 @@ fn no_prompt_unless_stderr_is_a_terminal() {
     assert!(t.markers().is_empty(), "ran {:?}", t.markers());
 }
 
+/// #38: unreadable launcher and package roots show as a degraded scan, never as a
+/// clean `neither`; with no root scanned at all the exit code is 1, as `inventory`.
+#[test]
+fn unreadable_roots_degrade_coverage() {
+    let t = Tmp::new("unreadable");
+    let mode = |rel: &str, m: u32| {
+        std::fs::set_permissions(t.p(rel), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode("home/bin", 0o000);
+    let (code, out, err) = t.run(&[]);
+    assert_eq!(code, 0, "{err}");
+    let v = json(&out);
+    assert_eq!(v["coverage"], "degraded");
+    assert_eq!(
+        v["gaps"],
+        serde_json::json!([{"path": "~/bin", "reason": "permission_denied"}])
+    );
+    mode("home/npm", 0o000);
+    let (code, out, _) = t.run(&[]);
+    assert_eq!(code, 1);
+    let v = json(&out);
+    assert_eq!(
+        (&v["state"], &v["coverage"]),
+        (&"neither".into(), &"degraded".into())
+    );
+    assert_eq!(v["gaps"].as_array().unwrap().len(), 2);
+    let (_, text, _) = t.run(&["--text"]);
+    assert!(text.contains("coverage: degraded") && text.contains("GAP permission_denied"));
+    mode("home/bin", 0o755);
+    mode("home/npm", 0o755);
+    assert!(t.markers().is_empty(), "ran {:?}", t.markers());
+}
+
 /// `--assist` binds consent to the printed hash: a wrong hash is exit 2 and calls nothing;
 /// the right one is `accepted_pending` and still calls nothing in V1.
 #[test]

@@ -275,7 +275,7 @@ fn main() -> ExitCode {
                     } else {
                         report.to_json()
                     });
-                    ExitCode::SUCCESS
+                    ExitCode::from(report.exit_code())
                 }
                 Err((code, message)) => {
                     eprintln!("agentdog first-run: {message}");

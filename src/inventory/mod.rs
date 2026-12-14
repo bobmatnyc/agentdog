@@ -325,6 +325,14 @@ impl Report {
             .collect()
     }
 
+    /// #38: every coverage gap as `(path, reason)`, for `first-run`.
+    pub fn gap_list(&self) -> Vec<(PathBuf, &'static str)> {
+        let gaps = &self.scanner.gaps;
+        gaps.iter()
+            .map(|g| (g.path.clone(), g.reason.as_str()))
+            .collect()
+    }
+
     /// 0 when at least one root was scanned, 1 when none was.
     pub fn exit_code(&self) -> u8 {
         u8::from(!self.scanner.roots.iter().any(|r| r.outcome == Ok(true)))

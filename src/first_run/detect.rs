@@ -31,6 +31,11 @@ pub struct Found {
     pub codex: Vec<Signal>,
     /// Every agent harness the inventory scan found, for the payload.
     pub harnesses: Vec<&'static str>,
+    /// Launcher and package scan gaps as `(path, reason)`: a client behind one may be
+    /// missed, so an empty signal list is not a clean negative.
+    pub gaps: Vec<(PathBuf, &'static str)>,
+    /// At least one launcher or package root was scanned (inventory exit 0).
+    pub scanned: bool,
 }
 
 impl Found {
@@ -75,7 +80,15 @@ pub fn detect(
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Found, String> {
     let roots = if roots.is_empty() {
-        inventory::default_roots(env, &[Kind::Bin, Kind::Npm])
+        // #38: a default root that does not exist is absent, not a gap, as in
+        // `inventory`; if none exists, scan them all so each shows as a gap.
+        let all = inventory::default_roots(env, &[Kind::Bin, Kind::Npm]);
+        let present: Vec<_> = all
+            .iter()
+            .filter(|(_, p)| std::fs::symlink_metadata(p).is_ok())
+            .cloned()
+            .collect();
+        if present.is_empty() { all } else { present }
     } else {
         roots.to_vec()
     };
@@ -88,6 +101,8 @@ pub fn detect(
     let report = inventory::run(&inv, inventory::Limits::default(), env)?;
     let mut found = Found {
         harnesses: report.harnesses().into_iter().collect(),
+        gaps: report.gap_list(),
+        scanned: report.exit_code() == 0,
         ..Found::default()
     };
     for (kind, harness, path) in report.agent_entries() {

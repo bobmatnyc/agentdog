@@ -209,6 +209,19 @@ fn config_keys(path: &Path) -> Result<Vec<String>, String> {
 }
 
 impl Report {
+    /// #38: 0, or 1 when no launcher or package root could be scanned, as `inventory`.
+    pub fn exit_code(&self) -> u8 {
+        u8::from(!self.found.scanned)
+    }
+
+    fn coverage(&self) -> &'static str {
+        if self.found.gaps.is_empty() && self.found.scanned {
+            "ok"
+        } else {
+            "degraded"
+        }
+    }
+
     fn state(&self) -> &'static str {
         match (self.found.claude.is_empty(), self.found.codex.is_empty()) {
             (true, true) => "neither",
@@ -277,6 +290,11 @@ impl Report {
             "version": env!("CARGO_PKG_VERSION"),
             "build_sha": option_env!("AGENTDOG_GIT_COMMIT"),
             "state": self.state(),
+            // #38: a degraded scan may have missed a client; never a clean negative.
+            "coverage": self.coverage(),
+            "gaps": self.found.gaps.iter()
+                .map(|(p, r)| json!({"path": self.show(p), "reason": r}))
+                .collect::<Vec<_>>(),
             "clients": {
                 "claude_code": self.client(true, &self.found.claude),
                 "codex": self.client(false, &self.found.codex),
@@ -305,6 +323,10 @@ impl Report {
     pub fn to_text(&self) -> String {
         let mut s = String::from("agentdog first-run\n");
         let _ = writeln!(s, "state: {}", self.state());
+        let _ = writeln!(s, "coverage: {}", self.coverage());
+        for (p, r) in &self.found.gaps {
+            let _ = writeln!(s, "  GAP {r} {}", printable(&self.show(p)));
+        }
         for (name, claude, signals) in [
             ("Claude Code", true, &self.found.claude),
             ("Codex", false, &self.found.codex),

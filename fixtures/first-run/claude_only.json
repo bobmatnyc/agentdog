@@ -35,6 +35,7 @@
     }
   },
   "consent": "non_interactive_default",
+  "coverage": "ok",
   "estimate": {
     "calls": 1,
     "input_tokens": "@N@",
@@ -54,6 +55,7 @@
     "output_tokens": 600,
     "price": null
   },
+  "gaps": [],
   "monitoring": {
     "commands": [
       "agentdog health",
