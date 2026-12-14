@@ -97,6 +97,7 @@ impl Tmp {
             "agentdog.toml",
             &format!(
                 "[account]\ngcp_project = \"{PROJECT}\"\ngcp_project_label = \"personal\"\n\
+                 gcloud_config = \"ro-billing\"\n\
                  curl_path = \"{d}/curl\"\nbq_path = \"{d}/bq\"\n{extra}"
             ),
         )
@@ -193,11 +194,25 @@ fn bedrock_ok_reports_usage_and_cost() {
     assert_eq!(m[1]["output_tokens"]["status"], "ok");
     assert_eq!(v["cost"]["amount"], 1.5);
     assert_eq!(v["cost"]["currency"], "USD");
+    assert_eq!(v["cost"]["basis"], "before_credits");
     assert_eq!(v["cost"]["services"], serde_json::json!(["Amazon Bedrock"]));
     let aws = t.0.join("aws");
     assert_eq!(v["transports"][0]["path"], aws.to_str().unwrap());
     assert_eq!(v["transports"][0]["version"], "aws-cli/2.0.0-fake");
     let ce_call = &t.calls("aws")[2];
+    assert!(
+        ce_call.windows(2).any(|w| w
+            == [
+                "--filter",
+                r#"{"Dimensions":{"Key":"RECORD_TYPE","Values":["Usage"]}}"#
+            ]),
+        "{ce_call:?}"
+    );
+    let (_, text, _) = account(
+        &["bedrock", "--aws-profile", "billing-ro", "--text"],
+        &[("PATH", &t.path())],
+    );
+    assert!(text.contains("cost       1.5 USD before credits"), "{text}");
     assert!(
         ce_call.windows(2).any(|w| w == ["--region", "us-east-1"]),
         "{ce_call:?}"
@@ -269,6 +284,88 @@ fn no_identity_is_credential_missing_without_spawning() {
     }
 }
 
+/// #26: a project alone does not pick the Google identity, so nothing runs.
+#[test]
+fn vertex_project_without_gcloud_identity_spawns_nothing() {
+    let t = Tmp::new("nogid");
+    t.fakes();
+    let d = t.0.display();
+    // A gcloud that would answer as some signed-in account if it were run.
+    t.write("inv.json", "{}");
+    t.write("tok.json", "{}");
+    let cfg = t.write(
+        "agentdog.toml",
+        &format!("[account]\ngcp_project = \"{PROJECT}\"\ncurl_path = \"{d}/curl\"\n"),
+    );
+    let path = t.path();
+    let dir = d.to_string();
+    let shell = [
+        ("PATH", path.as_str()),
+        ("CLOUDSDK_ACTIVE_CONFIG_NAME", "signed-in"),
+        ("CLOUDSDK_CORE_ACCOUNT", "someone@example.com"),
+        ("CLOUDSDK_CONFIG", dir.as_str()),
+    ];
+    // Every variant names the fake curl, so a regression of the gate stays offline.
+    let tools = t.write(
+        "tools.toml",
+        &format!("[account]\ncurl_path = \"{d}/curl\"\nbq_path = \"{d}/bq\"\n"),
+    );
+    for args in [
+        vec![
+            "vertex",
+            "--gcp-project",
+            PROJECT,
+            "--config",
+            tools.to_str().unwrap(),
+        ],
+        vec!["vertex", "--config", cfg.to_str().unwrap()],
+    ] {
+        let (code, out, _) = account(&args, &shell);
+        assert_eq!(code, 0);
+        let v = json(&out);
+        assert_eq!(v["status"], "credential_missing", "{v}");
+        assert!(
+            v["usage"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("--gcloud-config"),
+            "{v}"
+        );
+        assert!(!out.contains("someone@") && !out.contains("signed-in"));
+    }
+    for tool in ["gcloud", "bq", "curl"] {
+        assert!(t.calls(tool).is_empty(), "{tool} was spawned");
+    }
+    // Naming an account by flag is enough; it is bound on argv and in the env.
+    let (_, out, _) = account(
+        &[
+            "vertex",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--gcloud-account",
+            "reader@example.com",
+        ],
+        &shell,
+    );
+    assert_eq!(json(&out)["usage"]["status"], "no_data", "{out}");
+    assert!(!out.contains("reader@example.com"), "{out}");
+    let call = &t.calls("gcloud")[0];
+    assert!(
+        call.windows(2)
+            .any(|w| w == ["--account", "reader@example.com"]),
+        "{call:?}"
+    );
+    let genv = t.read("env.gcloud");
+    assert!(
+        genv.contains("CLOUDSDK_CORE_ACCOUNT=reader@example.com\n"),
+        "{genv}"
+    );
+    assert!(
+        !genv.contains("signed-in") && !genv.contains("CLOUDSDK_CONFIG="),
+        "{genv}"
+    );
+}
+
 #[test]
 fn missing_cli_is_transport_unavailable() {
     let t = Tmp::new("nocli");
@@ -278,7 +375,10 @@ fn missing_cli_is_transport_unavailable() {
     assert_eq!(v["usage"]["status"], "transport_unavailable", "{v}");
     assert_eq!(v["cost"]["status"], "transport_unavailable");
     assert_eq!(v["cost"]["amount"], Value::Null);
-    let (_, out, _) = account(&["vertex", "--gcp-project", PROJECT], &[("PATH", &path)]);
+    let (_, out, _) = account(
+        &["vertex", "--gcp-project", PROJECT, "--gcloud-config", "ro"],
+        &[("PATH", &path)],
+    );
     assert_eq!(json(&out)["usage"]["status"], "transport_unavailable");
 }
 
@@ -290,12 +390,20 @@ fn inherited_aws_profile_is_ignored() {
     t.write("ce.json", &ce(""));
     let key = ["AK", "IA", "Z7Q2M4N6P8R0T1V3"].concat();
     let path = t.path();
+    let shadow = t.write("shadow-config", "[default]\n");
+    let shadow = shadow.to_str().unwrap();
+    // #26: every inherited AWS credential or profile override is set in the parent.
     let (_, out, _) = account(
         &["bedrock", "--aws-profile", "named-ro"],
         &[
             ("PATH", &path),
             ("AWS_PROFILE", "shell-default"),
+            ("AWS_DEFAULT_PROFILE", "shell-default"),
             ("AWS_ACCESS_KEY_ID", &key),
+            ("AWS_SECRET_ACCESS_KEY", "plainwordsecretvalue"),
+            ("AWS_SESSION_TOKEN", "plainwordsessionvalue"),
+            ("AWS_CONFIG_FILE", shadow),
+            ("AWS_SHARED_CREDENTIALS_FILE", shadow),
             ("AWS_REGION", "eu-west-1"),
         ],
     );
@@ -309,28 +417,54 @@ fn inherited_aws_profile_is_ignored() {
         );
     }
     let env = t.read("env.aws");
-    for banned in ["AWS_PROFILE=", "AWS_ACCESS_KEY_ID=", "AWS_REGION="] {
-        assert!(
-            !env.lines().any(|l| l.starts_with(banned)),
-            "{banned} passed: {env}"
-        );
-    }
-    assert!(env.lines().any(|l| l == "AWS_PAGER="), "{env}");
+    // The only AWS_ variable a child sees is the pager setting agentdog adds.
+    let aws_vars: Vec<&str> = env.lines().filter(|l| l.starts_with("AWS_")).collect();
+    assert_eq!(aws_vars, vec!["AWS_PAGER="; calls.len()], "{env}");
+    assert!(!env.contains(&key) && !env.contains("plainword") && !env.contains(shadow));
     // Vertex: the shell's project is ignored; the named one goes on argv.
     t.write("inv.json", "{}");
     t.write("tok.json", "{}");
     let cfg = t.vertex_config("");
     let (_, out, _) = account(
         &["vertex", "--config", cfg.to_str().unwrap()],
-        &[("PATH", &path), ("CLOUDSDK_CORE_PROJECT", "shell-project")],
+        &[
+            ("PATH", &path),
+            ("CLOUDSDK_CORE_PROJECT", "shell-project"),
+            ("CLOUDSDK_ACTIVE_CONFIG_NAME", "shell-config"),
+            ("CLOUDSDK_CORE_ACCOUNT", "shell@example.com"),
+        ],
     );
-    assert_eq!(json(&out)["usage"]["status"], "no_data", "{out}");
+    let v = json(&out);
+    assert_eq!(v["usage"]["status"], "no_data", "{out}");
+    assert_eq!(
+        v["identity"]["label"],
+        "personal via gcloud configuration ro-billing"
+    );
+    let call = &t.calls("gcloud")[0];
     assert!(
-        t.calls("gcloud")[0]
-            .windows(2)
-            .any(|w| w == ["--project", PROJECT])
+        call.windows(2).any(|w| w == ["--project", PROJECT]),
+        "{call:?}"
     );
-    assert!(!t.read("env.gcloud").contains("CLOUDSDK_CORE_PROJECT="));
+    assert!(
+        call.windows(2)
+            .any(|w| w == ["--configuration", "ro-billing"]),
+        "{call:?}"
+    );
+    let genv = t.read("env.gcloud");
+    let cloudsdk: Vec<&str> = genv
+        .lines()
+        .filter(|l| l.starts_with("CLOUDSDK_"))
+        .collect();
+    let mut cloudsdk = cloudsdk;
+    cloudsdk.sort();
+    assert_eq!(
+        cloudsdk,
+        [
+            "CLOUDSDK_ACTIVE_CONFIG_NAME=ro-billing",
+            "CLOUDSDK_CORE_DISABLE_PROMPTS=1"
+        ],
+        "{genv}"
+    );
     assert!(
         t.read("stdin.curl")
             .contains(&format!("/v3/projects/{PROJECT}/timeSeries?"))
@@ -399,7 +533,10 @@ fn account_and_project_ids_are_redacted() {
     );
     let v = json(&out);
     assert_eq!(v["usage"]["status"], "access_denied", "{v}");
-    assert_eq!(v["identity"]["label"], "personal");
+    assert_eq!(
+        v["identity"]["label"],
+        "personal via gcloud configuration ro-billing"
+    );
     assert!(
         !out.contains(PROJECT) && out.contains("[REDACTED:project]"),
         "{out}"
@@ -438,6 +575,7 @@ fn vertex_reads_usage_and_cost_only_from_named_view() {
     assert_eq!(v["cost"]["status"], "no_data", "{v}");
     assert_eq!(v["cost"]["amount"], Value::Null);
     assert_eq!(v["cost"]["source"], "none");
+    assert_eq!(v["cost"]["basis"], Value::Null);
     assert!(t.calls("bq").is_empty(), "bq ran without a view");
     t.write(
         "bq.json",
@@ -454,6 +592,14 @@ fn vertex_reads_usage_and_cost_only_from_named_view() {
     assert_eq!(v["cost"]["status"], "ok", "{v}");
     assert_eq!(v["cost"]["amount"], 2.25);
     assert_eq!(v["cost"]["source"], "bigquery_billing_export");
+    assert_eq!(v["cost"]["basis"], "before_credits");
+    // #26: bq gets the same named gcloud identity through the cleared environment.
+    let benv = t.read("env.bq");
+    assert!(
+        benv.contains("CLOUDSDK_ACTIVE_CONFIG_NAME=ro-billing\n"),
+        "{benv}"
+    );
+    assert!(t.calls("bq")[0].contains(&format!("--project_id={PROJECT}")));
     assert!(!out.contains(PROJECT), "{out}");
 }
 
