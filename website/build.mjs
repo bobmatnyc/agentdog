@@ -1,0 +1,4 @@
+import {mkdir,writeFile,copyFile} from 'node:fs/promises';
+await mkdir('dist',{recursive:true});
+await writeFile('dist/index.html', `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agentdog · Personal laptop monitor</title><link rel="stylesheet" href="/style.css"></head><body><header><a href="/">◈ Agentdog</a><a href="https://github.com/bobmatnyc/agentdog">GitHub ↗</a></header><main><section class="hero"><p class="kicker">PERSONAL LAPTOP MONITOR</p><h1>AI Hacking Threats Are Real.  Who Is Watching Your Back?</h1><p>Inspect host health, inventory installed agent skills, and investigate incidents on your Mac or Linux laptop.</p><a class="button" href="https://github.com/bobmatnyc/agentdog#build-from-source">Build from source ↗</a></section></main></body></html>`);
+await copyFile('style.css','dist/style.css');

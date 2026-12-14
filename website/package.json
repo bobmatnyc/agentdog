@@ -1,0 +1,14 @@
+{
+  "name": "agentdog-website",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node --test test.mjs",
+    "build": "node build.mjs"
+  },
+  "type": "module",
+  "dependencies": {
+    "github-slugger": "2.0.0",
+    "markdown-it": "14.3.3"
+  },
+  "private": true
+}

@@ -1,0 +1,6 @@
+[
+  ["requirements", "Product requirements", "docs/PRD.md"],
+  ["inventory", "Skills and CLI inventory", "docs/agent/inventory.md"],
+  ["explain", "Incident explanations", "docs/agent/explain-config.md"],
+  ["prompt", "Explanation prompt specification", "docs/agent/explain.md"]
+]
