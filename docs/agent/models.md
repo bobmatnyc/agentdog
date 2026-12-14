@@ -65,7 +65,6 @@ A cache token field is `null` when no request in the row reported it.
 ```json
 {
   "schema": "agentdog.models/v1",
-  "collected_at": "2026-12-14T21:00:00Z",
   "sources": [
     {"source": "claude-code", "status": "read", "files": 1, "malformed_lines": 1, "oversize_lines": 0, "unreadable_files": 0, "truncated": false},
     {"source": "ollama", "status": "absent", "endpoint": "127.0.0.1:11434"},
@@ -82,9 +81,13 @@ A cache token field is `null` when no request in the row reported it.
 }
 ```
 
+The report carries no collection time, so that two runs over unchanged input are byte-identical.
+
 Source `status` values: `read` or `absent` for `claude-code` (and `unreadable` when the directory cannot be listed); `running`, `absent`, `unresponsive` or `unrecognized` for a runtime; `discovered` for a client. A runtime model row has `state` `loaded` or `installed`.
 
 `truncated` is `true` when the scan stopped at its limit of 200,000 files; the counts are then a lower bound and every row's `counts` is `partial`.
+
+A full read costs time in proportion to the logs: on a host with 28 GB of transcripts in 39,547 files it took 74 s wall time, 32 s CPU, and 55 MB peak resident memory.
 
 ## Privacy
 

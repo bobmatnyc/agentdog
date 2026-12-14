@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(props_model(b"{}"), None);
     }
 
-    /// Port 1 on loopback has nothing listening on a test host: absent, not an error.
+    /// A just-released ephemeral loopback port has nothing listening: absent, not an error.
     #[test]
     fn nothing_listening_is_absent() {
         let port = {
