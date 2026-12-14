@@ -1,6 +1,6 @@
 # `agentdog inventory`
 
-Lists installed agent skills, global npm packages and agent CLI launchers. Raises a finding for a package whose exact version matches a malicious-release advisory, and for a skill that is new or changed since the recorded baseline. Issue #12.
+Lists installed agent skills, global npm packages and agent CLI launchers. Raises a finding for a package whose exact version matches a malicious-release advisory, and for a skill that is new or changed since the recorded baseline.
 
 ## Usage
 
@@ -9,9 +9,9 @@ agentdog inventory [--json | --text]
 agentdog inventory --skill-root DIR --npm-root DIR --bin-root DIR --allow-root DIR --deny-root DIR --state-dir DIR
 ```
 
-With no root option, the default root table in `src/inventory/roots.rs` is used: per-user skill directories, global `node_modules` directories, bin directories, extra allowed link destinations and the credential deny list. Any scan or allow root option replaces the default scan and allow rows, so a test never reads the home directory. Explicit roots are exclusive: there is no merge with the defaults, and `--allow-root` alone scans nothing (exit 1). The deny rows always apply, also inside an allow root.
+With no root option, the default root table in `src/inventory/roots.rs` is used: per-user skill directories, global `node_modules` directories, bin directories, extra allowed link destinations and the credential deny list. Supplying a scan or allow root replaces the default scan and allow roots. Explicit roots are exclusive: there is no merge with the defaults, and `--allow-root` alone scans nothing (exit 1). The deny rows always apply, also inside an allow root.
 
-Exit codes: 0 when at least one root was scanned, including with gaps or findings; 1 when no root could be scanned; 2 for a usage error, or when `HOME` is unset or not absolute (`unset_env`). The deny rows hang off `HOME`, so the scan refuses to run without it, with explicit roots too, and prints the reason on stderr.
+Exit codes: 0 when at least one root was scanned, including with gaps or findings; 1 when no root could be scanned; 2 for a usage error, or when `HOME` is unset or not absolute (`unset_env`). Agentdog uses `HOME` to locate sensitive directories, including when you specify scan roots. It prints the reason on stderr if it cannot start.
 
 ## What it reads
 

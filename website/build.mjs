@@ -31,15 +31,15 @@ function render(source, file) {
     }
     return self.renderToken(tokens,i,opts);
   };
-  return md.render(source);
+  return md.render(source.replace(/^<!-- incident -->$/m, ''));
 }
 const docIndex = pages.map(([slug,title]) => '<li><a href="/docs/' + slug + '/">' + esc(title) + '</a></li>').join('');
 await page('', 'Personal laptop monitor', `<section class="hero grid"><div><p class="kicker">PERSONAL LAPTOP MONITOR</p><h1>${tagline}</h1><p>See what’s running on your laptop, which agent tools are installed, and what the evidence says when a job fails.</p><a class="button" href="/docs/">Read the docs →</a> <a class="secondary" href="${repo}#build-from-source">Build from source ↗</a></div><aside class="incident"><div class="kicker">SYNTHETIC INCIDENT</div><h2>A build ran out of memory.</h2><div class="meter"><span></span></div><p><strong>8 GiB</strong> build memory limit</p><p><strong>41 GiB</strong> still available on the host</p><hr><p>The kernel stopped a compiler process inside the build’s memory group.</p><a href="${repo}/blob/main/fixtures/incidents/build-oom.json">Inspect the evidence ↗</a></aside></section><section class="group"><h2>On your laptop</h2><div class="cards"><div><h3>Host health</h3><p>Read a snapshot of memory, disk, and resource pressure.</p></div><div><h3>Agent inventory</h3><p>Inspect installed skills and global agent CLIs from their manifests.</p></div><div><h3>Incident review</h3><p>Start with redacted evidence. Choose a model when you want an explanation.</p></div></div></section>`);
-await page('docs','Documentation', '<p class="kicker">DOCUMENTATION</p><h1>Operator guide</h1><p>Start with a local health check on macOS or Linux.</p><pre><code>cargo build --release --locked\n./target/release/agentdog health --text</code></pre><p><a href="' + repo + '#build-from-source">Build prerequisites ↗</a></p><ul class="directory">' + docIndex + '</ul>');
+await page('docs','Documentation', '<p class="kicker">DOCUMENTATION</p><h1>Operator guide</h1><p>Agentdog is a standalone personal laptop monitor for macOS and Linux. Build the CLI, then run a local health check.</p><pre><code>cargo build --release --locked\n./target/release/agentdog health --text</code></pre><p><a href="' + repo + '#build-from-source">Build prerequisites ↗</a></p><ul class="directory">' + docIndex + '</ul>');
 for (const [slug,title,file] of pages) {
   if (!/^[a-z0-9-]+$/.test(slug) || !file.startsWith('docs/') || file.includes('..') || !file.endsWith('.md')) throw new Error('Invalid public page: ' + file);
   const source = await readFile(path.join(repository,file),'utf8');
-  await page('docs/'+slug, title, '<article><a href="/docs/">← Documentation</a>' + render(source,file) + '<p><a href="' + repo + '/blob/main/' + file + '">View source ↗</a></p></article>');
+  await page('docs/'+slug, title, '<article><a href="/docs/">← Documentation</a>' + (slug === 'prompt' ? '<h1>' + esc(title) + '</h1>' : '') + render(source,file) + '<p><a href="' + repo + '/blob/main/' + file + '">View source ↗</a></p></article>');
 }
-await page('roadmap','Roadmap and builds','<p class="kicker">DEVELOPMENT</p><h1>Roadmap &amp; builds</h1><p>Follow the issues behind each milestone and download its preview build when available.</p><div id="roadmap">' + await roadmap() + '</div><script src="/roadmap-refresh.js" defer></script>');
+await page('roadmap','Roadmap and builds','<p class="kicker">ROADMAP</p><h1>Roadmap &amp; builds</h1><p>Explore upcoming capabilities and find macOS and Linux preview downloads.</p><div id="roadmap">' + await roadmap() + '</div><script src="/roadmap-refresh.js" defer></script>');
 await Promise.all(['style.css','roadmap-refresh.js'].map(file => cp(file,path.join(output,file))));

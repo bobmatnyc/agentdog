@@ -1,6 +1,6 @@
 # `agentdog explain`
 
-Explains one incident with an optional provider and always prints the incident's redacted evidence. Issue #3.
+Explains one incident with an optional provider and always prints the incident's redacted evidence.
 
 ```sh
 agentdog explain --incident FILE [--provider NAME] [--config FILE] [--json | --text]
@@ -19,7 +19,7 @@ Exit codes: 0 for a receipt, including a typed provider failure; 2 for a usage, 
 | `fireworks` | OpenAI-compatible chat completions, `https://api.fireworks.ai/inference/v1/chat/completions` | `accounts/fireworks/models/llama-v3p3-70b-instruct` | `api_key_env = "FIREWORKS_API_KEY"` |
 | `bedrock` | Bedrock Runtime Converse, `https://bedrock-runtime.<region>.amazonaws.com/model/<model>/converse`, bearer API key | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | `api_key_env = "AWS_BEARER_TOKEN_BEDROCK"` |
 | `claude-code` | `claude -p` with its own login | the CLI's default | none |
-| `codex` | not implemented: always `unavailable`, because Codex headless cannot remove its shell tool | – | – |
+| `codex` | returns `unavailable` because Codex headless retains its shell tool | – | – |
 
 The default model ids are starting points. Check them against the provider's current catalog and set `model` explicitly.
 
@@ -83,7 +83,7 @@ HTTP providers run the system `curl`. Agentdog looks for it at `/usr/bin/curl`, 
 
 `curl`'s command line holds only fixed flags: `--disable` (no `.curlrc`), `--config -`, `--silent --show-error`, `--globoff`, `--proto =https`, `--tlsv1.2`, `--max-time`, `--max-filesize` and `--write-out` for the status code. The URL, the `Authorization: Bearer` header and the JSON body are written to `curl`'s stdin as a curl config. `curl` runs with an empty environment. The credential is read only after `curl` is found, and never appears in argv, the config file, receipts or errors; provider error text is redacted and any copy of the key is removed.
 
-Bedrock is bearer-only in this cut: a Bedrock API key from `AWS_BEARER_TOKEN_BEDROCK` or a configured reference. The AWS credential chain the PRD names (named profiles, SSO, SigV4) is not supported yet. A config that sets `aws_profile` or `bedrock_auth = "sigv4"` gets status `unavailable` with the reason "AWS credential chain (profiles, SigV4) not supported", before any credential is read. Every Bedrock receipt carries `auth: "bedrock_api_key"` and that sentence under `limits`.
+Bedrock requires a bearer API key from `AWS_BEARER_TOKEN_BEDROCK` or a configured reference. Named AWS profiles, SSO and SigV4 are unsupported. A config that sets `aws_profile` or `bedrock_auth = "sigv4"` gets status `unavailable` with the reason "AWS credential chain (profiles, SigV4) not supported", before any credential is read. Every Bedrock receipt carries `auth: "bedrock_api_key"` and that sentence under `limits`.
 
 ## Claude Code
 
@@ -94,7 +94,7 @@ Admin-managed policy settings and the hooks of managed plugins still apply under
 1. Before `claude` starts, Agentdog checks the managed-policy paths with lstat and a bounded read. On macOS these are `/Library/Application Support/ClaudeCode/managed-settings.json`, `managed-mcp.json` and the `managed-settings.d/*.json` drop-ins in the same folder, `/Library/Managed Preferences/com.anthropic.claudecode.plist`, and `/Library/Managed Preferences/<user>/com.anthropic.claudecode.plist`. Plists are read through `/usr/bin/plutil -convert json`. On Linux these are `/etc/claude-code/managed-settings.json`, `managed-mcp.json` and `managed-settings.d/*.json`. A file that names `hooks`, `enabledPlugins`, `extraKnownMarketplaces`, `mcpServers` or `managedMcpServers` at any depth, or that cannot be read or parsed, gives status `unavailable` with the reason "managed policy may run hooks/plugins", and `claude` is not started. The receipt's `managed_policy` lists each path as `absent`, `present_clean` or `present_blocking`.
 2. While `claude` runs, each stdout line is checked. The first event must be `{"type":"system","subtype":"init"}` with empty `tools`, `mcp_servers` and `plugins` lists. A missing, unrecognised or non-empty init event, or any hook event, kills the process group and gives `unavailable`. A tool event (a `tool_use` content block start, a tool result, or any event type naming a tool) kills the group at once and gives `tool_activity`. Other events are discarded; only the final `result` event is kept. A result without `num_turns`, with more than one turn, or with a permission denial is `invalid_response` or `tool_activity`.
 
-The field names in step 2 are assumptions about Claude Code's stream-json output; an unknown shape fails closed. Organization settings delivered remotely are not visible to step 1; step 2 catches their hooks, plugins and MCP servers when the CLI reports them on the stream. The CLI sends the evidence to whichever backend its login uses.
+Agentdog stops Claude Code if it cannot verify the event format. Organization settings delivered remotely are not visible to step 1; step 2 catches their hooks, plugins and MCP servers when the CLI reports them on the stream. The CLI sends the evidence to whichever backend its login uses.
 
 ## Incident v1
 
@@ -103,7 +103,7 @@ The field names in step 2 are assumptions about Claude Code's stream-json output
  "evidence": [{"id": "ev1", "source": "statvfs:/", "excerpt": "2.1 GiB free"}]}
 ```
 
-`id`, `kind` and evidence ids use 1–64 of `[A-Za-z0-9._:-]`; 1–16 evidence entries with unique ids; excerpts up to 4096 bytes. Unknown fields are refused. Every `source` and `excerpt` passes the credential redactor before it reaches a prompt or receipt, and excerpts are cut to 1024 bytes. Fixtures: `fixtures/incidents/`.
+`id`, `kind` and evidence ids use 1–64 of `[A-Za-z0-9._:-]`; 1–16 evidence entries with unique ids; excerpts up to 4096 bytes. Unknown fields are refused. Every `source` and `excerpt` passes the credential redactor before it reaches a prompt or receipt, and excerpts are cut to 1024 bytes. Sample incidents are available in [fixtures/incidents](../../fixtures/incidents/).
 
 ## Explanation v1 and the receipt
 

@@ -23,12 +23,12 @@ export async function roadmap() {
     const closed = members.filter(i => i.state === 'closed').length;
     return '<section class="group"><h2>' + (milestone ? '<a href="' + repo + '/milestone/' + milestone.number + '">' + esc(title) + '</a>' : esc(title)) + '</h2>' +
       (milestone ? '<p>' + esc(milestone.state) + ' · ' + closed + ' of ' + members.length + ' issues closed</p>' : '') +
-      '<ul>' + members.map(i => '<li><a href="' + repo + '/issues/' + i.number + '"><small>#' + i.number + '</small> ' + esc(i.title) + '</a><small>' + esc(i.state) + '</small></li>').join('') + '</ul></section>';
+      '<ul>' + members.map(i => '<li><a href="' + repo + '/issues/' + i.number + '"><small>#' + i.number + '</small> ' + esc(i.title.replace(/^(feat|docs|research|fix):\s*/i, '').replace(/\s*\(phase [a-d](?:, after #\d+)?\)$/i, '')) + '</a><small>' + esc(i.state) + '</small></li>').join('') + '</ul></section>';
   }
   return milestones.sort((a,b) => a.number-b.number).map(m => group(m.title, issues.filter(i => i.milestone?.number === m.number), m)).join('') +
     group('Issues without a milestone', issues.filter(i => !i.milestone)) +
     '<section id="builds" class="group"><h2>Milestone builds</h2>' +
     (releases.some(r => !r.draft && r.tag_name.startsWith('milestone-')) ?
       '<ul>' + releases.filter(r => !r.draft && r.tag_name.startsWith('milestone-')).map(r => '<li><a href="' + repo + '/releases/tag/' + encodeURIComponent(r.tag_name) + '">' + esc(r.name || r.tag_name) + '</a></li>').join('') + '</ul>' :
-      '<p>No milestone build has been published yet. Closing a milestone starts the macOS and Linux build checks.</p>') + '</section>';
+      '<p>Preview downloads for macOS and Linux will appear here when available.</p>') + '</section>';
 }
