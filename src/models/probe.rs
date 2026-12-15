@@ -273,13 +273,25 @@ mod tests {
         assert_eq!(props_model(b"{}"), None);
     }
 
-    /// A just-released ephemeral loopback port has nothing listening: absent, not an error.
+    /// A loopback port held by the client end of an open connection, with no listener.
+    /// The kernel assigns the port to no other socket while the returned sockets live,
+    /// and a new connect to it gets an RST on Linux and macOS alike.
+    // #55: a dropped listener's port is not reliably free. A child that another test
+    // spawns at that moment holds a copy of the listener until its exec, so the probe
+    // connects, then reads the RST of that close. A bound socket that never listens
+    // refuses on Linux but times out on macOS, so the port comes from a client socket.
+    fn unlistened_port() -> (std::net::TcpListener, std::net::TcpStream, u16) {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let port = client.local_addr().unwrap().port();
+        assert_ne!(port, server.local_addr().unwrap().port());
+        (server, client, port)
+    }
+
+    /// A reserved loopback port with nothing listening: absent, not an error.
     #[test]
     fn nothing_listening_is_absent() {
-        let port = {
-            let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let (_server, _client, port) = unlistened_port();
         assert_eq!(ollama(port).status, "absent");
         assert_eq!(llama_server(port).status, "absent");
     }
