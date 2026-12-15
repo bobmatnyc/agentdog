@@ -5,6 +5,19 @@ export const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;'
 // Thrown when GitHub cannot answer right now (rate limit, outage, network); any other failure is a bug and stays fatal.
 export class GithubUnavailable extends Error {}
 
+// A 403 is a rate limit only with evidence; a token without access also gets 403 and must fail the build.
+async function rateLimitEvidence(response) {
+  const found = [];
+  const remaining = response.headers?.get('x-ratelimit-remaining');
+  if (remaining === '0') found.push('remaining=0');
+  const retry = response.headers?.get('retry-after');
+  if (retry) found.push('retry-after=' + retry);
+  try {
+    if (/rate limit/i.test(await response.text())) found.push('message=rate limit');
+  } catch {}
+  return found.join(', ');
+}
+
 async function collect(resource) {
   const rows = [];
   for (let page = 1; ; page++) {
@@ -17,7 +30,12 @@ async function collect(resource) {
     } catch (error) {
       throw new GithubUnavailable('GitHub ' + resource + ' network error: ' + (error?.name || 'Error'));
     }
-    if (response.status === 403 || response.status === 429 || response.status >= 500) throw new GithubUnavailable('GitHub ' + resource + ' returned ' + response.status);
+    if (response.status === 429 || response.status >= 500) throw new GithubUnavailable('GitHub ' + resource + ' returned ' + response.status);
+    if (response.status === 403) {
+      const evidence = await rateLimitEvidence(response);
+      if (!evidence) throw new Error('GitHub ' + resource + ' returned 403, which is not a rate limit (check token access, e.g. SSO authorisation)');
+      throw new GithubUnavailable('GitHub ' + resource + ' returned 403 (rate limited: ' + evidence + ')');
+    }
     if (!response.ok) throw new Error('GitHub ' + resource + ' returned ' + response.status);
     const batch = await response.json();
     rows.push(...batch);
