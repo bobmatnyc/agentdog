@@ -213,6 +213,12 @@ impl Tmp {
 
     /// As `run_tty`; with `stderr_tty` false, stderr is a pipe instead.
     fn run_pty(&self, args: &[&str], input: &[u8], stderr_tty: bool) -> (i32, String, String) {
+        self.dialog(args, &[Step::now(input)], stderr_tty)
+    }
+
+    /// #38: a terminal session where each step waits for its condition, runs its hook,
+    /// then types its input. Returns as `run_tty`.
+    fn dialog(&self, args: &[&str], steps: &[Step], stderr_tty: bool) -> (i32, String, String) {
         let (master, slave) = pty();
         let mut cmd = self.command(args);
         let stderr = if stderr_tty {
@@ -227,28 +233,94 @@ impl Tmp {
         // Close the parent's slave copies so the terminal hangs up when the child exits.
         drop(cmd);
         let mut w = master.try_clone().unwrap();
-        w.write_all(input).unwrap();
         let mut r = master;
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             while let Ok(n) = r.read(&mut chunk) {
-                if n == 0 {
+                if n == 0 || tx.send(chunk[..n].to_vec()).is_err() {
                     break;
                 }
-                buf.extend_from_slice(&chunk[..n]);
             }
-            buf
         });
+        let mut tty = Vec::new();
+        for step in steps {
+            let start = std::time::Instant::now();
+            loop {
+                while let Ok(c) = rx.try_recv() {
+                    tty.extend_from_slice(&c);
+                }
+                let ready = match step.wait {
+                    Wait::Now => true,
+                    Wait::Prompts(n) => String::from_utf8_lossy(&tty).matches("[y/N]").count() >= n,
+                    Wait::File(p) => p.exists(),
+                };
+                if ready {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(30),
+                    "dialog step never became ready: {}",
+                    String::from_utf8_lossy(&tty)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if let Some(hook) = step.before {
+                hook();
+            }
+            w.write_all(step.input).unwrap();
+        }
         let out = child.wait_with_output().unwrap();
         drop(w);
-        let tty = reader.join().unwrap();
+        reader.join().unwrap();
+        while let Ok(c) = rx.try_recv() {
+            tty.extend_from_slice(&c);
+        }
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&tty).replace("\r\n", "\n"),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     }
+}
+
+/// What a dialog step waits for before it types.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "hosted-explain"), allow(dead_code))]
+enum Wait<'a> {
+    Now,
+    /// At least this many `[y/N]` prompts were shown.
+    Prompts(usize),
+    /// The file exists.
+    File(&'a Path),
+}
+
+/// One dialog step: wait, run the hook, type the input.
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    wait: Wait<'a>,
+    before: Option<&'a dyn Fn()>,
+    input: &'a [u8],
+}
+
+impl<'a> Step<'a> {
+    fn now(input: &'a [u8]) -> Step<'a> {
+        Step::on(Wait::Now, input)
+    }
+
+    fn on(wait: Wait<'a>, input: &'a [u8]) -> Step<'a> {
+        Step {
+            wait,
+            before: None,
+            input,
+        }
+    }
+}
+
+/// #38: answer `y` to the consent prompt, then `second` once the write prompt shows.
+#[cfg(feature = "hosted-explain")]
+fn yes_then<'a>(second: &'a [u8]) -> [Step<'a>; 2] {
+    [Step::now(b"y\n"), Step::on(Wait::Prompts(2), second)]
 }
 
 impl Drop for Tmp {
@@ -850,14 +922,16 @@ fn second_confirmation_alone_writes_config() {
         "--config",
         cfg_s,
     ];
+    // #38: each answer is typed after the write prompt shows; earlier input is discarded.
     for (input, confirmation) in [
-        (&b"y\nn\n"[..], "declined"),
-        (b"y\n\x04", "declined"),
-        (b"y\n\n", "declined"),
+        (&b"n\n"[..], "declined"),
+        (b"\x04", "declined"),
+        (b"\n", "declined"),
     ] {
         t.write("cfg.toml", &original);
         let before = t.tree_outside_rec();
-        let (code, tty, _) = t.run_tty(&["--json", "--config", cfg_s], input);
+        let args = ["--json", "--config", cfg_s];
+        let (code, tty, _) = t.dialog(&args, &yes_then(input), true);
         assert_eq!(code, 0);
         let a = &json_in(&tty)["assist"];
         assert_eq!(a["confirmation"], confirmation, "{input:?}: {a}");
@@ -877,7 +951,8 @@ fn second_confirmation_alone_writes_config() {
     assert_eq!(t.setup_calls(), calls + 1);
     assert_eq!(t.tree_outside_rec(), before, "no TTY: a file changed");
     // A second `y` writes the merged config with mode 0600.
-    let (code, tty, _) = t.run_tty(&["--json", "--config", cfg_s], b"y\ny\n");
+    let args = ["--json", "--config", cfg_s];
+    let (code, tty, _) = t.dialog(&args, &yes_then(b"y\n"), true);
     assert_eq!(code, 0);
     let a = &json_in(&tty)["assist"];
     assert_eq!(a["confirmation"], "accepted", "{a}");
@@ -1019,5 +1094,43 @@ fn local_build_makes_no_call() {
         t.calls().is_empty(),
         "the local build ran claude: {:?}",
         t.calls()
+    );
+}
+
+/// #38: input typed while the call runs, such as a doubled `y`, is discarded before the
+/// write prompt shows, so it cannot answer it. End of input then answers: nothing written.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn typeahead_does_not_answer_the_second_prompt() {
+    let t = Tmp::new("assist-typeahead");
+    t.claude();
+    t.dir("rec");
+    t.write("rec/response", &setup_stream(GOOD_PROPOSAL));
+    let slow = format!("/bin/sleep 1; /bin/cat '{}'", t.p("rec/response").display());
+    t.recording_claude_with("path/claude", &slow);
+    t.write("cfg.toml", "provider = \"off\"\n");
+    let cfg = t.p("cfg.toml");
+    let argv = t.p("rec/argv");
+    let before = t.tree_outside_rec();
+    let steps = [
+        Step::now(b"y\n"),
+        // The fake saved its argv and now sleeps: the call is running.
+        Step::on(Wait::File(&argv), b"y\ny\n"),
+        Step::on(Wait::Prompts(2), b"\x04"),
+    ];
+    let (code, tty, _) = t.dialog(&["--json", "--config", cfg.to_str().unwrap()], &steps, true);
+    assert_eq!(code, 0);
+    let a = &json_in(&tty)["assist"];
+    assert_eq!(a["status"], "ok", "{a}");
+    assert_eq!(
+        (&a["confirmation"], &a["config_written"]),
+        (&"declined".into(), &false.into()),
+        "{a}"
+    );
+    assert_eq!(t.setup_calls(), 1);
+    assert_eq!(
+        t.tree_outside_rec(),
+        before,
+        "the type-ahead wrote the config"
     );
 }

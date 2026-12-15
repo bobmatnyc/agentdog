@@ -219,6 +219,19 @@ fn write_config(path: &Path, expected: &str, text: &str) -> Result<(), (WriteErr
     })
 }
 
+/// Discards terminal input queued on stdin but not yet read.
+///
+/// Why: #38. The second confirmation must be answered after it is shown. In canonical
+/// mode a read returns at most one line, so the consent read left any later line in
+/// the terminal's queue, not in the reader's buffer, and `tcflush` drops it.
+/// Test: `typeahead_does_not_answer_the_second_prompt` (tests/first_run.rs).
+fn discard_typeahead() {
+    // SAFETY: tcflush only discards the input queue of fd 0; it touches no memory.
+    unsafe {
+        libc::tcflush(0, libc::TCIFLUSH);
+    }
+}
+
 impl Report {
     /// #38 (d): the accept path. Does nothing unless consent is `accepted`.
     ///
@@ -357,6 +370,9 @@ impl Report {
             "Write {} (mode 0600, replacing the file)? y = write, n or Enter = write nothing [y/N] ",
             printable(&shown)
         );
+        // #38: input typed during the call (a doubled `y`) must not answer a question the
+        // user has not seen yet. Only this path is interactive, so fd 0 is a terminal.
+        discard_typeahead();
         // A confirmation typed after a prompt that was not fully shown is no confirmation.
         let asked = prompt
             .write_all(say.as_bytes())
