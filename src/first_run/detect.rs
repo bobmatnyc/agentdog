@@ -6,7 +6,9 @@
 //! inventory scan (stat and hash only), session directories from `models::session_dirs`
 //! (listing only), and an `lstat` of each config directory (existence only, nothing
 //! inside opened).
-//! Test: `config_dirs_follow_env_and_dedupe`, and the state goldens in `tests/first_run.rs`.
+//! Test: `config_dirs_follow_env_and_dedupe`, `default_roots_find_launchers_linked_into_allow_roots`,
+//! `default_roots_still_refuse_a_target_outside_every_root`, and the state goldens in
+//! `tests/first_run.rs`.
 // #38: docs/agent/first-run.md section 1.
 
 use std::ffi::OsString;
