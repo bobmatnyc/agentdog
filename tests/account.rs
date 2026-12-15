@@ -856,11 +856,13 @@ fn vertex_skips_billing_when_identity_unconfirmed() {
         assert_eq!(v["cost"]["amount"], Value::Null);
     }
     // gcloud missing: transport_unavailable, and bq still does not run.
+    // #28: PATH is the fakes dir only; ubuntu runners ship a real gcloud in /usr/bin.
     std::fs::remove_file(t.0.join("gcloud")).unwrap();
     let cfg = t.vertex_config(&view);
+    let fakes_only = t.0.display().to_string();
     let (_, out, _) = account(
         &["vertex", "--config", cfg.to_str().unwrap()],
-        &[("PATH", &path)],
+        &[("PATH", &fakes_only)],
     );
     assert_eq!(
         json(&out)["cost"]["status"],
