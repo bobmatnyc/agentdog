@@ -152,4 +152,4 @@ The receipt never shows the home directory or the user name in a host path. Agen
 - `transport.version` and `error.detail`: each space-separated word that names the user is replaced the same way, and a managed-policy refusal names a per-user file as `[path withheld]`. If the text still names the user, for example a home directory with a space in it, the whole value is `[path withheld]`.
 - When neither the home directory nor a user name is known, every path in these fields is `[path withheld]`.
 
-The text receipt's `policy` and `transport` lines use the same values. `evidence` and `explanation` are not changed: evidence is the incident's own text, redacted for credentials, and the explanation may cite only that evidence.
+The text receipt's `policy` and `transport` lines use the same values. `evidence` and `explanation` are not changed: evidence is the incident's own text, redacted for credentials, and the explanation is the model's answer about that evidence.
