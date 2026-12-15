@@ -35,9 +35,18 @@ pub(crate) use child::{ChildError, run as run_bounded};
 pub use config::Provider;
 // #38: `first-run` names the keys a config sets in its payload.
 pub(crate) use config::keys_set;
+// #38: first-run validates a setup proposal with the config parser and makes its one
+// setup call through the `claude -p` adapter.
+#[cfg(feature = "hosted-explain")]
+pub(crate) use claude::{Outcome as SetupOutcome, Usage};
+#[cfg(feature = "hosted-explain")]
+pub(crate) use config::parse as parse_config;
 // #26: the account cloud readers reuse the config value parser.
 #[cfg(feature = "cloud-account")]
-pub(crate) use config::{Val, abs_path, parse_value, string, strip_comment};
+pub(crate) use config::{Val, abs_path, parse_value, string};
+// #38: first-run reads the current value of a key it proposes to change.
+#[cfg(any(feature = "cloud-account", feature = "hosted-explain"))]
+pub(crate) use config::strip_comment;
 #[cfg(feature = "cloud-account")]
 pub(crate) use http::{SYSTEM_CURL, discover_curl};
 use incident::Explanation;
@@ -189,14 +198,15 @@ pub struct Transport {
     pub version: String,
 }
 
-/// What a provider adapter returns.
+/// What a provider adapter returns. `T` is the checked answer: an explanation, or
+/// (#38) a first-run setup proposal.
 #[derive(Debug)]
-pub struct Call {
+pub struct Call<T = Explanation> {
     pub model: Option<String>,
     pub transport: Option<Transport>,
     /// Claude Code managed-policy pre-flight rows; `None` for other providers.
     pub policy: Option<Vec<policy::Check>>,
-    pub result: Result<Explanation, Failure>,
+    pub result: Result<T, Failure>,
 }
 
 /// Parsed `explain` arguments.
@@ -299,6 +309,46 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
         Err(f) => receipt.outcome = Err(f),
     }
     Ok(receipt)
+}
+
+/// #38: first-run's one setup call through the `claude -p` adapter.
+///
+/// Why: the accept path must carry exactly the shown payload and keep every safeguard
+/// of `explain`: managed-policy pre-flight, no tools, scrubbed environment, timeout, no
+/// retry, and the call budget.
+/// What: parses `config_text` (the `--config` file, already validated; `None` gives the
+/// defaults) for `claude_path`, `model`, `timeout_s`, `claude_pass_env` and
+/// `claude_max_budget_usd`, forces the provider to Claude Code, then runs one
+/// [`claude::run`] under a fresh [`Limiter`] capped at one call. `system` goes to
+/// `--system-prompt`, `user` to stdin byte for byte.
+/// Test: `assist_yes_makes_one_call_with_the_printed_payload` (tests/first_run.rs).
+#[cfg(feature = "hosted-explain")]
+pub(crate) fn setup_call<T>(
+    config_text: Option<&str>,
+    system: &str,
+    user: &str,
+    host: &dyn Host,
+    check: &dyn Fn(&str) -> Result<T, String>,
+) -> SetupOutcome<T> {
+    let mut cfg = config_text
+        .and_then(|t| config::parse(t).ok())
+        .unwrap_or_default();
+    cfg.provider = Provider::ClaudeCode;
+    let limiter = Limiter::default();
+    match limiter.call(1, || claude::run(&cfg, system, user, host, check)) {
+        Ok(out) => out,
+        // Unreachable with a fresh limiter; typed all the same.
+        Err(f) => SetupOutcome {
+            call: Call {
+                model: None,
+                transport: None,
+                policy: None,
+                result: Err(f),
+            },
+            started: false,
+            usage: Usage::default(),
+        },
+    }
 }
 
 /// Makes the one hosted provider call.

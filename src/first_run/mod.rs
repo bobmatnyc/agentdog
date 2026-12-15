@@ -7,12 +7,16 @@
 //! What: `parse` reads the options; `run` detects (`detect`), builds the offer for an
 //! assistable Claude Code (`offer`), and settles consent: `not_asked` when nothing is
 //! assistable, `non_interactive_default` without a TTY or with `--no-prompt`, else the
-//! answer to one prompt. V1 makes no model call on any answer: `y` is recorded as
-//! `accepted_pending` (Architect ruling 22:17Z holds the accept path). No path here
-//! writes a file, opens a socket or starts a process.
+//! answer to one prompt. No path in this file writes a file, opens a socket or starts a
+//! process. A `y` (or a matching `--assist` hash) is `accepted`; only then does the
+//! caller run `Report::assist` (`assist.rs`, default build only), which makes the one
+//! setup call and writes config only after a second confirmation.
 //! Test: `parse_first_run_options`, `consent_from_answer_accepts_only_yes`, and `tests/first_run.rs`.
 // #38: docs/agent/first-run.md is the contract.
 
+// #38 (d): the accept path exists only where the `claude -p` adapter does.
+#[cfg(feature = "hosted-explain")]
+mod assist;
 mod detect;
 mod offer;
 
@@ -105,8 +109,8 @@ fn absolute(v: &str) -> PathBuf {
 pub enum Consent {
     NotAsked,
     Declined,
-    /// `y`, or a matching `--assist` hash. V1 calls nothing: assistance is held.
-    AcceptedPending,
+    /// `y`, or a matching `--assist` hash: one setup call may run. #38 (d).
+    Accepted,
     NonInteractiveDefault,
 }
 
@@ -115,7 +119,7 @@ impl Consent {
         match self {
             Consent::NotAsked => "not_asked",
             Consent::Declined => "declined",
-            Consent::AcceptedPending => "accepted_pending",
+            Consent::Accepted => "accepted",
             Consent::NonInteractiveDefault => "non_interactive_default",
         }
     }
@@ -124,13 +128,19 @@ impl Consent {
 /// Reads one answer line: `y` or `yes` accepts; `n`, Enter, end of input, a read
 /// error or anything else declines.
 fn consent_from_answer(input: &mut dyn BufRead) -> Consent {
-    let mut line = String::new();
-    match input.take(64).read_line(&mut line) {
-        Ok(_) if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") => {
-            Consent::AcceptedPending
-        }
-        _ => Consent::Declined,
+    if answer_is_yes(input) {
+        Consent::Accepted
+    } else {
+        Consent::Declined
     }
+}
+
+/// `true` only for a `y` or `yes` line; shared by the consent and the #38 write
+/// confirmation.
+fn answer_is_yes(input: &mut dyn BufRead) -> bool {
+    let mut line = String::new();
+    input.take(64).read_line(&mut line).is_ok()
+        && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// A failure before any report: exit code (1 detection, 2 usage) and message.
@@ -144,6 +154,12 @@ pub struct Report {
     consent: Consent,
     /// `HOME` as given and canonical, for home-relative paths.
     homes: Vec<PathBuf>,
+    /// #38: the `--config` path and the text read from it, for the setup call's settings
+    /// and the write after a second confirmation. Unread in the local-only build.
+    #[cfg_attr(not(feature = "hosted-explain"), allow(dead_code))]
+    config: Option<(PathBuf, String)>,
+    /// #38: the `assist` report object once a setup call was attempted.
+    assisted: Option<Value>,
 }
 
 /// Runs first-run. `interactive` is true only with a TTY on stdin, stdout and stderr
@@ -157,15 +173,19 @@ pub fn run(
     answer: &mut dyn BufRead,
 ) -> Result<Report, Failure> {
     let found = detect::detect(&opts.roots, env).map_err(|m| (1, m))?;
-    let keys = match &opts.config {
-        Some(p) => config_keys(p).map_err(|m| (2, m))?,
+    let config = match &opts.config {
+        Some(p) => Some((p.clone(), read_config(p).map_err(|m| (2, m))?)),
+        None => None,
+    };
+    let keys = match &config {
+        Some((_, text)) => crate::explain::keys_set(text).map_err(|m| (2, m))?,
         None => Vec::new(),
     };
     let offer = (ASSIST_ADAPTER && !found.claude.is_empty()).then(|| Offer::new(&found, &keys));
     let consent = match (&offer, &opts.assist_sha256) {
         (None, Some(_)) => return Err((2, "--assist: Claude Code is not detected".into())),
         (None, None) => Consent::NotAsked,
-        (Some(o), Some(h)) if *h == o.sha256 => Consent::AcceptedPending,
+        (Some(o), Some(h)) if *h == o.sha256 => Consent::Accepted,
         (Some(_), Some(_)) => {
             return Err((2, "--payload-sha256 does not match this payload".into()));
         }
@@ -192,11 +212,13 @@ pub fn run(
         offer,
         consent,
         homes,
+        config,
+        assisted: None,
     })
 }
 
-/// Names of the `[explain]` keys a config file sets; the file must parse.
-fn config_keys(path: &Path) -> Result<Vec<String>, String> {
+/// The text of a config file, at most `MAX_CONFIG_BYTES`.
+fn read_config(path: &Path) -> Result<String, String> {
     let f = std::fs::File::open(path).map_err(|e| format!("config: {}", e.kind()))?;
     let mut text = String::new();
     f.take(MAX_CONFIG_BYTES + 1)
@@ -205,7 +227,7 @@ fn config_keys(path: &Path) -> Result<Vec<String>, String> {
     if text.len() as u64 > MAX_CONFIG_BYTES {
         return Err(format!("config: larger than {MAX_CONFIG_BYTES} bytes"));
     }
-    crate::explain::keys_set(&text)
+    Ok(text)
 }
 
 impl Report {
@@ -278,11 +300,6 @@ impl Report {
         })
     }
 
-    fn assist_detail(&self) -> Option<&'static str> {
-        (self.consent == Consent::AcceptedPending)
-            .then_some("assistance is not yet available in this build; nothing was sent")
-    }
-
     fn value(&self) -> Value {
         let o = self.offer.as_ref();
         json!({
@@ -303,7 +320,8 @@ impl Report {
             "payload": o.map(Offer::payload_value),
             "payload_sha256": o.map(|o| o.sha256.clone()),
             "estimate": o.map(Offer::estimate),
-            "assist": {"status": "not_attempted", "detail": self.assist_detail()},
+            "assist": self.assisted.clone()
+                .unwrap_or_else(|| json!({"status": "not_attempted", "detail": null})),
             "monitoring": {
                 "mode": "local_rules",
                 "commands": LOCAL_RULES,
@@ -348,9 +366,7 @@ impl Report {
             }
         }
         let _ = writeln!(s, "consent: {}", self.consent.as_str());
-        if let Some(d) = self.assist_detail() {
-            let _ = writeln!(s, "{}.", capitalize(d));
-        }
+        let sent = self.assisted_lines(&mut s);
         if let Some(o) = &self.offer {
             let _ = writeln!(
                 s,
@@ -358,7 +374,11 @@ impl Report {
                 o.input_tokens
             );
         }
-        s.push_str("Nothing was sent. Monitoring runs on local rules, on demand:\n");
+        s.push_str(if sent {
+            "Monitoring runs on local rules, on demand:\n"
+        } else {
+            "Nothing was sent. Monitoring runs on local rules, on demand:\n"
+        });
         for c in LOCAL_RULES {
             let _ = writeln!(s, "  {c}");
         }
@@ -367,11 +387,25 @@ impl Report {
     }
 }
 
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
+impl Report {
+    /// #38: the text lines for an attempted setup call; `true` when a call was sent.
+    fn assisted_lines(&self, s: &mut String) -> bool {
+        let Some(a) = &self.assisted else {
+            return false;
+        };
+        let str_of = |k: &str| a[k].as_str().map(printable).unwrap_or_default();
+        let _ = write!(s, "assist: {}", str_of("status"));
+        if a["detail"].is_string() {
+            let _ = write!(s, " ({})", str_of("detail"));
+        }
+        let _ = writeln!(s, ", {} call(s) to Claude Code", a["calls"]);
+        let written = match a["config_written"].as_bool() {
+            Some(true) => format!("yes, {}", str_of("config_path")),
+            _ => format!("no ({})", str_of("confirmation")),
+        };
+        let _ = writeln!(s, "config written: {written}");
+        a["calls"].as_u64().is_some_and(|n| n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -469,7 +503,7 @@ mod tests {
         // The same answer after a whole prompt is accepted, so the check can fail.
         let r = run(&opts, &env, true, &mut Vec::new(), &mut &b"y\n"[..]).unwrap();
         let ok = if ASSIST_ADAPTER {
-            Consent::AcceptedPending
+            Consent::Accepted
         } else {
             Consent::NotAsked
         };
@@ -480,8 +514,8 @@ mod tests {
     #[test]
     fn consent_from_answer_accepts_only_yes() {
         let c = |s: &str| consent_from_answer(&mut s.as_bytes());
-        assert_eq!(c("y\n"), Consent::AcceptedPending);
-        assert_eq!(c(" YES \n"), Consent::AcceptedPending);
+        assert_eq!(c("y\n"), Consent::Accepted);
+        assert_eq!(c(" YES \n"), Consent::Accepted);
         for no in ["n\n", "\n", "", "maybe\n", "yy\n"] {
             assert_eq!(c(no), Consent::Declined, "{no:?}");
         }
