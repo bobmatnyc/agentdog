@@ -612,11 +612,15 @@ fn claude_tool_activity_and_timeout_are_typed() {
     .to_string();
     t.write("response", &format!("{CLAUDE_INIT}\n{tool}\n"));
     let exe = fake_claude(&t, &format!("/bin/cat {}/response", t.0.display()));
-    let config = format!(
-        "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = 1\n",
-        exe.display()
-    );
-    let r = explain_with(&t, &config, &TestHost::with_canary(), None);
+    // #55: only the timeout case runs under the 1 s limit. A loaded host can take longer
+    // than that to start the fake, which turned the tool-activity case into a timeout.
+    let config_for = |timeout_s: u32| {
+        format!(
+            "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = {timeout_s}\n",
+            exe.display()
+        )
+    };
+    let r = explain_with(&t, &config_for(10), &TestHost::with_canary(), None);
     assert_eq!(r.status(), "tool_activity");
 
     let gc = t.0.join("grandchild");
@@ -625,7 +629,7 @@ fn claude_tool_activity_and_timeout_are_typed() {
         &format!("/bin/sleep 30 & echo $! > {}\nwait", gc.display()),
     );
     let start = std::time::Instant::now();
-    let r = explain_with(&t, &config, &TestHost::with_canary(), None);
+    let r = explain_with(&t, &config_for(1), &TestHost::with_canary(), None);
     assert_eq!(r.status(), "timeout");
     assert!(start.elapsed() < std::time::Duration::from_secs(8));
     let pid: libc::pid_t = t.read("grandchild").trim().parse().unwrap();
