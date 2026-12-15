@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -466,7 +466,8 @@ impl Scanner {
     /// `None` when the file is longer than `keep`. A per-file or byte-budget overrun
     /// before reading, or a time overrun while reading, yields `Ok((None, ..))` plus a
     /// gap, so the item is still reported without a hash. A file-budget overrun is an
-    /// `Err`: the file is not opened.
+    /// `Err`: the file is not opened. A file with more than one hard link is an `Err`
+    /// (`HardLinked`): it is opened and `fstat`ed, never read.
     fn read_checked(
         &mut self,
         path: &Path,
@@ -484,8 +485,14 @@ impl Scanner {
         } else {
             fsx::open_checked(path, &self.policy, false)?.0
         };
+        let meta = file.metadata().map_err(|e| Reason::from_io(&e))?;
+        // #13: refuse a hard-linked file by the fstat of the open descriptor, so the file
+        // checked is the file read; it is neither counted, read nor hashed.
+        if meta.nlink() > 1 {
+            return Err(Reason::HardLinked);
+        }
         self.files += 1;
-        let size = file.metadata().map_err(|e| Reason::from_io(&e))?.len();
+        let size = meta.len();
         let over = if size > self.limits.max_file_bytes {
             Some(Reason::OverSizeCap)
         } else if size > self.limits.max_bytes.saturating_sub(self.bytes) {

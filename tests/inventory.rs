@@ -643,6 +643,80 @@ fn credential_links_are_never_hashed() {
     }
 }
 
+/// #13: a path check cannot see a hard link. A `SKILL.md`, a `package.json` and a
+/// launcher, each hard-linked to a file under a `--deny-root`, have clean paths inside
+/// the scan roots; each is refused by its link count and never read or hashed. A plain
+/// skill beside them is still hashed.
+/// Expected verdict: three `hard_linked` gaps, one item, no secret byte or hash anywhere.
+#[test]
+fn hard_linked_manifest_and_launcher_are_not_hashed() {
+    let l = Layout::new("hardlink");
+    let home = &l.t.0;
+    let vault = l.t.dir("vault");
+    let skill_body = b"---\nname: hl\n---\nFAKE-HL-SKILL-1d1d\n";
+    std::fs::write(vault.join("skill"), skill_body).unwrap();
+    std::fs::create_dir(l.skills.join("hl")).unwrap();
+    std::fs::hard_link(vault.join("skill"), l.skills.join("hl/SKILL.md")).unwrap();
+
+    let pkg_body = br#"{"name":"hlpkg","version":"1.0.0","x":"FAKE-HL-PKG-2e2e"}"#;
+    std::fs::write(vault.join("pkg"), pkg_body).unwrap();
+    std::fs::create_dir(l.npm.join("hlpkg")).unwrap();
+    std::fs::hard_link(vault.join("pkg"), l.npm.join("hlpkg/package.json")).unwrap();
+
+    let launcher_body = b"#!/bin/sh\n# FAKE-HL-BIN-3f3f\n";
+    std::fs::write(vault.join("bin"), launcher_body).unwrap();
+    make_executable(&vault.join("bin"));
+    std::fs::hard_link(vault.join("bin"), l.bin.join("claude")).unwrap();
+    l.skill("plain", "---\nname: plain\n---\n");
+
+    let (code, r) = inventory(
+        home,
+        &[&l.skills, &l.npm, &l.bin, &vault, &l.state],
+        &[
+            "--skill-root",
+            "--npm-root",
+            "--bin-root",
+            "--deny-root",
+            "--state-dir",
+        ],
+    );
+    assert_eq!(code, 0);
+    let all = r["items"].as_array().unwrap();
+    assert_eq!(all.len(), 1, "{r}");
+    assert_eq!(all[0]["name"], "plain");
+    assert!(
+        all[0]["content_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+    let mut got = gap_reasons(&r);
+    got.sort();
+    let want: Vec<(String, String)> = [
+        ("SKILL.md", "hard_linked"),
+        ("claude", "hard_linked"),
+        ("package.json", "hard_linked"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(got, want);
+    assert_eq!(r["coverage"], "degraded");
+    assert_eq!(r["usage"]["files"], 1);
+
+    let out = r.to_string();
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    for body in [&skill_body[..], &pkg_body[..], &launcher_body[..]] {
+        let mut h = sha256::Sha256::default();
+        h.update(body);
+        let hex = h.finish();
+        for text in [&out, &baseline] {
+            assert!(!text.contains(&hex), "hard-linked file hashed");
+            assert!(!text.contains("FAKE-"), "hard-linked file read");
+        }
+    }
+}
+
 /// Explicit roots are exclusive: with any scan or allow root on the command line, no
 /// default scan row (skills, npm, bin) is scanned and no default allow row (`~/.local`,
 /// `/usr/local`, `/opt/homebrew`) is allowed. Only the deny rows stay. Decoys sit in

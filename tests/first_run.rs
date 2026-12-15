@@ -638,6 +638,34 @@ fn oversize_launcher_is_listed_without_degrading_coverage() {
     assert!(t.markers().is_empty(), "ran {:?}", t.markers());
 }
 
+/// #13: a hard-linked launcher is a coverage gap. Unlike an oversize launcher (#48) it is
+/// not exempt: coverage is `degraded`, the gap is `hard_linked`, and it is not listed as
+/// oversize.
+#[test]
+fn hard_linked_launcher_degrades_coverage() {
+    let t = Tmp::new("hardlink");
+    install_exec(&t.p("elsewhere"), "#!/bin/sh\nexit 0\n");
+    std::fs::hard_link(t.p("elsewhere"), t.p("home/bin/claude")).unwrap();
+    t.dir("home/.claude/projects");
+    t.codex();
+    let (code, out, err) = t.run(&[]);
+    assert_eq!(code, 0, "{err}");
+    let v = json(&out);
+    assert_eq!(v["coverage"], "degraded", "{out}");
+    assert_eq!(
+        v["gaps"],
+        serde_json::json!([{"path": "~/bin/claude", "reason": "hard_linked"}]),
+        "{out}"
+    );
+    assert_eq!(v["oversize_launchers"], serde_json::json!([]), "{out}");
+    let (_, text, _) = t.run(&["--text"]);
+    assert!(
+        text.contains("coverage: degraded\n") && text.contains("GAP hard_linked"),
+        "{text}"
+    );
+    assert!(t.markers().is_empty(), "ran {:?}", t.markers());
+}
+
 /// #38: a config error names the offending key or value; a credential-shaped one is
 /// redacted on stderr, for `first-run` and `explain` alike.
 #[test]
