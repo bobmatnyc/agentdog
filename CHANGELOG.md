@@ -2,7 +2,7 @@
 
 All notable changes to AgentDog are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.8.1] - Unreleased
+## [0.8.1] - 2026-12-15
 
 ### Added
 
@@ -40,5 +40,5 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 Native AgentDog for macOS on Apple silicon and Intel, as Developer ID signed and Apple notarized disk images in a Bedrock edition and a local-only edition. Host health, inventory and local model activity snapshots, a Finder app with a local health window, and a status dashboard with a Source lights row.
 
-[0.8.1]: https://github.com/bobmatnyc/agentdog/compare/v0.8.0...HEAD
+[0.8.1]: https://github.com/bobmatnyc/agentdog/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/bobmatnyc/agentdog/releases/tag/v0.8.0
