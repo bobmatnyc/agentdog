@@ -67,6 +67,10 @@ pub enum Reason {
     MissingManifest,
     /// A default root needs an environment variable that is unset or not absolute.
     UnsetEnv,
+    /// A manifest or launcher has more than one hard link, so a path check cannot
+    /// tell where its bytes live; it is not read or hashed.
+    // #13: a hard link to a denied file passes every path-based deny check.
+    HardLinked,
 }
 
 impl Reason {
@@ -94,6 +98,7 @@ impl Reason {
             Reason::IdentityMismatch => "identity_mismatch",
             Reason::MissingManifest => "missing_manifest",
             Reason::UnsetEnv => "unset_env",
+            Reason::HardLinked => "hard_linked",
         }
     }
 

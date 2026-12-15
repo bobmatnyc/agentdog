@@ -32,6 +32,8 @@ A manifest (`SKILL.md`, `package.json`) that is itself a link is never opened. I
 
 The file is opened from `/` with `O_NOFOLLOW` on every component, so a link swapped in after the check fails the open with `changed_during_scan`.
 
+A path check cannot see a hard link: a manifest or launcher hard-linked to a file in a denied location has a clean path. So after the open, the link count of the open file is read with `fstat`. A manifest or launcher with more than one link is not read or hashed and is reported as `hard_linked` (issue 13). Like every gap other than an oversize launcher, it makes first-run coverage `degraded`.
+
 ## What it never does
 
 - It never executes, sources or loads anything it finds. Versions come from manifests only.
@@ -62,7 +64,7 @@ Fixed per run: 2,000 files hashed, 256 MiB hashed, 64 MiB per file, 1 MiB per `p
 
 - `items`: one per canonical target. `aliases` lists every directory entry that reached it, with `linked` and `hops`.
 - `findings`: `package.advisory_match`, `skill.unknown_provenance`, `skill.changed_since_baseline`.
-- `gaps`: path and reason. Reasons: `dangling`, `cycle`, `outside_roots`, `sensitive_path`, `linked_manifest`, `permission_denied`, `too_deep`, `not_regular_file`, `not_directory`, `changed_during_scan`, `io_error`, `file_budget`, `byte_budget`, `time_budget`, `dir_entry_cap`, `root_cap`, `over_size_cap`, `invalid_manifest`, `identity_mismatch`, `missing_manifest`, `unset_env`.
+- `gaps`: path and reason. Reasons: `dangling`, `cycle`, `outside_roots`, `sensitive_path`, `linked_manifest`, `permission_denied`, `too_deep`, `not_regular_file`, `not_directory`, `changed_during_scan`, `io_error`, `file_budget`, `byte_budget`, `time_budget`, `dir_entry_cap`, `root_cap`, `over_size_cap`, `invalid_manifest`, `identity_mismatch`, `missing_manifest`, `unset_env`, `hard_linked`.
 - `links`: count of link entries, how many resolved, and unresolved counts by reason.
 - `roots`: every scan root with `scanned`, `absent` or `gap`, and every allow and deny root.
 - `baseline.status`: `not_configured`, `first_run`, `loaded` or `unreadable`.
