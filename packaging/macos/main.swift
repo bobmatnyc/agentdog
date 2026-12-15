@@ -292,7 +292,7 @@ struct Panel: View {
                 }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
-            HStack { Text("AgentDog 0.8.0"); Spacer(); Text(sample.map { "macOS \($0.os_version) · \($0.arch)" } ?? "Local collector") }
+            HStack { Text("AgentDog \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.8.1")"); Spacer(); Text(sample.map { "macOS \($0.os_version) · \($0.arch)" } ?? "Local collector") }
                 .font(.caption).foregroundColor(.secondary).padding(10)
         }.sheet(isPresented: $settings) { Preferences(monitor: monitor, close: { settings = false }) }
     }
