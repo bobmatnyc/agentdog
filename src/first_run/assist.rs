@@ -152,14 +152,54 @@ fn current_value(current: &str, key: &str) -> String {
         .map_or_else(|| "not set".to_string(), |(_, v)| v.trim().to_string())
 }
 
-/// Replaces `path` with `text` when it still holds `expected`: a new file created with
-/// mode 0600 beside it, synced, then renamed over it.
-fn write_config(path: &Path, expected: &str, text: &str) -> Result<(), String> {
-    if read_config(path)? != expected {
-        return Err("config changed since it was read".into());
+/// Why a confirmed write wrote nothing; `assist.write_error` in the report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteError {
+    /// #38: the path is a symbolic link; a rename would replace the link, not its target.
+    Symlink,
+    /// #38: the file has another hard link; a rename would detach this name from it.
+    HardLink,
+    /// The file no longer holds the text the change was computed from.
+    Changed,
+    /// Reading, creating, syncing or renaming failed.
+    Io,
+}
+
+impl WriteError {
+    fn as_str(self) -> &'static str {
+        match self {
+            WriteError::Symlink => "symlink",
+            WriteError::HardLink => "hard_link",
+            WriteError::Changed => "changed_since_read",
+            WriteError::Io => "io",
+        }
+    }
+}
+
+/// Replaces `path` with `text` when it is a regular file with one link that still holds
+/// `expected`: a new file created with mode 0600 beside it, synced, then renamed over it.
+/// Test: `write_refuses_symlinks_and_hard_links`.
+fn write_config(path: &Path, expected: &str, text: &str) -> Result<(), (WriteError, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let io = |e: std::io::Error| (WriteError::Io, format!("config write: {}", e.kind()));
+    // #38: lstat, not stat: a symlink or a second hard link would be replaced, not written
+    // through, and the report would claim a write the user's file never saw.
+    let meta = std::fs::symlink_metadata(path).map_err(io)?;
+    if meta.file_type().is_symlink() {
+        let why = "config is a symbolic link; nothing written".to_string();
+        return Err((WriteError::Symlink, why));
+    }
+    if meta.nlink() > 1 {
+        let why = format!("config has {} hard links; nothing written", meta.nlink());
+        return Err((WriteError::HardLink, why));
+    }
+    if read_config(path).map_err(|e| (WriteError::Io, e))? != expected {
+        let why = "config changed since it was read; nothing written".to_string();
+        return Err((WriteError::Changed, why));
     }
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err("config path has no parent directory".into());
+        let why = "config path has no parent directory".to_string();
+        return Err((WriteError::Io, why));
     };
     let tmp = dir.join(format!(
         ".{}.agentdog-{}.tmp",
@@ -175,7 +215,7 @@ fn write_config(path: &Path, expected: &str, text: &str) -> Result<(), String> {
         .and_then(|()| std::fs::rename(&tmp, path));
     written.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("config write: {}", e.kind())
+        io(e)
     })
 }
 
@@ -186,7 +226,7 @@ impl Report {
     /// `--config` file, a second prompt on a terminal. Only `y` there writes. Everything
     /// shown on `prompt` is redacted; nothing is shown without a terminal. Records the
     /// `assist` report object: `status`, `detail`, `calls`, `model`, `transport`,
-    /// `tokens`, `proposal`, `confirmation`, `config_written`, `config_path`.
+    /// `tokens`, `proposal`, `confirmation`, `config_written`, `write_error`, `config_path`.
     /// Test: `assist_yes_makes_one_call_with_the_printed_payload`,
     /// `second_confirmation_alone_writes_config`, `invalid_proposals_write_nothing`,
     /// `adapter_failures_write_nothing`, `assist_flag_needs_the_matching_payload_hash`.
@@ -226,6 +266,7 @@ impl Report {
             "proposal": null,
             "confirmation": "not_asked",
             "config_written": false,
+            "write_error": null,
             "config_path": self.config.as_ref().map(|(p, _)| self.show(p)),
         });
         let lines = match out.call.result {
@@ -327,7 +368,10 @@ impl Report {
         a["confirmation"] = "accepted".into();
         match write_config(path, current, &merged) {
             Ok(()) => a["config_written"] = true.into(),
-            Err(e) => a["detail"] = safe(&e, 300).into(),
+            Err((kind, e)) => {
+                a["write_error"] = kind.as_str().into();
+                a["detail"] = safe(&e, 300).into();
+            }
         }
     }
 }
@@ -370,6 +414,57 @@ mod tests {
         for no in ["", "[1]", "not json", "{\"a\":1} {}"] {
             assert!(parse_answer(no).is_err(), "{no}");
         }
+    }
+
+    /// A fresh private temp dir for one unit test.
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("agentdog-assist-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// #38: a symlink or a hard-linked file is refused before anything is created, and
+    /// both names keep their content; a plain file is written, so the check can fail.
+    #[test]
+    fn write_refuses_symlinks_and_hard_links() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tmp("links");
+        let target = d.join("target.toml");
+        let old = "provider = \"off\"\n";
+        let new = "provider = \"claude-code\"\n";
+        std::fs::write(&target, old).unwrap();
+        let link = d.join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            write_config(&link, old, new).unwrap_err().0,
+            WriteError::Symlink
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let hard = d.join("hard.toml");
+        std::fs::hard_link(&target, &hard).unwrap();
+        assert_eq!(
+            write_config(&hard, old, new).unwrap_err().0,
+            WriteError::HardLink
+        );
+        assert_eq!(std::fs::metadata(&hard).unwrap().nlink(), 2);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), old);
+        let names: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names.len(), 3, "a temp file was left: {names:?}");
+        let plain = d.join("plain.toml");
+        std::fs::write(&plain, old).unwrap();
+        write_config(&plain, old, new).unwrap();
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), new);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
