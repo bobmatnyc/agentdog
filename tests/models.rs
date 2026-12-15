@@ -511,7 +511,7 @@ fn explain_hosted_provider_matches_the_build() {
         "/fixtures/incidents/build-oom.json"
     );
     // #44: name a curl the test resolved itself (env, PATH, fixed paths); product discovery
-    // checks only /usr/bin and /bin, which a host such as EVO lacks.
+    // checks only /usr/bin and /bin, which some Linux hosts lack.
     let config = t.0.join("agentdog.toml");
     std::fs::write(
         &config,

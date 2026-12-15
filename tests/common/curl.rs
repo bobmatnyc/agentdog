@@ -1,6 +1,6 @@
 //! Resolves a real `curl` for tests, shared by `explain.rs` and `models.rs`.
 //!
-//! Product discovery checks only the system paths; a test host (for example EVO) may have
+//! Product discovery checks only the system paths; a Linux test host may have
 //! curl only on `PATH`, so tests resolve their own and name it through `curl_path`.
 // #3, #44
 
