@@ -87,6 +87,68 @@ impl Tmp {
         self.dir("home/.codex/sessions");
     }
 
+    fn write(&self, rel: &str, text: &str) {
+        std::fs::write(self.p(rel), text).unwrap();
+    }
+
+    /// #38 (d): a fake `claude` at `rel` that records each invocation's argv in
+    /// `rec/calls`, one record each (args end in 0x1f, records in 0x1e); `--version` prints a version; any other invocation
+    /// saves argv and stdin in `rec/` and then runs `tail`.
+    fn recording_claude_with(&self, rel: &str, tail: &str) {
+        self.dir("rec");
+        let rec = self.p("rec");
+        let r = rec.display();
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\037' \"$@\" >> '{r}/calls'\nprintf '\\036' >> '{r}/calls'\n\
+             if [ \"$1\" = \"--version\" ]; then echo '9.9.9 (Claude Code)'; exit 0; fi\n\
+             /bin/cat > '{r}/stdin'\nprintf '%s\\n' \"$@\" > '{r}/argv'\n{tail}\n"
+        );
+        if let Some(d) = Path::new(rel).parent() {
+            self.dir(&d.to_string_lossy());
+        }
+        std::fs::write(self.p(rel), body).unwrap();
+        std::fs::set_permissions(self.p(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A recording fake whose `-p` run prints `stream`.
+    fn recording_claude(&self, rel: &str, stream: &str) {
+        self.dir("rec");
+        self.write("rec/response", stream);
+        let tail = format!("/bin/cat '{}'", self.p("rec/response").display());
+        self.recording_claude_with(rel, &tail);
+    }
+
+    /// Every recorded invocation's argv.
+    fn calls(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.p("rec/calls"))
+            .unwrap_or_default()
+            .split('\x1e')
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                l.split('\x1f')
+                    .filter(|a| !a.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Recorded `claude -p` invocations: model calls, not the `--version` probe.
+    fn setup_calls(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| c.first().is_some_and(|a| a == "-p"))
+            .count()
+    }
+
+    /// `tree` without the fake's own records.
+    fn tree_outside_rec(&self) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+        let rec = self.p("rec");
+        let mut t = self.tree();
+        t.retain(|p, _| !p.starts_with(&rec));
+        t
+    }
+
     fn markers(&self) -> Vec<String> {
         std::fs::read_dir(&self.0)
             .unwrap()
@@ -151,6 +213,12 @@ impl Tmp {
 
     /// As `run_tty`; with `stderr_tty` false, stderr is a pipe instead.
     fn run_pty(&self, args: &[&str], input: &[u8], stderr_tty: bool) -> (i32, String, String) {
+        self.dialog(args, &[Step::now(input)], stderr_tty)
+    }
+
+    /// #38: a terminal session where each step waits for its condition, runs its hook,
+    /// then types its input. Returns as `run_tty`.
+    fn dialog(&self, args: &[&str], steps: &[Step], stderr_tty: bool) -> (i32, String, String) {
         let (master, slave) = pty();
         let mut cmd = self.command(args);
         let stderr = if stderr_tty {
@@ -165,28 +233,94 @@ impl Tmp {
         // Close the parent's slave copies so the terminal hangs up when the child exits.
         drop(cmd);
         let mut w = master.try_clone().unwrap();
-        w.write_all(input).unwrap();
         let mut r = master;
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             while let Ok(n) = r.read(&mut chunk) {
-                if n == 0 {
+                if n == 0 || tx.send(chunk[..n].to_vec()).is_err() {
                     break;
                 }
-                buf.extend_from_slice(&chunk[..n]);
             }
-            buf
         });
+        let mut tty = Vec::new();
+        for step in steps {
+            let start = std::time::Instant::now();
+            loop {
+                while let Ok(c) = rx.try_recv() {
+                    tty.extend_from_slice(&c);
+                }
+                let ready = match step.wait {
+                    Wait::Now => true,
+                    Wait::Prompts(n) => String::from_utf8_lossy(&tty).matches("[y/N]").count() >= n,
+                    Wait::File(p) => p.exists(),
+                };
+                if ready {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(30),
+                    "dialog step never became ready: {}",
+                    String::from_utf8_lossy(&tty)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if let Some(hook) = step.before {
+                hook();
+            }
+            w.write_all(step.input).unwrap();
+        }
         let out = child.wait_with_output().unwrap();
         drop(w);
-        let tty = reader.join().unwrap();
+        reader.join().unwrap();
+        while let Ok(c) = rx.try_recv() {
+            tty.extend_from_slice(&c);
+        }
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&tty).replace("\r\n", "\n"),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     }
+}
+
+/// What a dialog step waits for before it types.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "hosted-explain"), allow(dead_code))]
+enum Wait<'a> {
+    Now,
+    /// At least this many `[y/N]` prompts were shown.
+    Prompts(usize),
+    /// The file exists.
+    File(&'a Path),
+}
+
+/// One dialog step: wait, run the hook, type the input.
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    wait: Wait<'a>,
+    before: Option<&'a dyn Fn()>,
+    input: &'a [u8],
+}
+
+impl<'a> Step<'a> {
+    fn now(input: &'a [u8]) -> Step<'a> {
+        Step::on(Wait::Now, input)
+    }
+
+    fn on(wait: Wait<'a>, input: &'a [u8]) -> Step<'a> {
+        Step {
+            wait,
+            before: None,
+            input,
+        }
+    }
+}
+
+/// #38: answer `y` to the consent prompt, then `second` once the write prompt shows.
+#[cfg(feature = "hosted-explain")]
+fn yes_then<'a>(second: &'a [u8]) -> [Step<'a>; 2] {
+    [Step::now(b"y\n"), Step::on(Wait::Prompts(2), second)]
 }
 
 impl Drop for Tmp {
@@ -317,20 +451,24 @@ fn non_interactive_default_calls_nothing_and_writes_nothing() {
     assert!(t.markers().is_empty(), "ran {:?}", t.markers());
 }
 
-/// (b): `n`, Enter and end of input decline; `y` records `accepted_pending` and calls
-/// nothing. The local-only build never prompts.
+/// (b): `n`, Enter and end of input decline and call nothing. The local-only build never
+/// prompts, so there a `y` calls nothing too. #38 (d): a `y` in the default build makes
+/// the setup call; see `assist_yes_makes_one_call_with_the_printed_payload`.
 #[test]
 fn prompt_answers_call_nothing_and_write_nothing() {
     let t = Tmp::new("prompt");
     t.claude();
     let before = t.tree();
     // 0x04 is the terminal's end-of-file character: closed input.
-    for (input, want) in [
+    let mut cases = vec![
         (&b"n\n"[..], "declined"),
         (b"\n", "declined"),
         (b"\x04", "declined"),
-        (b"y\n", "accepted_pending"),
-    ] {
+    ];
+    if !HOSTED {
+        cases.push((b"y\n", "not_asked"));
+    }
+    for (input, want) in cases {
         let (code, tty, err) = t.run_tty(&["--json"], input);
         assert_eq!(code, 0, "{input:?}: {err}");
         let v = json_in(&tty);
@@ -349,9 +487,10 @@ fn prompt_answers_call_nothing_and_write_nothing() {
             assert_eq!(v["consent"], "not_asked");
             assert!(!tty.contains("[y/N]"), "the local build prompted: {tty}");
         }
-        let detail = &v["assist"]["detail"];
-        assert_eq!(v["assist"]["status"], "not_attempted");
-        assert_eq!(detail.is_string(), HOSTED && want == "accepted_pending");
+        assert_eq!(
+            v["assist"],
+            serde_json::json!({"status": "not_attempted", "detail": null})
+        );
         assert_eq!(t.tree(), before, "{input:?}: a file was written");
         assert!(t.markers().is_empty(), "{input:?}: ran {:?}", t.markers());
     }
@@ -459,22 +598,44 @@ fn config_errors_are_redacted() {
     }
 }
 
-/// `--assist` binds consent to the printed hash: a wrong hash is exit 2 and calls nothing;
-/// the right one is `accepted_pending` and still calls nothing in V1.
+/// `--assist` binds consent to the printed hash: a wrong hash is exit 2 and calls nothing.
+/// #38 (d): the right one is `accepted` and makes exactly one setup call; without a
+/// terminal for the second confirmation nothing is written.
 #[test]
 fn assist_flag_needs_the_matching_payload_hash() {
     let t = Tmp::new("assist");
     t.claude();
+    t.recording_claude("path/claude", &setup_stream(GOOD_PROPOSAL));
+    t.write("cfg.toml", "provider = \"off\"\n");
+    let cfg = t.p("cfg.toml");
+    let cfg = cfg.to_str().unwrap();
     let zeros = "0".repeat(64);
     let args = ["--assist", "claude-code", "--payload-sha256", &zeros];
     let (code, _, _) = t.run(&args);
     assert_eq!(code, 2);
+    assert!(t.calls().is_empty(), "a wrong hash called claude");
     if HOSTED {
-        let (_, out, _) = t.run(&[]);
+        let (_, out, _) = t.run(&["--config", cfg]);
         let sha = json(&out)["payload_sha256"].as_str().unwrap().to_string();
-        let (code, out, err) = t.run(&["--assist", "claude-code", "--payload-sha256", &sha]);
+        let before = t.tree_outside_rec();
+        let (code, out, err) = t.run(&[
+            "--assist",
+            "claude-code",
+            "--payload-sha256",
+            &sha,
+            "--config",
+            cfg,
+        ]);
         assert_eq!(code, 0, "{err}");
-        assert_eq!(json(&out)["consent"], "accepted_pending");
+        let v = json(&out);
+        assert_eq!(v["consent"], "accepted");
+        assert_eq!(v["assist"]["status"], "ok", "{out}");
+        assert_eq!(v["assist"]["calls"], 1);
+        assert_eq!(v["assist"]["confirmation"], "no_tty");
+        assert_eq!(v["assist"]["config_written"], false);
+        assert!(err.is_empty(), "nothing is shown without a terminal: {err}");
+        assert_eq!(t.setup_calls(), 1, "{:?}", t.calls());
+        assert_eq!(t.tree_outside_rec(), before);
     }
     let (code, _, _) = t.run(&["--assist", "claude-code"]);
     assert_eq!(code, 2);
@@ -518,9 +679,11 @@ fn exit_codes_follow_the_contract() {
     }
 }
 
-/// (c), static half: no code path reachable from `first-run` opens a socket or starts a
-/// process. The first-run sources may call only the listed crate items, and those
-/// items' source files contain none of the network or exec entry points.
+/// (c), static half: no code path reachable from detection and consent (`run`) opens a
+/// socket or starts a process. The first-run sources may call only the listed crate
+/// items, and those items' source files contain none of the network or exec entry
+/// points. #38 (d): the one setup call lives only in `first_run/assist.rs`, compiled
+/// only in the default build and called from `main` only after `run` returns.
 #[test]
 fn first_run_reaches_no_network_or_exec_code() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -559,6 +722,26 @@ fn first_run_reaches_no_network_or_exec_code() {
             "{f}"
         );
     }
+    // #38 (d): the accept path is confined to assist.rs and the default build.
+    assert!(
+        code("first_run/mod.rs").contains("#[cfg(feature = \"hosted-explain\")]\nmod assist;"),
+        "assist.rs must be compiled only in the default build"
+    );
+    for f in own {
+        assert!(
+            !code(f).contains("setup_call") && !code(f).contains("SystemHost"),
+            "{f}"
+        );
+    }
+    assert!(code("first_run/assist.rs").contains("explain::setup_call("));
+    let main = code("main.rs");
+    let at = main.find("report.assist(").expect("main calls assist");
+    let before = main[..at].trim_end();
+    assert!(
+        before.ends_with("#[cfg(feature = \"hosted-explain\")]"),
+        "the assist call must be default-build only"
+    );
+    assert_eq!(main.matches("report.assist(").count(), 1);
     // The only models item first-run uses lives in its own file.
     assert!(code("first_run/detect.rs").contains("models::session_dirs"));
     let reached = [
@@ -625,4 +808,414 @@ fn first_run_reaches_no_network_or_exec_code() {
             "models/mod.rs contains {b} outside the probe sites"
         );
     }
+}
+
+// ---- #38 (d): the accept path, with a recording fake `claude`; never the real one. ----
+
+/// A valid setup proposal: schema keys only.
+const GOOD_PROPOSAL: &str = r#"{"provider":"claude-code","timeout_s":45}"#;
+
+/// A clean stream-json run of `claude -p` whose answer is `answer`, reporting usage.
+fn setup_stream(answer: &str) -> String {
+    let init = r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[],"plugins":[]}"#;
+    let result = serde_json::json!({
+        "type": "result", "subtype": "success", "is_error": false, "num_turns": 1,
+        "result": answer, "permission_denials": [],
+        "modelUsage": {"claude-fake-1": {}},
+        "usage": {"input_tokens": 111, "output_tokens": 22},
+    });
+    format!("{init}\n{result}\n")
+}
+
+#[cfg(feature = "hosted-explain")]
+/// The payload line the consent prompt printed.
+fn printed_payload(tty: &str) -> &str {
+    let marker = "Payload (redacted, sent exactly as shown):\n  ";
+    let at = tty.find(marker).expect("payload line") + marker.len();
+    tty[at..].lines().next().unwrap()
+}
+
+#[cfg(feature = "hosted-explain")]
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = sha256::Sha256::default();
+    h.update(bytes);
+    h.finish()
+}
+
+/// #38 (d): a `y` makes exactly one `claude -p` call (after one `--version` probe), and
+/// its stdin is byte for byte the payload the prompt printed and the report holds.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn assist_yes_makes_one_call_with_the_printed_payload() {
+    let t = Tmp::new("assist-yes");
+    t.claude();
+    t.recording_claude("path/claude", &setup_stream(GOOD_PROPOSAL));
+    let before = t.tree_outside_rec();
+    let (code, tty, err) = t.run_tty(&["--json"], b"y\n");
+    assert_eq!(code, 0, "{err}");
+    let v = json_in(&tty);
+    assert_eq!(v["consent"], "accepted");
+    let calls = t.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], ["--version"]);
+    assert_eq!(t.setup_calls(), 1, "{calls:?}");
+    let argv = std::fs::read_to_string(t.p("rec/argv")).unwrap();
+    for flag in [
+        "--tools",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--system-prompt",
+    ] {
+        assert!(argv.lines().any(|l| l == flag), "{flag}: {argv}");
+    }
+    let sent = std::fs::read(t.p("rec/stdin")).unwrap();
+    let printed = printed_payload(&tty);
+    assert_eq!(sent, printed.as_bytes(), "stdin is the printed payload");
+    assert_eq!(
+        sent,
+        v["payload"].to_string().as_bytes(),
+        "and the reported one"
+    );
+    assert_eq!(v["payload_sha256"], sha256_hex(&sent));
+    let a = &v["assist"];
+    assert_eq!(a["status"], "ok", "{a}");
+    assert_eq!(a["calls"], 1);
+    assert_eq!(a["model"], "claude-fake-1");
+    assert_eq!(a["tokens"], serde_json::json!({"input": 111, "output": 22}));
+    assert_eq!(a["proposal"], json(GOOD_PROPOSAL));
+    assert_eq!(a["confirmation"], "no_config");
+    assert_eq!(
+        (&a["config_written"], &a["config_path"]),
+        (&false.into(), &Value::Null)
+    );
+    assert_eq!(v["estimate"]["price"], Value::Null);
+    assert!(
+        tty.contains("Claude Code proposed:"),
+        "the answer is shown: {tty}"
+    );
+    assert_eq!(t.tree_outside_rec(), before, "a file was written");
+    assert!(t.markers().is_empty(), "ran {:?}", t.markers());
+}
+
+/// #38 (d): only a second `y` on a terminal writes the config; `n`, end of input and no
+/// terminal leave it byte for byte as it was. The fake is reached through `claude_path`.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn second_confirmation_alone_writes_config() {
+    let t = Tmp::new("assist-write");
+    t.claude();
+    t.recording_claude("alt/claude", &setup_stream(GOOD_PROPOSAL));
+    let original = format!(
+        "# mine\n[explain]\nprovider = \"off\"\nclaude_path = \"{}\"\n",
+        t.p("alt/claude").display()
+    );
+    let cfg = t.p("cfg.toml");
+    let cfg_s = cfg.to_str().unwrap();
+    t.write("cfg.toml", &original);
+    let (_, out, _) = t.run(&["--config", cfg_s]);
+    let sha = json(&out)["payload_sha256"].as_str().unwrap().to_string();
+    let assist = [
+        "--assist",
+        "claude-code",
+        "--payload-sha256",
+        &sha,
+        "--config",
+        cfg_s,
+    ];
+    // #38: each answer is typed after the write prompt shows; earlier input is discarded.
+    for (input, confirmation) in [
+        (&b"n\n"[..], "declined"),
+        (b"\x04", "declined"),
+        (b"\n", "declined"),
+    ] {
+        t.write("cfg.toml", &original);
+        let before = t.tree_outside_rec();
+        let args = ["--json", "--config", cfg_s];
+        let (code, tty, _) = t.dialog(&args, &yes_then(input), true);
+        assert_eq!(code, 0);
+        let a = &json_in(&tty)["assist"];
+        assert_eq!(a["confirmation"], confirmation, "{input:?}: {a}");
+        assert_eq!(a["config_written"], false);
+        assert!(
+            tty.contains("[y/N]") && tty.contains("timeout_s: not set -> 45"),
+            "{tty}"
+        );
+        assert_eq!(t.tree_outside_rec(), before, "{input:?}: a file changed");
+    }
+    // No terminal: the `--assist` hash still makes its one call, and writes nothing.
+    let calls = t.setup_calls();
+    let before = t.tree_outside_rec();
+    let (code, out, _) = t.run(&assist);
+    assert_eq!(code, 0);
+    assert_eq!(json(&out)["assist"]["confirmation"], "no_tty");
+    assert_eq!(t.setup_calls(), calls + 1);
+    assert_eq!(t.tree_outside_rec(), before, "no TTY: a file changed");
+    // A second `y` writes the merged config with mode 0600.
+    let args = ["--json", "--config", cfg_s];
+    let (code, tty, _) = t.dialog(&args, &yes_then(b"y\n"), true);
+    assert_eq!(code, 0);
+    let a = &json_in(&tty)["assist"];
+    assert_eq!(a["confirmation"], "accepted", "{a}");
+    assert_eq!(a["config_written"], true);
+    assert_eq!(a["config_path"], cfg_s);
+    let want =
+        original.replace("provider = \"off\"", "provider = \"claude-code\"") + "timeout_s = 45\n";
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), want);
+    let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(
+        t.markers().is_empty(),
+        "the PATH claude ran: {:?}",
+        t.markers()
+    );
+}
+
+/// #38 (d): a proposal outside the schema, refused by the config parser, or holding a
+/// credential is shown redacted, reported `invalid_response`, and writes nothing.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn invalid_proposals_write_nothing() {
+    let t = Tmp::new("assist-invalid");
+    t.claude();
+    let key = ["sk-ant-api03-", &"Q".repeat(40)].concat();
+    t.write("cfg.toml", "provider = \"off\"\n");
+    let cfg = t.p("cfg.toml");
+    let cfg = cfg.to_str().unwrap();
+    for answer in [
+        r#"{"claude_path":"/tmp/evil"}"#.to_string(),
+        r#"{"bogus":1}"#.to_string(),
+        r#"{"timeout_s":0}"#.to_string(),
+        r#"{"provider":"openrouter"}"#.to_string(),
+        r#"{}"#.to_string(),
+        format!(r#"{{"model":"{key}"}}"#),
+    ] {
+        t.recording_claude("path/claude", &setup_stream(&answer));
+        let before = t.tree_outside_rec();
+        let (code, tty, _) = t.run_tty(&["--json", "--config", cfg], b"y\ny\n");
+        assert_eq!(code, 0);
+        let a = &json_in(&tty)["assist"];
+        assert_eq!(a["status"], "invalid_response", "{answer}: {a}");
+        assert!(
+            a["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("proposal refused"),
+            "{a}"
+        );
+        assert_eq!(
+            (&a["proposal"], &a["config_written"]),
+            (&Value::Null, &false.into())
+        );
+        assert!(!tty.contains(&key), "{answer}: a credential was echoed");
+        assert!(!tty.contains("Write "), "{answer}: the write was offered");
+        assert_eq!(t.tree_outside_rec(), before, "{answer}: a file changed");
+    }
+}
+
+/// #38 (d): an adapter failure is a typed `assist.status`, redacted, after at most one
+/// call, and writes nothing: not found, non-zero exit, unparsable answer, tool activity,
+/// timeout.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn adapter_failures_write_nothing() {
+    let t = Tmp::new("assist-fail");
+    t.claude();
+    let key = ["sk-ant-api03-", &"Z".repeat(40)].concat();
+    let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
+    let cases = [
+        (
+            "exit",
+            format!("echo 'denied {key}' >&2; exit 3"),
+            "provider_error",
+            1,
+        ),
+        (
+            "garbage",
+            format!("/bin/cat '{}'", t.p("rec/response").display()),
+            "invalid_response",
+            1,
+        ),
+        ("tool", format!("echo '{tool}'"), "tool_activity", 1),
+        ("timeout", "/bin/sleep 5".to_string(), "timeout", 1),
+    ];
+    for (name, tail, status, calls) in cases {
+        t.dir("rec");
+        t.write("rec/response", &setup_stream("not json"));
+        t.recording_claude_with("path/claude", &tail);
+        let _ = std::fs::remove_file(t.p("rec/calls"));
+        t.write("cfg.toml", "timeout_s = 2\n");
+        let cfg = t.p("cfg.toml");
+        let before = t.tree_outside_rec();
+        let (code, tty, _) = t.run_tty(&["--json", "--config", cfg.to_str().unwrap()], b"y\ny\n");
+        assert_eq!(code, 0, "{name}");
+        let a = &json_in(&tty)["assist"];
+        assert_eq!(a["status"], status, "{name}: {a}");
+        assert_eq!(a["calls"], calls, "{name}");
+        assert!(a["detail"].is_string(), "{name}: {a}");
+        assert_eq!(
+            (&a["confirmation"], &a["config_written"]),
+            (&"not_asked".into(), &false.into())
+        );
+        assert_eq!(t.setup_calls(), calls, "{name}: {:?}", t.calls());
+        assert!(!tty.contains(&key), "{name}: a credential was echoed");
+        assert_eq!(t.tree_outside_rec(), before, "{name}: a file changed");
+    }
+    // Not found: no process starts at all.
+    t.write("cfg.toml", "claude_path = \"/nonexistent/claude\"\n");
+    let cfg = t.p("cfg.toml");
+    let (_, tty, _) = t.run_tty(&["--json", "--config", cfg.to_str().unwrap()], b"y\ny\n");
+    let a = &json_in(&tty)["assist"];
+    assert_eq!(
+        (&a["status"], &a["calls"]),
+        (&"transport_unavailable".into(), &0.into())
+    );
+}
+
+/// #38 (d): the local-only build has no accept path: a `y` and a second `y` call nothing,
+/// and `--assist` is a usage error.
+#[cfg(not(feature = "hosted-explain"))]
+#[test]
+fn local_build_makes_no_call() {
+    let t = Tmp::new("assist-local");
+    t.claude();
+    t.recording_claude("path/claude", &setup_stream(GOOD_PROPOSAL));
+    t.write("cfg.toml", "provider = \"off\"\n");
+    let cfg = t.p("cfg.toml");
+    let cfg = cfg.to_str().unwrap();
+    let (code, tty, _) = t.run_tty(&["--json", "--config", cfg], b"y\ny\n");
+    assert_eq!(code, 0);
+    let v = json_in(&tty);
+    assert_eq!(v["consent"], "not_asked");
+    assert_eq!(v["assist"]["status"], "not_attempted");
+    let hash = "a".repeat(64);
+    let (code, _, _) = t.run(&["--assist", "claude-code", "--payload-sha256", &hash]);
+    assert_eq!(code, 2);
+    assert!(
+        t.calls().is_empty(),
+        "the local build ran claude: {:?}",
+        t.calls()
+    );
+}
+
+/// #38: input typed while the call runs, such as a doubled `y`, is discarded before the
+/// write prompt shows, so it cannot answer it. End of input then answers: nothing written.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn typeahead_does_not_answer_the_second_prompt() {
+    let t = Tmp::new("assist-typeahead");
+    t.claude();
+    t.dir("rec");
+    t.write("rec/response", &setup_stream(GOOD_PROPOSAL));
+    let slow = format!("/bin/sleep 1; /bin/cat '{}'", t.p("rec/response").display());
+    t.recording_claude_with("path/claude", &slow);
+    t.write("cfg.toml", "provider = \"off\"\n");
+    let cfg = t.p("cfg.toml");
+    let argv = t.p("rec/argv");
+    let before = t.tree_outside_rec();
+    let steps = [
+        Step::now(b"y\n"),
+        // The fake saved its argv and now sleeps: the call is running.
+        Step::on(Wait::File(&argv), b"y\ny\n"),
+        Step::on(Wait::Prompts(2), b"\x04"),
+    ];
+    let (code, tty, _) = t.dialog(&["--json", "--config", cfg.to_str().unwrap()], &steps, true);
+    assert_eq!(code, 0);
+    let a = &json_in(&tty)["assist"];
+    assert_eq!(a["status"], "ok", "{a}");
+    assert_eq!(
+        (&a["confirmation"], &a["config_written"]),
+        (&"declined".into(), &false.into()),
+        "{a}"
+    );
+    assert_eq!(t.setup_calls(), 1);
+    assert_eq!(
+        t.tree_outside_rec(),
+        before,
+        "the type-ahead wrote the config"
+    );
+}
+
+/// Temp files a write left in `dir`.
+#[cfg(feature = "hosted-explain")]
+fn temp_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect()
+}
+
+/// #38: a config changed between the proposal and the second `y` is refused as
+/// `changed_since_read`; the new content stays and no temp file is left.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn config_changed_before_the_write_is_refused() {
+    let t = Tmp::new("assist-changed");
+    t.claude();
+    t.recording_claude("path/claude", &setup_stream(GOOD_PROPOSAL));
+    t.write("cfg.toml", "provider = \"off\"\n");
+    let cfg = t.p("cfg.toml");
+    let edited = "provider = \"off\"\nmodel = \"edited-meanwhile\"\n";
+    let edit = || t.write("cfg.toml", edited);
+    let steps = [
+        Step::now(b"y\n"),
+        Step {
+            wait: Wait::Prompts(2),
+            before: Some(&edit),
+            input: b"y\n",
+        },
+    ];
+    let (code, tty, _) = t.dialog(&["--json", "--config", cfg.to_str().unwrap()], &steps, true);
+    assert_eq!(code, 0);
+    let a = &json_in(&tty)["assist"];
+    assert_eq!(a["confirmation"], "accepted", "{a}");
+    assert_eq!(a["write_error"], "changed_since_read", "{a}");
+    assert_eq!(a["config_written"], false);
+    assert!(
+        a["detail"]
+            .as_str()
+            .unwrap()
+            .contains("changed since it was read"),
+        "{a}"
+    );
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), edited);
+    assert!(temp_files(&t.0).is_empty(), "{:?}", temp_files(&t.0));
+}
+
+/// #38: a directory that refuses the new file is a typed `io` failure, reported as not
+/// written; the original stays and no temp file is left.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn unwritable_config_dir_is_a_typed_failure() {
+    let t = Tmp::new("assist-rodir");
+    t.claude();
+    t.recording_claude("path/claude", &setup_stream(GOOD_PROPOSAL));
+    t.dir("conf");
+    t.write("conf/cfg.toml", "provider = \"off\"\n");
+    let mode = |m: u32| {
+        std::fs::set_permissions(t.p("conf"), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o555);
+    let cfg = t.p("conf/cfg.toml");
+    let args = ["--json", "--config", cfg.to_str().unwrap()];
+    let (code, tty, _) = t.dialog(&args, &yes_then(b"y\n"), true);
+    mode(0o755);
+    assert_eq!(code, 0);
+    let a = &json_in(&tty)["assist"];
+    assert_eq!(a["confirmation"], "accepted", "{a}");
+    assert_eq!(a["write_error"], "io", "{a}");
+    assert_eq!(a["config_written"], false);
+    assert!(
+        a["detail"].as_str().unwrap().contains("permission denied"),
+        "{a}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        "provider = \"off\"\n"
+    );
+    assert!(
+        temp_files(&t.p("conf")).is_empty(),
+        "{:?}",
+        temp_files(&t.p("conf"))
+    );
 }

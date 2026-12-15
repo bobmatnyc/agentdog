@@ -756,6 +756,32 @@ fn claude_stream_fails_closed() {
     }
 }
 
+/// #38: the live claude stream opens with system/ui_invalidate before init; that prefix is
+/// accepted, and an endless run of it still ends at the 1 MiB stdout cap, fail-closed.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn claude_stream_skips_ui_invalidate_before_init() {
+    let host = TestHost::with_canary();
+    let ui = r#"{"type":"system","subtype":"ui_invalidate"}"#;
+    let t = Tmp::new("stream-ui");
+    t.write(
+        "response",
+        &format!("{ui}\n{}", claude_result(&good_answer())),
+    );
+    let v = claude_run(&t, &format!("/bin/cat {}/response", t.0.display()), &host);
+    assert_eq!(v["status"], "ok", "{v}");
+
+    // The reader stops at the 1 MiB cap and hands the cut-off last line to the monitor,
+    // which is not JSON: unavailable, well before the 10 s time limit.
+    let t = Tmp::new("stream-ui-endless");
+    let start = std::time::Instant::now();
+    let v = claude_run(&t, &format!("/usr/bin/yes '{ui}'"), &host);
+    assert_eq!(v["status"], "unavailable", "{v}");
+    let got = v["error"]["detail"].as_str().unwrap();
+    assert!(got.contains("not a JSON event"), "{got}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(8));
+}
+
 /// #3: a managed-policy file that names hooks, plugins, marketplaces or MCP servers, or
 /// cannot be parsed, is unavailable before claude starts; absent and clean files pass.
 /// Every checked path is in the receipt.

@@ -2,8 +2,8 @@
 //! the prompt text. Nothing here sends anything.
 //!
 //! Why: #38 shows the user exactly what one setup call would carry, and what it would
-//! cost in tokens, before asking. The accept path is held (Architect ruling 22:17Z), so
-//! the payload is built only to be shown, hashed and measured.
+//! cost in tokens, before asking. The payload built here is the stdin of that call, byte
+//! for byte (`assist.rs`).
 //! What: `Offer::new` builds the payload (version, OS, which signals fired, inventory
 //! harness names, names of the `[explain]` keys set), passes it through the credential
 //! redactor, hashes it, and estimates input tokens as ceil(bytes / 3) over the fixed
@@ -19,18 +19,26 @@ use super::detect::{Found, Signal};
 use crate::redact::redact;
 use crate::sha256::Sha256;
 
-/// Instructions the setup call would carry. Counted in the estimate; never sent in V1.
+/// Instructions the setup call carries in `--system-prompt`. Counted in the estimate.
 const INSTRUCTIONS: &str = "You suggest settings for agentdog, a local monitor. Read the \
 machine summary below. Reply with one JSON object whose keys are agentdog [explain] \
 settings from the schema, and nothing else. Never include a credential value.";
 
-/// The answer schema the setup call would carry. Counted in the estimate.
+/// The answer schema the setup call carries after the instructions. Counted in the
+/// estimate. `assist.rs` refuses any key or provider outside it.
 const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"provider":{"enum":["off","claude-code"]},"model":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":300},"max_output_tokens":{"type":"integer","minimum":64,"maximum":4096},"max_calls_per_run":{"type":"integer","minimum":0,"maximum":10}}}"#;
 
 /// Bytes per token in the estimate; deliberately low so the estimate errs high.
 const BYTES_PER_TOKEN: u64 = 3;
 /// Output cap of the one setup call (spec section 4, step 3).
 const SETUP_MAX_OUTPUT_TOKENS: u64 = 600;
+
+/// #38 (d): the `--system-prompt` of the setup call: the instructions, one newline, the
+/// schema. The estimate counts the first and last; the newline is one byte more.
+#[cfg(feature = "hosted-explain")]
+pub fn system_prompt() -> String {
+    format!("{INSTRUCTIONS}\n{SCHEMA}")
+}
 
 /// What the prompt shows and the report records for an assistable client.
 #[derive(Debug)]

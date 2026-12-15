@@ -47,6 +47,17 @@ Commands:
                             otherwise); see docs/agent/first-run.md
 ";
 
+// #38 (d): the accept path exists only in the default build.
+#[cfg(feature = "hosted-explain")]
+const USAGE_FIRST_RUN_ASSIST: &str = "\
+  first-run --assist claude-code --payload-sha256 HASH [--config FILE] ...
+                            Consent to the one Claude Code setup call for the
+                            payload with this hash; a config write still needs a
+                            second y on a terminal
+";
+#[cfg(not(feature = "hosted-explain"))]
+const USAGE_FIRST_RUN_ASSIST: &str = "";
+
 #[cfg(feature = "hosted-explain")]
 const USAGE_EXPLAIN: &str = "\
   explain --incident FILE [--provider NAME] [--config FILE] [--json | --text]
@@ -101,7 +112,14 @@ default scan and allow roots):
 
 /// The help text for this build.
 fn usage() -> String {
-    [USAGE_COMMANDS, USAGE_EXPLAIN, USAGE_ACCOUNT, USAGE_TAIL].concat()
+    [
+        USAGE_COMMANDS,
+        USAGE_FIRST_RUN_ASSIST,
+        USAGE_EXPLAIN,
+        USAGE_ACCOUNT,
+        USAGE_TAIL,
+    ]
+    .concat()
 }
 
 /// A parsed command line.
@@ -267,7 +285,12 @@ fn main() -> ExitCode {
             let mut prompt = std::io::stderr();
             let mut answer = std::io::stdin().lock();
             match first_run::run(&opts, &env, interactive, &mut prompt, &mut answer) {
-                Ok(report) => {
+                #[allow(unused_mut)]
+                Ok(mut report) => {
+                    // #38 (d): after `accepted` only; the one setup call and the second
+                    // confirmation. The local-only build has no accept path.
+                    #[cfg(feature = "hosted-explain")]
+                    report.assist(&explain::SystemHost, interactive, &mut prompt, &mut answer);
                     emit(&if text {
                         report.to_text()
                     } else {

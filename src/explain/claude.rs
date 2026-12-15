@@ -152,20 +152,28 @@ fn error_kind(text: &str) -> Kind {
     }
 }
 
+/// Token counts a `result` event reports in `usage`; `None` where it reports none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+}
+
+/// What [`parse_result`] read: the reported model, usage, and the checked answer.
+type Parsed<T> = (Option<String>, Usage, Result<T, Failure>);
+
 /// Parses the stream's final `result` event.
 ///
 /// What: a missing `num_turns` is `invalid_response`; any `tool_use` token, more than one
 /// turn, or a permission denial is `tool_activity`; an error result is classified;
-/// otherwise the `result` text is schema-checked. Returns the reported model when
-/// `modelUsage` names one.
+/// otherwise the `result` text goes to `check`, whose `Err` is `invalid_response`.
+/// Returns the reported model when `modelUsage` names one, and `usage` token counts.
 /// Test: `parse_result_detects_tool_activity_and_errors`.
-fn parse_result(
-    raw: &str,
-    incident: &Incident,
-) -> (Option<String>, Result<incident::Explanation, Failure>) {
+fn parse_result<T>(raw: &str, check: &dyn Fn(&str) -> Result<T, String>) -> Parsed<T> {
     let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
         return (
             None,
+            Usage::default(),
             Err(Failure::new(
                 Kind::InvalidResponse,
                 "output is not one JSON object",
@@ -176,6 +184,11 @@ fn parse_result(
         .as_object()
         .and_then(|m| m.keys().next())
         .map(|k| scrub(k, None));
+    // #38: first-run records the tokens a call used when the CLI reports them.
+    let usage = Usage {
+        input: v["usage"]["input_tokens"].as_u64(),
+        output: v["usage"]["output_tokens"].as_u64(),
+    };
     let turns = v["num_turns"].as_u64();
     let denials = v["permission_denials"]
         .as_array()
@@ -185,36 +198,62 @@ fn parse_result(
             "tool activity in a tool-less call (turns {}, denials {denials})",
             turns.map_or("?".into(), |t| t.to_string())
         );
-        return (model, Err(Failure::new(Kind::ToolActivity, detail)));
+        return (model, usage, Err(Failure::new(Kind::ToolActivity, detail)));
     }
     // See #3: no default; a result without a turn count is not trusted.
     if turns.is_none() {
         let f = Failure::new(Kind::InvalidResponse, "result has no num_turns");
-        return (model, Err(f));
+        return (model, usage, Err(f));
     }
     let text = v["result"].as_str().unwrap_or_default();
     if v["is_error"].as_bool() != Some(false) || v["subtype"].as_str() != Some("success") {
         let detail = format!("claude error: {text}");
-        return (model, Err(Failure::new(error_kind(text), detail)));
+        return (model, usage, Err(Failure::new(error_kind(text), detail)));
     }
-    let checked =
-        incident::validate(text, incident).map_err(|e| Failure::new(Kind::InvalidResponse, e));
-    (model, checked)
+    let checked = check(text).map_err(|e| Failure::new(Kind::InvalidResponse, e));
+    (model, usage, checked)
 }
 
-/// One explanation call through `claude -p`.
+/// One explanation call through `claude -p`: [`run`] with the incident schema check.
+/// Test: see [`run`].
+// See #3
+pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Host) -> Call {
+    let check = |text: &str| incident::validate(text, incident);
+    run(cfg, &prompt.system, &prompt.user, host, &check).call
+}
+
+/// What [`run`] did: the call, whether a `claude -p` process was started, and the
+/// token counts its result reported.
+#[derive(Debug)]
+pub struct Outcome<T> {
+    pub call: Call<T>,
+    /// `true` once the one `claude -p` process was spawned; the `--version` probe and a
+    /// policy refusal do not count.
+    pub started: bool,
+    pub usage: Usage,
+}
+
+/// One call through `claude -p`, its answer text checked by `check`.
 ///
 /// What: finds the executable, then checks the managed-policy files and returns
 /// `unavailable` without starting `claude` when one blocks. Otherwise records
 /// `claude --version` and runs it with the conditioning flags, the fixed system prompt,
 /// and the user prompt on stdin, in a new empty directory with a scrubbed environment.
 /// Each stream line goes through [`Monitor`]: a missing or non-empty init, a hook event or
-/// tool activity kills the process group at once; so does `timeout_s`.
+/// tool activity kills the process group at once; so does `timeout_s`. No retry: one
+/// `--version` probe, then at most one `claude -p` process.
 /// Test: (src/explain/tests.rs) `claude_runs_conditioned_and_records_version`,
 /// `claude_tool_activity_and_timeout_are_typed`, `claude_stream_fails_closed`,
 /// `claude_managed_policy_preflight`.
 // See #3
-pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Host) -> Call {
+// #38: generic over the answer check so first-run's setup call reuses every safeguard.
+pub fn run<T>(
+    cfg: &Config,
+    system: &str,
+    user: &str,
+    host: &dyn Host,
+    check: &dyn Fn(&str) -> Result<T, String>,
+) -> Outcome<T> {
     let mut call = Call {
         model: cfg.model.clone(),
         transport: None,
@@ -226,14 +265,22 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
             Kind::TransportUnavailable,
             "claude executable not found (set claude_path)",
         ));
-        return call;
+        return Outcome {
+            call,
+            started: false,
+            usage: Usage::default(),
+        };
     };
     let checks = policy::check(&host.managed_policy());
     let blocked = policy::blocked(&checks);
     call.policy = Some(checks);
     if let Some(detail) = blocked {
         call.result = Err(Failure::new(Kind::Unavailable, detail));
-        return call;
+        return Outcome {
+            call,
+            started: false,
+            usage: Usage::default(),
+        };
     }
     let dir = match WorkDir::new() {
         Ok(d) => d,
@@ -242,7 +289,11 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
                 Kind::ProviderError,
                 format!("work dir: {}", e.kind()),
             ));
-            return call;
+            return Outcome {
+                call,
+                started: false,
+                usage: Usage::default(),
+            };
         }
     };
     let mut version_cmd = scrubbed(&exe, &dir.0, cfg, host);
@@ -259,9 +310,7 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
     });
 
     let mut cmd = scrubbed(&exe, &dir.0, cfg, host);
-    cmd.args(base_args())
-        .arg("--system-prompt")
-        .arg(&prompt.system);
+    cmd.args(base_args()).arg("--system-prompt").arg(system);
     if let Some(m) = &cfg.model {
         cmd.arg("--model").arg(m);
     }
@@ -273,10 +322,17 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
     let watch = monitor.clone();
     let on_line: child::LineFn =
         Box::new(move |l| watch.lock().map(|mut m| m.line(l)).unwrap_or(false));
-    let ran = child::run_lines(cmd, prompt.user.as_bytes(), timeout, OUTPUT_MAX, on_line);
+    let ran = child::run_lines(cmd, user.as_bytes(), timeout, OUTPUT_MAX, on_line);
+    // A spawn error means no process ran; any other outcome had one.
+    let started = !matches!(ran, Err(ChildError::Spawn(_)));
+    let mut usage = Usage::default();
     let Ok(monitor) = monitor.lock() else {
         call.result = Err(Failure::new(Kind::ProviderError, "stream monitor poisoned"));
-        return call;
+        return Outcome {
+            call,
+            started,
+            usage,
+        };
     };
     call.result = match ran {
         Err(ChildError::Stopped) => Err(monitor.stop.clone().unwrap_or_else(|| {
@@ -296,7 +352,8 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
         )),
         Ok(done) => match monitor.finish() {
             Ok(raw) => {
-                let (model, result) = parse_result(raw, incident);
+                let (model, used, result) = parse_result(raw, check);
+                usage = used;
                 if model.is_some() {
                     call.model = model;
                 }
@@ -312,7 +369,11 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
             Err(f) => Err(f),
         },
     };
-    call
+    Outcome {
+        call,
+        started,
+        usage,
+    }
 }
 
 #[cfg(test)]
@@ -327,9 +388,18 @@ mod tests {
         let ok = format!(
             r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"{answer}","permission_denials":[],"modelUsage":{{"claude-test":{{}}}}}}"#
         );
-        let (model, r) = parse_result(&ok, &inc);
+        let check = |t: &str| incident::validate(t, &inc);
+        let (model, usage, r) = parse_result(&ok, &check);
         assert_eq!(model.as_deref(), Some("claude-test"));
         assert!(r.is_ok(), "{r:?}");
+        // #38: usage is read when reported, and unknown (not 0) when not.
+        assert_eq!(usage, Usage::default());
+        let used = ok.replace(
+            "\"num_turns\":1",
+            "\"num_turns\":1,\"usage\":{\"input_tokens\":7,\"output_tokens\":3}",
+        );
+        let (_, usage, _) = parse_result(&used, &check);
+        assert_eq!((usage.input, usage.output), (Some(7), Some(3)));
         let cases = [
             (ok.replace("\"num_turns\":1", "\"num_turns\":3"), Kind::ToolActivity),
             (
@@ -349,7 +419,11 @@ mod tests {
             ("garbage".to_string(), Kind::InvalidResponse),
         ];
         for (raw, want) in cases {
-            assert_eq!(parse_result(&raw, &inc).1.unwrap_err().kind, want, "{raw}");
+            assert_eq!(
+                parse_result(&raw, &check).2.unwrap_err().kind,
+                want,
+                "{raw}"
+            );
         }
     }
 
