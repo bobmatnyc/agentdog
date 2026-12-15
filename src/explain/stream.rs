@@ -7,7 +7,9 @@
 //! What: each stdout line is one JSON event. Field names assumed (to be confirmed by the
 //! first live run; an unknown shape fails closed):
 //! - init: `{"type":"system","subtype":"init","tools":[],"mcp_servers":[],"plugins":[]}`;
-//!   all three must be present, be arrays and be empty.
+//!   all three must be present, be arrays and be empty. Before it, only
+//!   `{"type":"system","subtype":"ui_invalidate"}` events are skipped (#38); any other
+//!   pre-init event fails closed, and the 1 MiB stdout cap ends an endless skipped prefix.
 //! - hook events: a `type` or `subtype` string containing `hook` (`hook_started`,
 //!   `hook_progress`, `hook_response` under `--include-hook-events`).
 //! - tool activity: a `type` or `subtype` string containing `tool`; an
@@ -77,7 +79,8 @@ impl Monitor {
     /// What: a hook event, or an init that is first missing or not empty, sets
     /// `unavailable`; tool activity sets `tool_activity`; a non-JSON line sets
     /// `invalid_response`. Other events are discarded; only the last result is kept.
-    /// Test: `monitor_requires_clean_init_and_stops_on_hooks_and_tools`.
+    /// Test: `monitor_requires_clean_init_and_stops_on_hooks_and_tools`,
+    /// `monitor_accepts_ui_invalidate_before_init`, `monitor_rejects_other_pre_init_events`.
     pub fn line(&mut self, raw: &[u8]) -> bool {
         if self.stop.is_some() {
             return false;
@@ -123,6 +126,9 @@ impl Monitor {
         } else if is_init {
             init_problem(&v)
                 .map(|p| Failure::new(Kind::Unavailable, format!("isolation unproven: {p}")))
+        } else if !self.init_ok && kind == "system" && field(&v, "subtype") == "ui_invalidate" {
+            // #38: live claude emits system/ui_invalidate before init; skip only that event.
+            None
         } else if !self.init_ok {
             stop(
                 Kind::Unavailable,
@@ -212,5 +218,45 @@ mod tests {
             feed(&[INIT]).finish().unwrap_err().kind,
             Kind::InvalidResponse
         );
+    }
+
+    const UI_INVALIDATE: &str = r#"{"type":"system","subtype":"ui_invalidate"}"#;
+
+    #[test]
+    fn monitor_accepts_ui_invalidate_before_init() {
+        // The live prefix (#38): system/ui_invalidate, then system/init.
+        let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"a"}]}}"#;
+        let m = feed(&[UI_INVALIDATE, INIT, text, RESULT]);
+        assert!(m.stop.is_none(), "{:?}", m.stop);
+        assert_eq!(m.finish().unwrap(), RESULT);
+        let m = feed(&[UI_INVALIDATE, UI_INVALIDATE, INIT, RESULT]);
+        assert_eq!(m.finish().unwrap(), RESULT);
+        // A skipped prefix with no init after it is still unproven.
+        let m = feed(&[UI_INVALIDATE, UI_INVALIDATE]);
+        assert!(m.stop.is_none());
+        assert_eq!(m.finish().unwrap_err().kind, Kind::Unavailable);
+    }
+
+    #[test]
+    fn monitor_rejects_other_pre_init_events() {
+        for first in [
+            r#"{"type":"system","subtype":"some_other_subtype"}"#,
+            r#"{"type":"system"}"#,
+            r#"{"type":"assistant","subtype":"ui_invalidate"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start"}}"#,
+        ] {
+            let m = feed(&[UI_INVALIDATE, first, INIT, RESULT]);
+            let stop = m.stop.expect("stream should stop");
+            assert_eq!(stop.kind, Kind::Unavailable, "{first}");
+            assert!(stop.detail.contains("not system/init"), "{}", stop.detail);
+            assert_eq!(
+                stopped(&[first, INIT, RESULT]),
+                Kind::Unavailable,
+                "{first}"
+            );
+        }
+        // A bad init after the prefix is still refused.
+        let tools = INIT.replace(r#""tools":[]"#, r#""tools":["Bash"]"#);
+        assert_eq!(stopped(&[UI_INVALIDATE, &tools]), Kind::Unavailable);
     }
 }
