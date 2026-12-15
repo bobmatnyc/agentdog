@@ -101,7 +101,14 @@ impl Receipt {
     pub fn to_json(&self) -> String {
         let (explanation, error) = match &self.outcome {
             Ok(e) => (e.as_ref().map(Explanation::to_json), Value::Null),
-            Err(f) => (None, json!({"kind": f.kind.as_str(), "detail": f.detail})),
+            Err(f) => {
+                let mut e = json!({"kind": f.kind.as_str(), "detail": f.detail});
+                // #15: a plugin refusal names each plugin from the init event.
+                if let Some(p) = &f.plugins {
+                    e["plugins"] = p.to_json();
+                }
+                (None, e)
+            }
         };
         let v = json!({
             "v": 1,
@@ -188,7 +195,11 @@ impl Receipt {
                 );
             }
             Ok(None) => out += "explain    provider is off; deterministic evidence only\n",
-            Err(f) => out += &format!("error      {}: {}\n", f.kind.as_str(), p(&f.detail)),
+            Err(f) => {
+                out += &format!("error      {}: {}\n", f.kind.as_str(), p(&f.detail));
+                // #15: one line per init-event plugin on a plugin refusal.
+                out += &f.plugins.as_ref().map(|l| l.to_text()).unwrap_or_default();
+            }
         }
         out += "evidence\n";
         for e in &inc.evidence {

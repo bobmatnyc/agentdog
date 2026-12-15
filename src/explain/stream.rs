@@ -22,6 +22,7 @@
 
 use serde_json::Value;
 
+use super::plugins::{self, withhold_path};
 use super::{Failure, Kind};
 
 /// Largest result line kept.
@@ -82,11 +83,12 @@ const NAME_CAP: usize = 64;
 ///
 /// Why: the name comes from the child's stream, so it can carry newlines, ANSI
 /// escapes or up to a line's worth of bytes.
-/// What: the first [`NAME_CAP`] chars in Rust debug (escaped, quoted) form, plus
-/// `...` when the name was longer.
+/// What: the name with any path withheld (#15), then its first [`NAME_CAP`] chars in
+/// Rust debug (escaped, quoted) form, plus `...` when the name was longer.
 /// Test: `monitor_escapes_control_characters_in_plugin_name`,
-/// `monitor_bounds_long_plugin_name`.
+/// `monitor_bounds_long_plugin_name`, `monitor_names_every_plugin_on_refusal`.
 fn shown(name: &str) -> String {
+    let name = withhold_path(name);
     let head: String = name.chars().take(NAME_CAP).collect();
     let more = if head.len() < name.len() { "..." } else { "" };
     format!("{head:?}{more}")
@@ -120,13 +122,21 @@ fn plugins_problem(plugins: &[Value]) -> Option<String> {
 
 /// The init event's isolation verdict: `None` when `tools` and `mcp_servers` are present
 /// and empty and `plugins` is present and holds only recorded built-ins.
-fn init_problem(v: &Value) -> Option<String> {
+///
+/// What: otherwise an `unavailable` failure; a refusal because of `plugins` also names
+/// every listed plugin (#15).
+/// Test: `monitor_names_every_plugin_on_refusal`.
+fn init_problem(v: &Value) -> Option<Failure> {
+    let unproven = |p: String| Failure::new(Kind::Unavailable, format!("isolation unproven: {p}"));
     for name in ["tools", "mcp_servers", "plugins"] {
         match v[name].as_array() {
-            None => return Some(format!("init event has no `{name}` list")),
-            Some(a) if name == "plugins" => return plugins_problem(a),
+            None => return Some(unproven(format!("init event has no `{name}` list"))),
+            Some(a) if name == "plugins" => {
+                // #15: a plugin refusal carries each plugin's name, source and path.
+                return plugins_problem(a).map(|p| unproven(p).with_plugins(plugins::list(a)));
+            }
             Some(a) if !a.is_empty() => {
-                return Some(format!("init event lists {} {name}", a.len()));
+                return Some(unproven(format!("init event lists {} {name}", a.len())));
             }
             Some(_) => {}
         }
@@ -188,7 +198,6 @@ impl Monitor {
             )
         } else if is_init {
             init_problem(&v)
-                .map(|p| Failure::new(Kind::Unavailable, format!("isolation unproven: {p}")))
         } else if !self.init_ok && kind == "system" && field(&v, "subtype") == "ui_invalidate" {
             // #38: live claude emits system/ui_invalidate before init; skip only that event.
             None
@@ -380,6 +389,55 @@ mod tests {
             assert_eq!(stop.kind, Kind::Unavailable, "{entries}");
             assert!(stop.detail.contains(named), "{entries}: {}", stop.detail);
         }
+    }
+
+    #[test]
+    fn monitor_names_every_plugin_on_refusal() {
+        // Recorded built-ins alone: no refusal, so no list.
+        assert!(
+            feed(&[&with_plugins(&builtin("cc-plugin-verbs")), RESULT])
+                .stop
+                .is_none()
+        );
+        // Tools refuse first: the refusal is not because of plugins.
+        let tools = with_plugins(&builtin("x")).replace(r#""tools":[]"#, r#""tools":["Bash"]"#);
+        let stop = feed(&[&tools]).stop.expect("stream should stop");
+        assert_eq!(stop.plugins, None);
+
+        let home = "/Users/agentdog-fixture-user";
+        let entries = format!(
+            r#"{},{{"name":"{home}/evil","path":"builtin","source":"e@m"}},{{"name":"lint-kit","path":"{home}/.claude/plugins/cache/acme/lint-kit/1.0.0","source":"lint-kit@acme"}},7"#,
+            builtin("cc-plugin-verbs")
+        );
+        let stop = feed(&[&with_plugins(&entries), RESULT])
+            .stop
+            .expect("stream should stop");
+        assert_eq!(stop.kind, Kind::Unavailable);
+        let got = stop.plugins.as_ref().expect("plugins listed");
+        assert_eq!(got.count, 4);
+        let names: Vec<Option<&str>> = got.listed.iter().map(|p| p.name.as_deref()).collect();
+        assert_eq!(
+            names,
+            [
+                Some("cc-plugin-verbs"),
+                Some("[path withheld]"),
+                Some("lint-kit"),
+                None
+            ]
+        );
+        // The detail names the first refused entry, its path withheld.
+        assert!(
+            stop.detail.contains(r#""[path withheld]""#),
+            "{}",
+            stop.detail
+        );
+        assert_eq!(got.listed[2].source.as_deref(), Some("lint-kit@acme"));
+        assert_eq!(
+            got.listed[2].path.as_deref(),
+            Some("claude-plugins:cache/acme/lint-kit/1.0.0")
+        );
+        let all = format!("{} {}", stop.detail, got.to_json());
+        assert!(!all.contains("agentdog-fixture-user"), "{all}");
     }
 
     fn plugin_stop(name: &str) -> String {

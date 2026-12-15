@@ -197,6 +197,7 @@ fn classify(status: u16, body: &str, secret: &str) -> Failure {
     Failure {
         kind,
         detail: scrub(&detail, Some(secret)),
+        plugins: None,
     }
 }
 
