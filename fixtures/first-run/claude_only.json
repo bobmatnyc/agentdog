@@ -65,6 +65,7 @@
     "mode": "local_rules",
     "transcript_rules": "not_built"
   },
+  "oversize_launchers": [],
   "payload": {
     "agentdog_version": "@VERSION@",
     "explain_keys_set": [],

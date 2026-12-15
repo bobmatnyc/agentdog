@@ -36,6 +36,10 @@ pub struct Found {
     /// Launcher and package scan gaps as `(path, reason)`: a client behind one may be
     /// missed, so an empty signal list is not a clean negative.
     pub gaps: Vec<(PathBuf, &'static str)>,
+    /// #48: launchers found but over the inventory size cap, as `(entry path, bytes)`.
+    /// They are listed apart and are not in `gaps`: the launcher was found, only its
+    /// hash is missing, so no client can hide behind one.
+    pub oversize: Vec<(PathBuf, u64)>,
     /// At least one launcher or package root was scanned (inventory exit 0).
     pub scanned: bool,
 }
@@ -123,9 +127,16 @@ fn detect_with(
         state_dir: None,
     };
     let report = inventory::run(&inv, inventory::Limits::default(), env)?;
+    // #48: an `over_size_cap` gap left by a found launcher does not degrade coverage.
+    let oversize = report.oversize_launchers();
+    let gaps = report
+        .gap_list()
+        .into_iter()
+        .filter(|(p, r)| *r != "over_size_cap" || !oversize.iter().any(|(g, _, _)| g == p));
     let mut found = Found {
         harnesses: report.harnesses().into_iter().collect(),
-        gaps: report.gap_list(),
+        gaps: gaps.collect(),
+        oversize: oversize.into_iter().map(|(_, e, n)| (e, n)).collect(),
         scanned: report.exit_code() == 0,
         ..Found::default()
     };

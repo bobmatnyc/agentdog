@@ -47,6 +47,7 @@
     "mode": "local_rules",
     "transcript_rules": "not_built"
   },
+  "oversize_launchers": [],
   "payload": null,
   "payload_sha256": null,
   "schema": "agentdog.first-run/v1",

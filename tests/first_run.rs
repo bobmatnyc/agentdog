@@ -575,6 +575,69 @@ fn unreadable_roots_degrade_coverage() {
     assert!(t.markers().is_empty(), "ran {:?}", t.markers());
 }
 
+/// One byte over the inventory's 64 MiB per-file hash cap.
+const OVER_CAP: u64 = 64 * 1024 * 1024 + 1;
+
+/// #48: a sparse executable of `OVER_CAP` bytes at `rel`, from a `/bin/sh` child as in
+/// `install_exec` (#55). No data block is written; the scan only reads its size.
+fn install_oversize(t: &Tmp, rel: &str) {
+    let script = format!(
+        "/bin/dd if=/dev/null of=\"$1\" bs=1 seek={OVER_CAP} 2>/dev/null && /bin/chmod 755 \"$1\""
+    );
+    let ok = Command::new("/bin/sh")
+        .args(["-c", &script, "sh"])
+        .arg(t.p(rel))
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "could not write {rel}");
+    assert_eq!(std::fs::metadata(t.p(rel)).unwrap().len(), OVER_CAP);
+}
+
+/// #48: a launcher over the size cap is found and listed with its size, and does not
+/// degrade coverage; any other gap still does, and the oversize launcher stays listed.
+#[test]
+fn oversize_launcher_is_listed_without_degrading_coverage() {
+    let t = Tmp::new("oversize");
+    install_oversize(&t, "home/bin/claude");
+    t.dir("home/.claude/projects");
+    t.codex();
+    let listed = serde_json::json!([{"path": "~/bin/claude", "size_bytes": OVER_CAP}]);
+    let (code, out, err) = t.run(&[]);
+    assert_eq!(code, 0, "{err}");
+    let v = json(&out);
+    assert_eq!(v["state"], "both", "{out}");
+    assert_eq!(v["coverage"], "ok", "{out}");
+    assert_eq!(v["gaps"], serde_json::json!([]), "{out}");
+    assert_eq!(v["oversize_launchers"], listed, "{out}");
+    let signals = v["clients"]["claude_code"]["signals"].to_string();
+    assert!(signals.contains(r#""path":"~/bin/claude""#), "{signals}");
+    let (_, text, _) = t.run(&["--text"]);
+    assert!(text.contains("coverage: ok\n"), "{text}");
+    let line = format!("  OVERSIZE ~/bin/claude {OVER_CAP} bytes (64.0 MiB), not hashed\n");
+    assert!(text.contains(&line) && !text.contains("GAP"), "{text}");
+
+    // Error arm: a second gap kind, a launcher linked outside every root, degrades.
+    install_exec(&t.p("elsewhere"), "#!/bin/sh\nexit 0\n");
+    std::os::unix::fs::symlink(t.p("elsewhere"), t.p("home/bin/codex")).unwrap();
+    let (code, out, err) = t.run(&[]);
+    assert_eq!(code, 0, "{err}");
+    let v = json(&out);
+    assert_eq!(v["coverage"], "degraded", "{out}");
+    assert_eq!(
+        v["gaps"],
+        serde_json::json!([{"path": "~/bin/codex", "reason": "outside_roots"}])
+    );
+    assert_eq!(v["oversize_launchers"], listed, "{out}");
+    let (_, text, _) = t.run(&["--text"]);
+    assert!(text.contains("coverage: degraded\n"), "{text}");
+    assert!(
+        text.contains("GAP outside_roots") && text.contains(&line),
+        "{text}"
+    );
+    assert!(t.markers().is_empty(), "ran {:?}", t.markers());
+}
+
 /// #38: a config error names the offending key or value; a credential-shaped one is
 /// redacted on stderr, for `first-run` and `explain` alike.
 #[test]
