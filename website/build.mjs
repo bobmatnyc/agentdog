@@ -2,7 +2,7 @@ import {cp, mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import MarkdownIt from 'markdown-it';
 import GithubSlugger from 'github-slugger';
-import {esc, repo, roadmap} from './lib/roadmap.js';
+import {esc, repo, roadmapForBuild} from './lib/roadmap.js';
 
 const pages = JSON.parse(await readFile('pages.json', 'utf8'));
 const output = 'dist';
@@ -59,7 +59,7 @@ for (const [slug,title,file] of pages) {
   const source = await readFile(path.join(repository,file),'utf8');
   await page('docs/'+slug, title, '<article><a href="/docs/">← Documentation</a>' + (slug === 'prompt' ? '<h1>' + esc(title) + '</h1>' : '') + render(source,file) + '<p><a href="' + repo + '/blob/main/' + file + '">View source ↗</a></p></article>');
 }
-await page('roadmap','Roadmap and builds','<p class="kicker">ROADMAP</p><h1>Roadmap &amp; builds</h1><p>Explore upcoming capabilities and find macOS and Linux preview downloads.</p><div id="roadmap">' + await roadmap() + '</div><script src="/roadmap-refresh.js" defer></script>');
+await page('roadmap','Roadmap and builds','<p class="kicker">ROADMAP</p><h1>Roadmap &amp; builds</h1><p>Explore upcoming capabilities and find macOS and Linux preview downloads.</p><div id="roadmap">' + await roadmapForBuild() + '</div><script src="/roadmap-refresh.js" defer></script>');
 await Promise.all(['style.css','roadmap-refresh.js','install.js'].map(file => cp(file,path.join(output,file))));
 
 await cp('assets', path.join(output, 'assets'), {recursive:true});

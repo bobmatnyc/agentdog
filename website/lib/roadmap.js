@@ -2,13 +2,40 @@ export const repo = 'https://github.com/bobmatnyc/agentdog';
 const api = 'https://api.github.com/repos/bobmatnyc/agentdog';
 export const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 
+// Thrown when GitHub cannot answer right now (rate limit, outage, network); any other failure is a bug and stays fatal.
+export class GithubUnavailable extends Error {}
+
+// A 403 is a rate limit only with evidence; a token without access also gets 403 and must fail the build.
+async function rateLimitEvidence(response) {
+  const found = [];
+  const remaining = response.headers?.get('x-ratelimit-remaining');
+  if (remaining === '0') found.push('remaining=0');
+  const retry = response.headers?.get('retry-after');
+  if (retry) found.push('retry-after=' + retry);
+  try {
+    if (/rate limit/i.test(await response.text())) found.push('message=rate limit');
+  } catch {}
+  return found.join(', ');
+}
+
 async function collect(resource) {
   const rows = [];
   for (let page = 1; ; page++) {
-    const response = await fetch(api + '/' + resource + '?state=all&per_page=100&page=' + page, {
-      headers: {Accept: 'application/vnd.github+json', ...(process.env.GITHUB_TOKEN && {Authorization: 'Bearer ' + process.env.GITHUB_TOKEN})},
-      signal: AbortSignal.timeout(15000)
-    });
+    let response;
+    try {
+      response = await fetch(api + '/' + resource + '?state=all&per_page=100&page=' + page, {
+        headers: {Accept: 'application/vnd.github+json', ...(process.env.GITHUB_TOKEN && {Authorization: 'Bearer ' + process.env.GITHUB_TOKEN})},
+        signal: AbortSignal.timeout(15000)
+      });
+    } catch (error) {
+      throw new GithubUnavailable('GitHub ' + resource + ' network error: ' + (error?.name || 'Error'));
+    }
+    if (response.status === 429 || response.status >= 500) throw new GithubUnavailable('GitHub ' + resource + ' returned ' + response.status);
+    if (response.status === 403) {
+      const evidence = await rateLimitEvidence(response);
+      if (!evidence) throw new Error('GitHub ' + resource + ' returned 403, which is not a rate limit (check token access, e.g. SSO authorisation)');
+      throw new GithubUnavailable('GitHub ' + resource + ' returned 403 (rate limited: ' + evidence + ')');
+    }
     if (!response.ok) throw new Error('GitHub ' + resource + ' returned ' + response.status);
     const batch = await response.json();
     rows.push(...batch);
@@ -32,4 +59,17 @@ export async function roadmap() {
     (downloads.length ?
       '<ul>' + downloads.map(r => '<li><a href="' + repo + '/releases/tag/' + encodeURIComponent(r.tag_name) + '">' + esc(r.name || r.tag_name) + '</a></li>').join('') + '</ul>' :
       '<p>Preview downloads for macOS and Linux will appear here when available.</p>') + '</section>';
+}
+
+export const roadmapFallback = '<section class="group" id="roadmap-unavailable"><h2>Roadmap unavailable</h2><p>The roadmap could not be loaded at build time; see <a href="' + repo + '/issues">GitHub issues</a>.</p></section><section id="builds" class="group"><h2>Release builds</h2><p>See <a href="' + repo + '/releases">GitHub releases</a>.</p></section>';
+
+// Build-time wrapper: a rate limit or outage renders an explicit notice; every other error still fails the build.
+export async function roadmapForBuild(warn = console.warn) {
+  try {
+    return await roadmap();
+  } catch (error) {
+    if (!(error instanceof GithubUnavailable)) throw error;
+    warn('warning: roadmap not loaded: ' + error.message);
+    return roadmapFallback;
+  }
 }
