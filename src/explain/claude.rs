@@ -389,9 +389,17 @@ mod tests {
             r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"{answer}","permission_denials":[],"modelUsage":{{"claude-test":{{}}}}}}"#
         );
         let check = |t: &str| incident::validate(t, &inc);
-        let (model, _, r) = parse_result(&ok, &check);
+        let (model, usage, r) = parse_result(&ok, &check);
         assert_eq!(model.as_deref(), Some("claude-test"));
         assert!(r.is_ok(), "{r:?}");
+        // #38: usage is read when reported, and unknown (not 0) when not.
+        assert_eq!(usage, Usage::default());
+        let used = ok.replace(
+            "\"num_turns\":1",
+            "\"num_turns\":1,\"usage\":{\"input_tokens\":7,\"output_tokens\":3}",
+        );
+        let (_, usage, _) = parse_result(&used, &check);
+        assert_eq!((usage.input, usage.output), (Some(7), Some(3)));
         let cases = [
             (ok.replace("\"num_turns\":1", "\"num_turns\":3"), Kind::ToolActivity),
             (
