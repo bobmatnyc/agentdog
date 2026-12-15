@@ -285,30 +285,57 @@ mod tests {
         false
     }
 
+    /// Kills the escaped grandchild and removes its directory on drop, so a failing
+    /// assertion never leaks a 30 s sleeper.
+    struct Escaped {
+        dir: std::path::PathBuf,
+        pid: Option<libc::pid_t>,
+    }
+
+    impl Drop for Escaped {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid {
+                // SAFETY: the test's own escaped grandchild.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     /// #3: a grandchild that leaves the group with setsid and keeps stdout open must not
     /// hold the call past its time limit.
     #[test]
     fn run_does_not_wait_for_setsid_grandchild() {
         let dir = std::env::temp_dir().join(format!("agentdog-setsid-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let mut escaped = Escaped {
+            dir: dir.clone(),
+            pid: None,
+        };
         let pidfile = dir.join("gc.pid");
+        let tmpfile = dir.join("gc.tmp");
+        // #53: `sh` must not exit, and so trigger the group kill, until the
+        // grandchild has left the group; a fixed sleep lost that race under load. The pidfile
+        // appears by rename only after setsid, so its presence means the grandchild escaped.
         let script = format!(
-            "/usr/bin/perl -e 'use POSIX; POSIX::setsid(); open(F, \">{}\"); print F $$; close F; exec \"/bin/sleep\", \"30\"' &\nsleep 0.3; echo early; exit 0",
-            pidfile.display()
+            "/usr/bin/perl -e 'use POSIX; POSIX::setsid(); open(F, \">{tmp}\"); print F $$; close F; rename(\"{tmp}\", \"{pid}\"); exec \"/bin/sleep\", \"30\"' &\nwhile [ ! -f {pid} ]; do sleep 0.05; done; echo early; exit 0",
+            tmp = tmpfile.display(),
+            pid = pidfile.display()
         );
         let start = Instant::now();
         let got = run(sh(&script), b"", Duration::from_secs(2), 64);
         let took = start.elapsed();
         let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
-            .unwrap()
+            .expect("grandchild never left the group")
             .trim()
             .parse()
             .unwrap();
-        // SAFETY: the test's own escaped grandchild.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got.unwrap_err(), ChildError::Timeout);
+        escaped.pid = Some(pid);
         assert!(took < Duration::from_secs(5), "waited {took:?}");
+        assert_eq!(got.unwrap_err(), ChildError::Timeout);
+        // SAFETY: signal 0 only probes for existence.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(alive, "grandchild {pid} did not survive the group kill");
     }
 
     /// #3: a `false` from the line callback kills the group before the child's next line.
