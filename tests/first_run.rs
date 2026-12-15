@@ -1134,3 +1134,88 @@ fn typeahead_does_not_answer_the_second_prompt() {
         "the type-ahead wrote the config"
     );
 }
+
+/// Temp files a write left in `dir`.
+#[cfg(feature = "hosted-explain")]
+fn temp_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect()
+}
+
+/// #38: a config changed between the proposal and the second `y` is refused as
+/// `changed_since_read`; the new content stays and no temp file is left.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn config_changed_before_the_write_is_refused() {
+    let t = Tmp::new("assist-changed");
+    t.claude();
+    t.recording_claude("path/claude", &setup_stream(GOOD_PROPOSAL));
+    t.write("cfg.toml", "provider = \"off\"\n");
+    let cfg = t.p("cfg.toml");
+    let edited = "provider = \"off\"\nmodel = \"edited-meanwhile\"\n";
+    let edit = || t.write("cfg.toml", edited);
+    let steps = [
+        Step::now(b"y\n"),
+        Step {
+            wait: Wait::Prompts(2),
+            before: Some(&edit),
+            input: b"y\n",
+        },
+    ];
+    let (code, tty, _) = t.dialog(&["--json", "--config", cfg.to_str().unwrap()], &steps, true);
+    assert_eq!(code, 0);
+    let a = &json_in(&tty)["assist"];
+    assert_eq!(a["confirmation"], "accepted", "{a}");
+    assert_eq!(a["write_error"], "changed_since_read", "{a}");
+    assert_eq!(a["config_written"], false);
+    assert!(
+        a["detail"]
+            .as_str()
+            .unwrap()
+            .contains("changed since it was read"),
+        "{a}"
+    );
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), edited);
+    assert!(temp_files(&t.0).is_empty(), "{:?}", temp_files(&t.0));
+}
+
+/// #38: a directory that refuses the new file is a typed `io` failure, reported as not
+/// written; the original stays and no temp file is left.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn unwritable_config_dir_is_a_typed_failure() {
+    let t = Tmp::new("assist-rodir");
+    t.claude();
+    t.recording_claude("path/claude", &setup_stream(GOOD_PROPOSAL));
+    t.dir("conf");
+    t.write("conf/cfg.toml", "provider = \"off\"\n");
+    let mode = |m: u32| {
+        std::fs::set_permissions(t.p("conf"), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o555);
+    let cfg = t.p("conf/cfg.toml");
+    let args = ["--json", "--config", cfg.to_str().unwrap()];
+    let (code, tty, _) = t.dialog(&args, &yes_then(b"y\n"), true);
+    mode(0o755);
+    assert_eq!(code, 0);
+    let a = &json_in(&tty)["assist"];
+    assert_eq!(a["confirmation"], "accepted", "{a}");
+    assert_eq!(a["write_error"], "io", "{a}");
+    assert_eq!(a["config_written"], false);
+    assert!(
+        a["detail"].as_str().unwrap().contains("permission denied"),
+        "{a}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        "provider = \"off\"\n"
+    );
+    assert!(
+        temp_files(&t.p("conf")).is_empty(),
+        "{:?}",
+        temp_files(&t.p("conf"))
+    );
+}
