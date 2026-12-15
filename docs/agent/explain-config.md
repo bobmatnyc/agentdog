@@ -113,6 +113,8 @@ The prompt template is [explain.md](explain.md), compiled into the binary. The m
 
 The receipt holds `status`, `provider`, `model`, `agentdog.version` and `agentdog.build_sha`, `transport` (path and version line), `auth` and `limits` (Bedrock: `bedrock_api_key` and the credential-chain limit; otherwise `null` and `[]`), `managed_policy` (Claude Code only; otherwise `null`), `latency_ms`, `explanation` or `error` (`kind`, `detail`), the incident header with the redaction rules hit, and the redacted `evidence`.
 
+`usage` holds the tokens the provider reported: `{"status", "input", "output", "cached"}`. `status` is `reported` only when both input and output were reported; otherwise it is `unknown`, and a count the provider did not send as a non-negative integer is `null`. A count is never 0 by default; a reported 0 stays 0. `off` and every failed call give `unknown` with all counts `null`. Sources: OpenRouter and Fireworks `usage.prompt_tokens`, `completion_tokens` and `prompt_tokens_details.cached_tokens`; Bedrock `usage.inputTokens`, `outputTokens` and `cacheReadInputTokens`; Claude Code `usage.input_tokens`, `output_tokens` and `cache_read_input_tokens`. The text receipt prints `tokens     in N out N cached N`, `unknown` in place of a missing count, and `tokens     unknown` when nothing was reported. The receipt stays `"v": 1`.
+
 | `status` | Meaning |
 | --- | --- |
 | `ok` | schema-checked explanation |
