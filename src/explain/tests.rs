@@ -9,7 +9,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -97,9 +96,27 @@ impl Tmp {
         p
     }
 
+    /// An executable `#!/bin/sh` script, written with mode 0755 by a child process.
+    // #55: a file this process holds open for writing is copied into any child that a
+    // sibling test forks at that moment, and exec of the file then fails with ETXTBSY
+    // until that child execs. A `/bin/sh` child writes the file instead, so its write
+    // descriptor never exists in this process.
     fn script(&self, name: &str, body: &str) -> PathBuf {
-        let p = self.write(name, &format!("#!/bin/sh\n{body}\n"));
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        use std::io::Write;
+        let p = self.0.join(name);
+        let mut sh = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/cat > \"$1\" && /bin/chmod 755 \"$1\"", "sh"])
+            .arg(&p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let text = format!("#!/bin/sh\n{body}\n");
+        sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(
+            sh.wait().unwrap().success(),
+            "could not write {}",
+            p.display()
+        );
         p
     }
 
