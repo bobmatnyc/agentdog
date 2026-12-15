@@ -206,13 +206,18 @@ fn write_config(path: &Path, expected: &str, text: &str) -> Result<(), (WriteErr
         name.to_string_lossy(),
         std::process::id()
     ));
-    let written = std::fs::OpenOptions::new()
+    // #38: a temp name that already exists is not this call's file: leave it alone.
+    let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+        .map_err(io)?;
+    let written = f
+        .write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
+    // Only the file this call created is removed.
     written.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io(e)
@@ -480,6 +485,22 @@ mod tests {
         std::fs::write(&plain, old).unwrap();
         write_config(&plain, old, new).unwrap();
         assert_eq!(std::fs::read_to_string(&plain).unwrap(), new);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #38: a temp file this call did not create is left as it was.
+    #[test]
+    fn write_keeps_a_temp_file_it_did_not_create() {
+        let d = tmp("eexist");
+        let cfg = d.join("cfg.toml");
+        let old = "provider = \"off\"\n";
+        std::fs::write(&cfg, old).unwrap();
+        let other = d.join(format!(".cfg.toml.agentdog-{}.tmp", std::process::id()));
+        std::fs::write(&other, "not ours").unwrap();
+        let err = write_config(&cfg, old, "provider = \"claude-code\"\n").unwrap_err();
+        assert_eq!(err.0, WriteError::Io, "{err:?}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "not ours");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), old);
         let _ = std::fs::remove_dir_all(&d);
     }
 
