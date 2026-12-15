@@ -18,7 +18,7 @@ use super::child::{self, ChildError};
 use super::config::{Config, Credential, Provider};
 use super::incident::{self, Incident};
 use super::prompt::Prompt;
-use super::{Call, Failure, Host, Kind, Transport, scrub};
+use super::{Call, Failure, Host, Kind, Transport, Usage, scrub};
 
 /// Searched in order when `curl_path` is not configured. `PATH` is never consulted.
 pub const SYSTEM_CURL: [&str; 2] = ["/usr/bin/curl", "/bin/curl"];
@@ -200,18 +200,46 @@ fn classify(status: u16, body: &str, secret: &str) -> Failure {
     }
 }
 
-/// Pulls the answer text and reported model out of a 2xx body.
-fn answer(provider: Provider, body: &str) -> Option<(String, Option<String>)> {
+/// The answer text, reported model and token usage of a 2xx body.
+type Answer = (String, Option<String>, Usage);
+
+/// Pulls the answer text, reported model and usage out of a 2xx body.
+///
+/// What (#43): usage comes from Bedrock Converse `usage.inputTokens`/`outputTokens`/
+/// `cacheReadInputTokens`, or OpenAI-compatible `usage.prompt_tokens`/
+/// `completion_tokens`/`prompt_tokens_details.cached_tokens`; see [`Usage::read`].
+/// Test: `usage_is_reported_per_provider_in_json_and_text`.
+fn answer(provider: Provider, body: &str) -> Option<Answer> {
     let v: Value = serde_json::from_str(body).ok()?;
     if provider == Provider::Bedrock {
         let text = v["output"]["message"]["content"]
             .as_array()?
             .iter()
             .find_map(|c| c["text"].as_str())?;
-        return Some((text.to_string(), None));
+        let usage = Usage::read(
+            &v,
+            [
+                "/usage/inputTokens",
+                "/usage/outputTokens",
+                "/usage/cacheReadInputTokens",
+            ],
+        );
+        return Some((text.to_string(), None, usage));
     }
     let text = v["choices"][0]["message"]["content"].as_str()?;
-    Some((text.to_string(), v["model"].as_str().map(str::to_string)))
+    let usage = Usage::read(
+        &v,
+        [
+            "/usage/prompt_tokens",
+            "/usage/completion_tokens",
+            "/usage/prompt_tokens_details/cached_tokens",
+        ],
+    );
+    Some((
+        text.to_string(),
+        v["model"].as_str().map(str::to_string),
+        usage,
+    ))
 }
 
 /// Sends one request and returns the response body or a typed failure.
@@ -283,6 +311,7 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
         model: Some(model.clone()),
         transport: None,
         policy: None,
+        usage: Usage::default(),
         result: Err(Failure::new(Kind::ProviderError, "not attempted")),
     };
     let curl = match discover_curl(cfg.curl_path.as_deref(), &SYSTEM_CURL) {
@@ -300,7 +329,7 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
         let secret = read_secret(cfg, host)?;
         let (url, body) = request(cfg, &model, prompt);
         let response = send(cfg, &curl, &url, &body, &secret)?;
-        let (text, reported) = answer(cfg.provider, &response).ok_or_else(|| {
+        let (text, reported, usage) = answer(cfg.provider, &response).ok_or_else(|| {
             Failure::new(
                 Kind::InvalidResponse,
                 "response lacks a message content string",
@@ -309,6 +338,8 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
         if let Some(m) = reported {
             call.model = Some(scrub(&m, Some(&secret)));
         }
+        // #43: the receipt records what the provider reported, never a default 0.
+        call.usage = usage;
         incident::validate(&text, incident).map_err(|e| Failure::new(Kind::InvalidResponse, e))
     })();
     call

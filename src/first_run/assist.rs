@@ -280,7 +280,7 @@ impl Report {
                 "path": self.show(Path::new(&t.path)),
                 "version": safe(&t.version, 128),
             })),
-            "tokens": {"input": out.usage.input, "output": out.usage.output},
+            "tokens": {"input": out.call.usage.input, "output": out.call.usage.output},
             "proposal": null,
             "confirmation": "not_asked",
             "config_written": false,

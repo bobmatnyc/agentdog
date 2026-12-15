@@ -38,7 +38,7 @@ pub(crate) use config::keys_set;
 // #38: first-run validates a setup proposal with the config parser and makes its one
 // setup call through the `claude -p` adapter.
 #[cfg(feature = "hosted-explain")]
-pub(crate) use claude::{Outcome as SetupOutcome, Usage};
+pub(crate) use claude::Outcome as SetupOutcome;
 #[cfg(feature = "hosted-explain")]
 pub(crate) use config::parse as parse_config;
 // #26: the account cloud readers reuse the config value parser.
@@ -198,6 +198,38 @@ pub struct Transport {
     pub version: String,
 }
 
+/// Token counts a provider reported for one call; `None` where it reported none.
+///
+/// Why (#43): the receipt must say what a call cost, and a missing count must never read
+/// as 0.
+/// What: [`Usage::read`] takes each count from one JSON pointer, only when the value is a
+/// non-negative integer; a string, float or negative value stays `None`.
+/// Test: `usage_is_reported_per_provider_in_json_and_text`,
+/// `usage_is_unknown_when_absent_partial_malformed_or_failed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cached: Option<u64>,
+}
+
+impl Usage {
+    /// Reads input, output and cached counts at the JSON pointers `[input, output, cached]`.
+    pub(crate) fn read(v: &serde_json::Value, pointers: [&str; 3]) -> Usage {
+        let at = |p: &str| v.pointer(p).and_then(serde_json::Value::as_u64);
+        Usage {
+            input: at(pointers[0]),
+            output: at(pointers[1]),
+            cached: at(pointers[2]),
+        }
+    }
+
+    /// `true` only when both input and output were reported.
+    pub fn reported(&self) -> bool {
+        self.input.is_some() && self.output.is_some()
+    }
+}
+
 /// What a provider adapter returns. `T` is the checked answer: an explanation, or
 /// (#38) a first-run setup proposal.
 #[derive(Debug)]
@@ -206,6 +238,8 @@ pub struct Call<T = Explanation> {
     pub transport: Option<Transport>,
     /// Claude Code managed-policy pre-flight rows; `None` for other providers.
     pub policy: Option<Vec<policy::Check>>,
+    // #43: token counts the provider reported, whatever the result.
+    pub usage: Usage,
     pub result: Result<T, Failure>,
 }
 
@@ -304,6 +338,10 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
             receipt.model = call.model.or(receipt.model);
             receipt.transport = call.transport;
             receipt.managed_policy = call.policy;
+            // #43: a failed call reports no usage; only a checked answer carries counts.
+            if call.result.is_ok() {
+                receipt.usage = call.usage;
+            }
             receipt.outcome = call.result.map(Some);
         }
         Err(f) => receipt.outcome = Err(f),
@@ -343,10 +381,10 @@ pub(crate) fn setup_call<T>(
                 model: None,
                 transport: None,
                 policy: None,
+                usage: Usage::default(),
                 result: Err(f),
             },
             started: false,
-            usage: Usage::default(),
         },
     }
 }
@@ -378,6 +416,7 @@ fn hosted_call(
         model: None,
         transport: None,
         policy: None,
+        usage: Usage::default(),
         result: Err(Failure::new(
             Kind::Unavailable,
             local_build_refusal(cfg.provider).unwrap_or_default(),
