@@ -14,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$app/Contents/"{MacOS,Resources,Helpers}
 cp "$cli" "$app/Contents/Helpers/agentdog"
 for arch in arm64 x86_64; do
-    xcrun swiftc -O -target "$arch-apple-macos11.0" "$src/main.swift" -o "$tmp/$arch"
+    xcrun swiftc -O -target "$arch-apple-macos11.0" "$src/main.swift" "$src/SourceLights.swift" -o "$tmp/$arch"
 done
 lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$app/Contents/MacOS/AgentDog"
 mkdir "$tmp/AgentDog.iconset"

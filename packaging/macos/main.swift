@@ -53,6 +53,7 @@ final class Monitor: ObservableObject {
     @Published var healthError: String?
     @Published var modelError: String?
     @Published var interval = UserDefaults.standard.object(forKey: "refreshSeconds") as? Int ?? 60
+    let activity = SourceActivity()
     private var timer: Timer?
 
     private func read<T: Decodable>(_ command: String, as: T.Type, completion: @escaping (Result<T, Error>) -> Void) {
@@ -65,6 +66,7 @@ final class Monitor: ObservableObject {
                 task.standardOutput = output
                 task.standardError = FileHandle.nullDevice
                 try task.run()
+                activityLog.debug("collector started \(command, privacy: .public)")
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 task.waitUntilExit()
                 guard task.terminationStatus == 0 else { throw NSError(domain: "AgentDog", code: Int(task.terminationStatus)) }
@@ -85,6 +87,7 @@ final class Monitor: ObservableObject {
             switch result {
             case .success(let sample):
                 self.snapshot = sample
+                self.activity.record(.host)
                 self.healthError = nil
                 self.observe("waveform.path.ecg", "Host health sampled", "\(sample.available) of \(sample.measurements.count) readings available")
             case .failure:
@@ -101,6 +104,7 @@ final class Monitor: ObservableObject {
             switch result {
             case .success(let report):
                 self.modelError = nil
+                self.activity.record(.models)
                 self.models = report
                 self.observe("cpu", "Model scan completed", "\(report.models.count) model records from local sources")
             case .failure:
@@ -183,7 +187,29 @@ struct Panel: View {
                     }
                 }.frame(width: 66, height: 66)
             }
+            Rectangle().fill(Color.white.opacity(0.15)).frame(height: 1)
+            HStack(spacing: 6) {
+                SourceLight(label: "Host", status: hostLightStatus,
+                            symbol: monitor.healthError != nil ? "exclamationmark.triangle" : sample == nil ? "circle" : "circle.fill",
+                            color: monitor.healthError != nil ? .orange : mint, source: .host, activity: monitor.activity)
+                SourceLight(label: "Models", status: modelLightStatus,
+                            symbol: monitor.modelError != nil ? "exclamationmark.triangle" : monitor.scanning ? "circle.lefthalf.fill" : monitor.models == nil ? "circle" : "circle.fill",
+                            color: monitor.modelError != nil ? .orange : mint, source: .models, activity: monitor.activity)
+                SourceLight(label: "Enforcement", status: "Unverified", symbol: "minus",
+                            color: .white.opacity(0.65), activity: monitor.activity)
+            }
         }.foregroundColor(.white).padding(18).background(navy)
+    }
+    private var hostLightStatus: String {
+        if monitor.reading { return "Sampling" }
+        if monitor.healthError != nil { return "Unavailable" }
+        guard let stamp = sample?.collected_at, let date = ISO8601DateFormatter().date(from: stamp) else { return "Waiting" }
+        return timeFormat.string(from: date)
+    }
+    private var modelLightStatus: String {
+        if monitor.scanning { return "Scanning" }
+        if monitor.modelError != nil { return "Unavailable" }
+        return monitor.activity.lastModelScan.map { timeFormat.string(from: $0) } ?? "On demand"
     }
     private func bytes(_ value: Double?) -> String {
         guard let value = value else { return "—" }
