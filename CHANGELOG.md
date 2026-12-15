@@ -10,6 +10,7 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 - First-run Claude Code assist with one call and a confirmed write. ([#45](https://github.com/bobmatnyc/agentdog/pull/45), [#38](https://github.com/bobmatnyc/agentdog/issues/38))
 - First-run detection, consent and decline path for `agentdog`. ([#38](https://github.com/bobmatnyc/agentdog/issues/38))
 - Inventory lists oversize launchers apart from first-run coverage gaps. ([#57](https://github.com/bobmatnyc/agentdog/pull/57), [#48](https://github.com/bobmatnyc/agentdog/issues/48))
+- Inventory refuses hard-linked manifests and launchers, reported as a `hard_linked` gap. ([#58](https://github.com/bobmatnyc/agentdog/pull/58), [#13](https://github.com/bobmatnyc/agentdog/issues/13))
 - Codex session reader for `agentdog models`. ([#33](https://github.com/bobmatnyc/agentdog/issues/33))
 - Finder app packaging (`packaging/macos/build-app.sh`) with a local health window, and notarized 0.8.0 disk image listings.
 
