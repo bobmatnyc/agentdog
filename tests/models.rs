@@ -15,6 +15,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
+// #44: the shared real-curl resolver, also used by tests/explain.rs.
+#[path = "common/curl.rs"]
+#[allow(dead_code)]
+mod curl;
+
 struct Tmp(PathBuf);
 
 impl Tmp {
@@ -505,6 +510,17 @@ fn explain_hosted_provider_matches_the_build() {
         env!("CARGO_MANIFEST_DIR"),
         "/fixtures/incidents/build-oom.json"
     );
+    // #44: name a curl the test resolved itself (env, PATH, fixed paths); product discovery
+    // checks only /usr/bin and /bin, which a host such as EVO lacks.
+    let config = t.0.join("agentdog.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[explain]\ncurl_path = \"{}\"\n",
+            curl::real_curl(&t.0.join("no-shim"))
+        ),
+    )
+    .unwrap();
     let (code, out, err) = agentdog(
         &t,
         &[
@@ -513,6 +529,8 @@ fn explain_hosted_provider_matches_the_build() {
             incident,
             "--provider",
             "openrouter",
+            "--config",
+            config.to_str().unwrap(),
         ],
     );
     if cfg!(feature = "hosted-explain") {
