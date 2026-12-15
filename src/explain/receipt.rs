@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::config::{AWS_CHAIN_UNSUPPORTED, Provider};
 use super::incident::{Explanation, Incident};
 use super::policy::{Check, State};
-use super::{Failure, Transport};
+use super::{Failure, Transport, Usage};
 use crate::inventory::printable;
 
 /// One explain result. `outcome` is `Ok(None)` when the provider is off.
@@ -20,6 +20,8 @@ pub struct Receipt {
     pub latency_ms: Option<u128>,
     /// Claude Code managed-policy pre-flight; `None` when it did not run. See #3.
     pub managed_policy: Option<Vec<Check>>,
+    /// #43: reported token counts; all `None` for `off` and for every failure.
+    pub usage: Usage,
     pub outcome: Result<Option<Explanation>, Failure>,
 }
 
@@ -40,6 +42,7 @@ impl Receipt {
             transport: None,
             latency_ms: None,
             managed_policy: None,
+            usage: Usage::default(),
             outcome: Ok(None),
         }
     }
@@ -66,6 +69,35 @@ impl Receipt {
         }
     }
 
+    /// #43: `reported` only when both input and output counts were reported.
+    pub fn usage_status(&self) -> &'static str {
+        if self.usage.reported() {
+            "reported"
+        } else {
+            "unknown"
+        }
+    }
+
+    /// #43: one `tokens` line; a missing count prints `unknown`, never 0.
+    fn tokens_line(&self) -> String {
+        let u = &self.usage;
+        if u.input.is_none() && u.output.is_none() && u.cached.is_none() {
+            return "tokens     unknown\n".into();
+        }
+        let n = |c: Option<u64>| c.map_or("unknown".to_string(), |n| n.to_string());
+        let counts = format!(
+            "in {} out {} cached {}",
+            n(u.input),
+            n(u.output),
+            n(u.cached)
+        );
+        if u.reported() {
+            format!("tokens     {counts}\n")
+        } else {
+            format!("tokens     unknown; {counts}\n")
+        }
+    }
+
     pub fn to_json(&self) -> String {
         let (explanation, error) = match &self.outcome {
             Ok(e) => (e.as_ref().map(Explanation::to_json), Value::Null),
@@ -82,6 +114,13 @@ impl Receipt {
             "auth": self.auth(),
             "limits": self.limits(),
             "latency_ms": self.latency_ms,
+            // #43: additive key; `v` stays 1.
+            "usage": {
+                "status": self.usage_status(),
+                "input": self.usage.input,
+                "output": self.usage.output,
+                "cached": self.usage.cached,
+            },
             "managed_policy": self.managed_policy.as_ref().map(|c| c.iter().map(|c| json!({
                 "path": c.path,
                 "state": c.state_str(),
@@ -134,6 +173,7 @@ impl Receipt {
         if let Some(t) = &self.transport {
             out += &format!("transport  {} ({})\n", p(&t.path), p(&t.version));
         }
+        out += &self.tokens_line();
         match &self.outcome {
             Ok(Some(e)) => {
                 out += &format!("summary    {}\n", p(&e.summary));

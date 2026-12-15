@@ -24,7 +24,7 @@ use super::config::Config;
 use super::incident::{self, Incident};
 use super::prompt::Prompt;
 use super::stream::Monitor;
-use super::{Call, Failure, Host, Kind, Transport, policy, scrub};
+use super::{Call, Failure, Host, Kind, Transport, Usage, policy, scrub};
 
 /// Variables copied from the host; everything else is cleared. The CLI needs these to
 /// find its own login and locale; no Agentdog credential is among them.
@@ -164,13 +164,6 @@ fn error_kind(text: &str) -> Kind {
     }
 }
 
-/// Token counts a `result` event reports in `usage`; `None` where it reports none.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub input: Option<u64>,
-    pub output: Option<u64>,
-}
-
 /// What [`parse_result`] read: the reported model, usage, and the checked answer.
 type Parsed<T> = (Option<String>, Usage, Result<T, Failure>);
 
@@ -197,10 +190,15 @@ fn parse_result<T>(raw: &str, check: &dyn Fn(&str) -> Result<T, String>) -> Pars
         .and_then(|m| m.keys().next())
         .map(|k| scrub(k, None));
     // #38: first-run records the tokens a call used when the CLI reports them.
-    let usage = Usage {
-        input: v["usage"]["input_tokens"].as_u64(),
-        output: v["usage"]["output_tokens"].as_u64(),
-    };
+    // #43: explain records them too, with cache reads as `cached`.
+    let usage = Usage::read(
+        &v,
+        [
+            "/usage/input_tokens",
+            "/usage/output_tokens",
+            "/usage/cache_read_input_tokens",
+        ],
+    );
     let turns = v["num_turns"].as_u64();
     let denials = v["permission_denials"]
         .as_array()
@@ -234,15 +232,14 @@ pub fn explain(cfg: &Config, prompt: &Prompt, incident: &Incident, host: &dyn Ho
     run(cfg, &prompt.system, &prompt.user, host, &check).call
 }
 
-/// What [`run`] did: the call, whether a `claude -p` process was started, and the
-/// token counts its result reported.
+/// What [`run`] did: the call (#43: with the token counts its result reported) and
+/// whether a `claude -p` process was started.
 #[derive(Debug)]
 pub struct Outcome<T> {
     pub call: Call<T>,
     /// `true` once the one `claude -p` process was spawned; the `--version` probe and a
     /// policy refusal do not count.
     pub started: bool,
-    pub usage: Usage,
 }
 
 /// One call through `claude -p`, its answer text checked by `check`.
@@ -270,6 +267,7 @@ pub fn run<T>(
         model: cfg.model.clone(),
         transport: None,
         policy: None,
+        usage: Usage::default(),
         result: Err(Failure::new(Kind::ProviderError, "not attempted")),
     };
     let Some(exe) = discover(cfg, host) else {
@@ -280,7 +278,6 @@ pub fn run<T>(
         return Outcome {
             call,
             started: false,
-            usage: Usage::default(),
         };
     };
     let checks = policy::check(&host.managed_policy());
@@ -291,7 +288,6 @@ pub fn run<T>(
         return Outcome {
             call,
             started: false,
-            usage: Usage::default(),
         };
     }
     let dir = match WorkDir::new() {
@@ -304,7 +300,6 @@ pub fn run<T>(
             return Outcome {
                 call,
                 started: false,
-                usage: Usage::default(),
             };
         }
     };
@@ -337,14 +332,9 @@ pub fn run<T>(
     let ran = child::run_lines(cmd, user.as_bytes(), timeout, OUTPUT_MAX, on_line);
     // A spawn error means no process ran; any other outcome had one.
     let started = !matches!(ran, Err(ChildError::Spawn(_)));
-    let mut usage = Usage::default();
     let Ok(monitor) = monitor.lock() else {
         call.result = Err(Failure::new(Kind::ProviderError, "stream monitor poisoned"));
-        return Outcome {
-            call,
-            started,
-            usage,
-        };
+        return Outcome { call, started };
     };
     call.result = match ran {
         Err(ChildError::Stopped) => Err(monitor.stop.clone().unwrap_or_else(|| {
@@ -365,7 +355,7 @@ pub fn run<T>(
         Ok(done) => match monitor.finish() {
             Ok(raw) => {
                 let (model, used, result) = parse_result(raw, check);
-                usage = used;
+                call.usage = used;
                 if model.is_some() {
                     call.model = model;
                 }
@@ -381,11 +371,7 @@ pub fn run<T>(
             Err(f) => Err(f),
         },
     };
-    Outcome {
-        call,
-        started,
-        usage,
-    }
+    Outcome { call, started }
 }
 
 #[cfg(test)]
@@ -412,6 +398,8 @@ mod tests {
         );
         let (_, usage, _) = parse_result(&used, &check);
         assert_eq!((usage.input, usage.output), (Some(7), Some(3)));
+        // #43: cache reads are `cached`; absent, they stay unknown.
+        assert_eq!(usage.cached, None);
         let cases = [
             (ok.replace("\"num_turns\":1", "\"num_turns\":3"), Kind::ToolActivity),
             (
