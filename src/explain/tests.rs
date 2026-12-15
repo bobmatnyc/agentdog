@@ -867,3 +867,194 @@ fn local_build_refuses_hosted_providers() {
         assert!(["off", "unavailable"].contains(&r.status()), "{name}");
     }
 }
+
+/// #43: `body` (a JSON object) with `usage` set to `usage`.
+fn with_usage(body: &str, usage: Value) -> String {
+    let mut v: Value = serde_json::from_str(body).unwrap();
+    v["usage"] = usage;
+    v.to_string()
+}
+
+/// #43: the receipt's `usage` object and its one `tokens` text line.
+fn usage_of(r: &Receipt) -> (Value, String) {
+    let line = r
+        .to_text()
+        .lines()
+        .find(|l| l.starts_with("tokens "))
+        .unwrap_or("<no tokens line>")
+        .to_string();
+    (receipt_json(r)["usage"].clone(), line)
+}
+
+/// #43: each provider's reported counts reach the JSON and text receipt exactly; a
+/// reported 0 stays 0 and an absent cache count is null.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn usage_is_reported_per_provider_in_json_and_text() {
+    let cases = [
+        (
+            "openrouter",
+            with_usage(
+                &openai_body(&good_answer()),
+                json!({"prompt_tokens":1200,"completion_tokens":85,"total_tokens":1285,
+                    "prompt_tokens_details":{"cached_tokens":1024}}),
+            ),
+            json!({"status":"reported","input":1200,"output":85,"cached":1024}),
+            "tokens     in 1200 out 85 cached 1024",
+        ),
+        (
+            "fireworks",
+            with_usage(
+                &openai_body(&good_answer()),
+                json!({"prompt_tokens":640,"completion_tokens":72,"total_tokens":712}),
+            ),
+            json!({"status":"reported","input":640,"output":72,"cached":null}),
+            "tokens     in 640 out 72 cached unknown",
+        ),
+        (
+            "bedrock",
+            with_usage(
+                &bedrock_body(&good_answer()),
+                json!({"inputTokens":900,"outputTokens":60,"totalTokens":960,
+                    "cacheReadInputTokens":0}),
+            ),
+            json!({"status":"reported","input":900,"output":60,"cached":0}),
+            "tokens     in 900 out 60 cached 0",
+        ),
+    ];
+    for (provider, body, want, line) in cases {
+        let t = Tmp::new(&format!("usage-{provider}"));
+        let curl = fake_curl(&t);
+        respond(&t, 200, &body, 0);
+        let r = explain_with(
+            &t,
+            &http_config(provider, &curl),
+            &TestHost::with_canary(),
+            None,
+        );
+        assert_eq!(r.status(), "ok", "{provider}");
+        assert_eq!(usage_of(&r), (want, line.to_string()), "{provider}");
+    }
+
+    let t = Tmp::new("usage-claude");
+    let event = with_usage(
+        &claude_result_event(&good_answer()),
+        json!({"input_tokens":7,"output_tokens":3,"cache_read_input_tokens":2048}),
+    );
+    t.write("response", &format!("{CLAUDE_INIT}\n{event}\n"));
+    let tail = format!("/bin/cat {}/response", t.0.display());
+    let exe = fake_claude(&t, &tail);
+    let config = format!(
+        "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = 10\n",
+        exe.display()
+    );
+    let r = explain_with(&t, &config, &TestHost::with_canary(), None);
+    assert_eq!(r.status(), "ok");
+    assert_eq!(
+        usage_of(&r),
+        (
+            json!({"status":"reported","input":7,"output":3,"cached":2048}),
+            "tokens     in 7 out 3 cached 2048".to_string()
+        )
+    );
+}
+
+/// #43: no usage, a partial or malformed usage, and every failed or off call give
+/// `status: unknown`; only values the provider sent as integers appear, never a 0.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn usage_is_unknown_when_absent_partial_malformed_or_failed() {
+    let unknown = json!({"status":"unknown","input":null,"output":null,"cached":null});
+    let full = json!({"prompt_tokens":1200,"completion_tokens":85,
+        "prompt_tokens_details":{"cached_tokens":1024}});
+    let bad_ref = good_answer().replace("ev2", "ev9");
+    let cases = [
+        // No usage at all.
+        (
+            "openrouter",
+            200,
+            openai_body(&good_answer()),
+            "ok",
+            unknown.clone(),
+            "tokens     unknown",
+        ),
+        // Partial: input only.
+        (
+            "fireworks",
+            200,
+            with_usage(&openai_body(&good_answer()), json!({"prompt_tokens":1200})),
+            "ok",
+            json!({"status":"unknown","input":1200,"output":null,"cached":null}),
+            "tokens     unknown; in 1200 out unknown cached unknown",
+        ),
+        // Malformed: a string, a negative and a float are not reported.
+        (
+            "openrouter",
+            200,
+            with_usage(
+                &openai_body(&good_answer()),
+                json!({"prompt_tokens":"1200","completion_tokens":-5,
+                    "prompt_tokens_details":{"cached_tokens":3.0}}),
+            ),
+            "ok",
+            unknown.clone(),
+            "tokens     unknown",
+        ),
+        (
+            "bedrock",
+            200,
+            with_usage(
+                &bedrock_body(&good_answer()),
+                json!({"inputTokens":1.5,"outputTokens":60}),
+            ),
+            "ok",
+            json!({"status":"unknown","input":null,"output":60,"cached":null}),
+            "tokens     unknown; in unknown out 60 cached unknown",
+        ),
+        // Failed calls: usage reported with a rejected answer, and an HTTP error.
+        (
+            "openrouter",
+            200,
+            with_usage(&openai_body(&bad_ref), full.clone()),
+            "invalid_response",
+            unknown.clone(),
+            "tokens     unknown",
+        ),
+        (
+            "fireworks",
+            500,
+            with_usage(r#"{"error":"upstream"}"#, full),
+            "provider_error",
+            unknown.clone(),
+            "tokens     unknown",
+        ),
+    ];
+    for (i, (provider, status, body, outcome, want, line)) in cases.into_iter().enumerate() {
+        let t = Tmp::new(&format!("usage-unknown-{i}"));
+        let curl = fake_curl(&t);
+        respond(&t, status, &body, 0);
+        let r = explain_with(
+            &t,
+            &http_config(provider, &curl),
+            &TestHost::with_canary(),
+            None,
+        );
+        assert_eq!(r.status(), outcome, "case {i}");
+        assert_eq!(usage_of(&r), (want, line.to_string()), "case {i}");
+    }
+    // Off and unavailable never call a provider.
+    let t = Tmp::new("usage-off");
+    for name in ["off", "codex"] {
+        let r = explain_with(
+            &t,
+            &format!("provider = \"{name}\""),
+            &TestHost::with_canary(),
+            None,
+        );
+        assert_eq!(
+            usage_of(&r),
+            (unknown.clone(), "tokens     unknown".to_string()),
+            "{name}"
+        );
+    }
+}
