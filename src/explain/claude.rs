@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::child::{self, ChildError};
@@ -95,12 +96,23 @@ struct WorkDir(PathBuf);
 
 impl WorkDir {
     fn new() -> std::io::Result<WorkDir> {
-        use std::os::unix::fs::DirBuilderExt;
+        // #50: a process-wide sequence number keeps names distinct when threads read one clock value.
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let p =
-            std::env::temp_dir().join(format!("agentdog-explain-{}-{nanos}", std::process::id()));
+        WorkDir::create(WorkDir::path(nanos, SEQ.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    /// The directory name for one clock reading and sequence number.
+    fn path(nanos: u128, seq: u64) -> PathBuf {
+        let pid = std::process::id();
+        std::env::temp_dir().join(format!("agentdog-explain-{pid}-{nanos}-{seq}"))
+    }
+
+    /// Creates `p` with mode 0700; an existing path is an error, never adopted.
+    fn create(p: PathBuf) -> std::io::Result<WorkDir> {
+        use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(&p)?;
         Ok(WorkDir(p))
     }
@@ -425,6 +437,46 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    /// #50: same-process threads reading one clock value must still get distinct dirs.
+    #[test]
+    fn work_dirs_are_unique_under_concurrency() {
+        let n = 64;
+        let gate = Arc::new(std::sync::Barrier::new(n));
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    gate.wait();
+                    WorkDir::new()
+                })
+            })
+            .collect();
+        let dirs: Vec<WorkDir> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().expect("work dir"))
+            .collect();
+        let paths: std::collections::HashSet<_> = dirs.iter().map(|d| d.0.clone()).collect();
+        assert_eq!(paths.len(), n);
+    }
+
+    /// #50: one clock value with distinct sequence numbers names distinct dirs, and a
+    /// pre-created path fails closed with mode 0700 kept on what we do create.
+    #[test]
+    fn work_dir_name_is_unique_per_seq_and_never_adopts() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(WorkDir::path(7, 0), WorkDir::path(7, 1));
+        let p = WorkDir::path(7, u64::MAX);
+        let d = WorkDir::create(p.clone()).expect("fresh dir");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let err = WorkDir::create(p.clone())
+            .err()
+            .expect("existing dir adopted");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        drop(d);
+        assert!(!p.exists());
     }
 
     #[test]
