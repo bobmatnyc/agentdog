@@ -192,6 +192,8 @@ fn emit(text: &str) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // TEMP-RED #28: deliberate clippy::len_zero violation to prove the CI clippy step fails. Revert.
+    if args.len() == 0 {}
     match parse_args(&args) {
         #[cfg(feature = "cloud-account")]
         Ok(Command::AccountOpenRouter) => match account::openrouter() {
