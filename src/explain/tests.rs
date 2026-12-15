@@ -9,7 +9,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -97,9 +96,27 @@ impl Tmp {
         p
     }
 
+    /// An executable `#!/bin/sh` script, written with mode 0755 by a child process.
+    // #55: a file this process holds open for writing is copied into any child that a
+    // sibling test forks at that moment, and exec of the file then fails with ETXTBSY
+    // until that child execs. A `/bin/sh` child writes the file instead, so its write
+    // descriptor never exists in this process.
     fn script(&self, name: &str, body: &str) -> PathBuf {
-        let p = self.write(name, &format!("#!/bin/sh\n{body}\n"));
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        use std::io::Write;
+        let p = self.0.join(name);
+        let mut sh = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/cat > \"$1\" && /bin/chmod 755 \"$1\"", "sh"])
+            .arg(&p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let text = format!("#!/bin/sh\n{body}\n");
+        sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(
+            sh.wait().unwrap().success(),
+            "could not write {}",
+            p.display()
+        );
         p
     }
 
@@ -612,11 +629,15 @@ fn claude_tool_activity_and_timeout_are_typed() {
     .to_string();
     t.write("response", &format!("{CLAUDE_INIT}\n{tool}\n"));
     let exe = fake_claude(&t, &format!("/bin/cat {}/response", t.0.display()));
-    let config = format!(
-        "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = 1\n",
-        exe.display()
-    );
-    let r = explain_with(&t, &config, &TestHost::with_canary(), None);
+    // #55: only the timeout case runs under the 1 s limit. A loaded host can take longer
+    // than that to start the fake, which turned the tool-activity case into a timeout.
+    let config_for = |timeout_s: u32| {
+        format!(
+            "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = {timeout_s}\n",
+            exe.display()
+        )
+    };
+    let r = explain_with(&t, &config_for(10), &TestHost::with_canary(), None);
     assert_eq!(r.status(), "tool_activity");
 
     let gc = t.0.join("grandchild");
@@ -625,7 +646,7 @@ fn claude_tool_activity_and_timeout_are_typed() {
         &format!("/bin/sleep 30 & echo $! > {}\nwait", gc.display()),
     );
     let start = std::time::Instant::now();
-    let r = explain_with(&t, &config, &TestHost::with_canary(), None);
+    let r = explain_with(&t, &config_for(1), &TestHost::with_canary(), None);
     assert_eq!(r.status(), "timeout");
     assert!(start.elapsed() < std::time::Duration::from_secs(8));
     let pid: libc::pid_t = t.read("grandchild").trim().parse().unwrap();

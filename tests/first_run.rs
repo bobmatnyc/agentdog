@@ -24,6 +24,26 @@ mod sha256;
 
 const HOSTED: bool = cfg!(feature = "hosted-explain");
 
+/// Writes an executable script at `path` with mode 0755, from a child process.
+// #55: a file this process holds open for writing is copied into any child that a
+// sibling test forks at that moment, and exec of the file then fails with ETXTBSY
+// until that child execs. A `/bin/sh` child writes the file instead, so its write
+// descriptor never exists in this process.
+fn install_exec(path: &Path, body: &str) {
+    let mut sh = Command::new("/bin/sh")
+        .args(["-c", "/bin/cat > \"$1\" && /bin/chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(
+        sh.wait().unwrap().success(),
+        "could not write {}",
+        path.display()
+    );
+}
+
 /// A canonical temp root removed on drop, holding `home`, `xdg`, `path` and `npm`.
 struct Tmp(PathBuf);
 
@@ -60,8 +80,7 @@ impl Tmp {
     fn fake(&self, rel: &str, name: &str) {
         let mark = self.p(&format!("MARK.{name}"));
         let body = format!("#!/bin/sh\n: > '{}'\necho ran\n", mark.display());
-        std::fs::write(self.p(rel), body).unwrap();
-        std::fs::set_permissions(self.p(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_exec(&self.p(rel), &body);
     }
 
     fn dir(&self, rel: &str) {
@@ -106,8 +125,7 @@ impl Tmp {
         if let Some(d) = Path::new(rel).parent() {
             self.dir(&d.to_string_lossy());
         }
-        std::fs::write(self.p(rel), body).unwrap();
-        std::fs::set_permissions(self.p(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_exec(&self.p(rel), &body);
     }
 
     /// A recording fake whose `-p` run prints `stream`.
