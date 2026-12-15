@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to AgentDog are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.8.1] - Unreleased
+
+### Added
+
+- Token usage in the `explain` receipt, or `unknown` when the provider reports none. ([#52](https://github.com/bobmatnyc/agentdog/pull/52), [#43](https://github.com/bobmatnyc/agentdog/issues/43))
+- First-run Claude Code assist with one call and a confirmed write. ([#45](https://github.com/bobmatnyc/agentdog/pull/45), [#38](https://github.com/bobmatnyc/agentdog/issues/38))
+- First-run detection, consent and decline path for `agentdog`. ([#38](https://github.com/bobmatnyc/agentdog/issues/38))
+- Inventory lists oversize launchers apart from first-run coverage gaps. ([#57](https://github.com/bobmatnyc/agentdog/pull/57), [#48](https://github.com/bobmatnyc/agentdog/issues/48))
+- Inventory refuses hard-linked manifests and launchers, reported as a `hard_linked` gap. ([#58](https://github.com/bobmatnyc/agentdog/pull/58), [#13](https://github.com/bobmatnyc/agentdog/issues/13))
+- Codex session reader for `agentdog models`. ([#33](https://github.com/bobmatnyc/agentdog/issues/33))
+- Finder app packaging (`packaging/macos/build-app.sh`) with a local health window, and notarized 0.8.0 disk image listings.
+
+### Changed
+
+- The Source lights row pulses only on completed collector activity.
+- The compact native status dashboard and authenticated settings are restored.
+
+### Fixed
+
+- `explain` work directory names are unique under concurrent runs. ([#51](https://github.com/bobmatnyc/agentdog/pull/51), [#50](https://github.com/bobmatnyc/agentdog/issues/50))
+- First-run keeps the default allow roots for launcher links. ([#49](https://github.com/bobmatnyc/agentdog/pull/49), [#41](https://github.com/bobmatnyc/agentdog/issues/41))
+
+### Tests and CI
+
+- CI builds, runs clippy and runs the tests for Rust changes on pull requests. ([#47](https://github.com/bobmatnyc/agentdog/pull/47), [#28](https://github.com/bobmatnyc/agentdog/issues/28))
+- Parallel-suite flakes made deterministic. ([#56](https://github.com/bobmatnyc/agentdog/pull/56), [#55](https://github.com/bobmatnyc/agentdog/issues/55))
+- The setsid grandchild test waits for the process to escape before `sh` exits. ([#54](https://github.com/bobmatnyc/agentdog/pull/54), [#53](https://github.com/bobmatnyc/agentdog/issues/53))
+- `explain_hosted_provider_matches_the_build` no longer needs a system `curl`. ([#46](https://github.com/bobmatnyc/agentdog/pull/46), [#44](https://github.com/bobmatnyc/agentdog/issues/44))
+
+### Documentation
+
+- Specification for native first-run detection, consent and decline path. ([#38](https://github.com/bobmatnyc/agentdog/issues/38))
+- Installation and release listings point to 0.8.0.
+
+## [0.8.0] - 2026-12-14
+
+Native AgentDog for macOS on Apple silicon and Intel, as Developer ID signed and Apple notarized disk images in a Bedrock edition and a local-only edition. Host health, inventory and local model activity snapshots, a Finder app with a local health window, and a status dashboard with a Source lights row.
+
+[0.8.1]: https://github.com/bobmatnyc/agentdog/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/bobmatnyc/agentdog/releases/tag/v0.8.0
