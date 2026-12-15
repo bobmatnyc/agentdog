@@ -75,6 +75,23 @@ const BUILTIN_PLUGINS: [&str; 4] = [
     "cc-plugin-verbs",
 ];
 
+/// Longest stream-supplied plugin name, in chars, that a failure detail repeats.
+const NAME_CAP: usize = 64;
+
+/// #38: a stream-supplied name as it may appear in a failure detail
+///
+/// Why: the name comes from the child's stream, so it can carry newlines, ANSI
+/// escapes or up to a line's worth of bytes.
+/// What: the first [`NAME_CAP`] chars in Rust debug (escaped, quoted) form, plus
+/// `...` when the name was longer.
+/// Test: `monitor_escapes_control_characters_in_plugin_name`,
+/// `monitor_bounds_long_plugin_name`.
+fn shown(name: &str) -> String {
+    let head: String = name.chars().take(NAME_CAP).collect();
+    let more = if head.len() < name.len() { "..." } else { "" };
+    format!("{head:?}{more}")
+}
+
 /// Why `plugins` is not a subset of [`BUILTIN_PLUGINS`] in the recorded shape, naming
 /// the first entry that fails, or `None` when every entry is a distinct recorded built-in.
 fn plugins_problem(plugins: &[Value]) -> Option<String> {
@@ -89,11 +106,12 @@ fn plugins_problem(plugins: &[Value]) -> Option<String> {
             && BUILTIN_PLUGINS.contains(&name);
         if !builtin {
             return Some(format!(
-                "init event lists plugin `{name}`, not a recorded built-in"
+                "init event lists plugin {}, not a recorded built-in",
+                shown(name)
             ));
         }
         if seen.contains(&name) {
-            return Some(format!("init event lists plugin `{name}` twice"));
+            return Some(format!("init event lists plugin {} twice", shown(name)));
         }
         seen.push(name);
     }
@@ -332,26 +350,26 @@ mod tests {
     fn monitor_rejects_unrecorded_or_malformed_plugins() {
         let verbs = builtin("cc-plugin-verbs");
         let cases: Vec<(String, &str)> = vec![
-            (builtin("cc-plugin-other"), "`cc-plugin-other`"),
-            (format!("{verbs},{}", builtin("cc-plugin-other")), "`cc-plugin-other`"),
+            (builtin("cc-plugin-other"), r#""cc-plugin-other""#),
+            (format!("{verbs},{}", builtin("cc-plugin-other")), r#""cc-plugin-other""#),
             (
                 r#"{"name":"cc-plugin-verbs","path":"/p/verbs","source":"cc-plugin-verbs@builtin"}"#.into(),
-                "`cc-plugin-verbs`",
+                r#""cc-plugin-verbs""#,
             ),
             (
                 r#"{"name":"cc-plugin-verbs","path":"builtin","source":"cc-plugin-verbs@market"}"#.into(),
-                "`cc-plugin-verbs`",
+                r#""cc-plugin-verbs""#,
             ),
             (
                 r#"{"name":"cc-plugin-verbs","path":"builtin","source":"cc-plugin-privacy@builtin"}"#.into(),
-                "`cc-plugin-verbs`",
+                r#""cc-plugin-verbs""#,
             ),
             (
                 r#"{"name":"cc-plugin-verbs","path":"builtin","source":"cc-plugin-verbs@builtin","hooks":{}}"#.into(),
-                "`cc-plugin-verbs`",
+                r#""cc-plugin-verbs""#,
             ),
-            (r#"{"name":"cc-plugin-verbs"}"#.into(), "`cc-plugin-verbs`"),
-            (format!("{verbs},{verbs}"), "`cc-plugin-verbs` twice"),
+            (r#"{"name":"cc-plugin-verbs"}"#.into(), r#""cc-plugin-verbs""#),
+            (format!("{verbs},{verbs}"), r#""cc-plugin-verbs" twice"#),
             (r#""cc-plugin-verbs""#.into(), "plugins[0]"),
             (r#"{"path":"builtin","source":"@builtin"}"#.into(), "plugins[0]"),
             (format!(r#"{verbs},{{"name":7}}"#), "plugins[1]"),
@@ -362,5 +380,31 @@ mod tests {
             assert_eq!(stop.kind, Kind::Unavailable, "{entries}");
             assert!(stop.detail.contains(named), "{entries}: {}", stop.detail);
         }
+    }
+
+    fn plugin_stop(name: &str) -> String {
+        let entry = serde_json::json!({"name": name, "path": "builtin", "source": "x"});
+        let stop = feed(&[&with_plugins(&entry.to_string()), RESULT])
+            .stop
+            .expect("stream should stop");
+        assert_eq!(stop.kind, Kind::Unavailable);
+        stop.detail
+    }
+
+    #[test]
+    fn monitor_escapes_control_characters_in_plugin_name() {
+        let detail = plugin_stop("evil\nline\u{1b}[31mred");
+        assert!(!detail.chars().any(char::is_control), "{detail:?}");
+        assert!(detail.contains(r#""evil\nline\u{1b}[31mred""#), "{detail}");
+    }
+
+    #[test]
+    fn monitor_bounds_long_plugin_name() {
+        let detail = plugin_stop(&"a".repeat(1 << 20));
+        assert!(detail.len() < 200, "{} bytes", detail.len());
+        assert!(
+            detail.contains(&format!("\"{}\"...", "a".repeat(NAME_CAP))),
+            "{detail}"
+        );
     }
 }
