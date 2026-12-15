@@ -1,6 +1,6 @@
 # First run: detection, consent and the decline path
 
-Native-app side of first-run. The website installation page and its simulated screens are in [engineering/first-run.md](../../engineering/first-run.md); this document does not repeat them. Status: detection, the consent prompt and the decline path are built (issue 38, criteria a to c). The accept path ([section 4](#4-accept-path)) and every model call are held (Architect ruling 2026-12-14 22:17Z); see [V1 as built](#v1-as-built).
+Native-app side of first-run. The website installation page and its simulated screens are in [engineering/first-run.md](../../engineering/first-run.md); this document does not repeat them. Status: detection, the consent prompt and the decline path are built (issue 38, criteria a to c). The accept path ([section 4](#4-accept-path)) is built for Claude Code only (criterion d; owner ruling 2026-12-15 02:42Z). Codex assistance is issue 42. See [V1 as built](#v1-as-built).
 
 Fixed requirements (owner, 2026-12-14):
 
@@ -55,8 +55,8 @@ Shown only in an interactive terminal, after detection, before any call. It stat
 
 ### V1 as built
 
-- `y`, or `--assist claude-code` with the matching `--payload-sha256`, records consent `accepted_pending`, prints that assistance is not yet available in this build, makes no call, writes no file and exits 0. Section 4 does not run.
-- The prompt is written to stderr, so stdout stays the report.
+- `y`, or `--assist claude-code` with the matching `--payload-sha256`, records consent `accepted` and runs section 4 once, in the default build. The local-only build never prompts and has no `--assist`, so it never reaches section 4.
+- The prompt is written to stderr, so stdout stays the report. The second confirmation of section 4 is written to stderr too.
 - An answer other than `y` or `yes`, a read error or end of input is `n`.
 - The 30-day monitor figure is `null`: no finding history is stored, so the event rate is unknown.
 
@@ -82,14 +82,36 @@ Until the rule engine exists, the decline path is health, inventory and models r
 
 ## 4. Accept path
 
-Simplest version, one attempt, nothing stored:
+Simplest version, one attempt, nothing stored. Default build only; Claude Code only.
 
-1. User answers `y` for Claude Code.
-2. Agentdog runs the existing Claude Code adapter exactly as `explain` does: tool-less, no MCP, no session persistence, managed-policy check first, process group killed at `timeout_s`. If isolation cannot be proven the result is `unavailable` and local rules continue.
-3. Budget: 1 call, `max_output_tokens` 600, no retry. These are the numbers shown in the prompt.
-4. The answer must be one JSON object of suggested `[explain]` keys. It is validated by the existing config parser (unknown keys, credential-shaped values and out-of-range values are refused). The diff against the current config is printed.
-5. The user confirms the write with a second `y`. Agentdog writes the config file named by `--config FILE`. A failed or declined write leaves local defaults.
-6. The grant expires after the attempt, including a failed one.
+1. The user answers `y` for Claude Code, or passes `--assist claude-code --payload-sha256 HASH` with the hash of the payload this run would print.
+2. Agentdog makes one call through the existing Claude Code adapter of `explain` ([explain config](explain-config.md)), with every one of its safeguards: managed-policy pre-flight before any process starts, no tools, no MCP servers, no settings sources, no session file, an empty private working directory, the cleared environment rebuilt from the adapter's allow list (plus `claude_pass_env` when the `--config` file names one), the stream checked for a tool-less, hook-less session, and the process group killed at `timeout_s`. If isolation cannot be proven the result is `unavailable` and local rules continue.
+   - `--system-prompt` is the fixed instructions, one newline, and the schema. Stdin is the payload, byte for byte as printed. The estimate counts the instructions, the schema and the payload; the joining newline is one byte more.
+   - From the `--config` file the call takes `claude_path`, `model`, `timeout_s`, `claude_pass_env` and `claude_max_budget_usd`; without `--config` it uses the defaults. The provider is always Claude Code.
+3. Budget: 1 call, no retry. The adapter first runs `claude --version` once to record the transport; that starts no model session and is not a call. Then it starts at most one `claude -p` process, under a call limiter capped at 1. `claude -p` has no output-token flag, so the 600 in the estimate is the estimate's ceiling, not an enforced limit; `claude_max_budget_usd`, when set, is passed as `--max-budget-usd`.
+4. The answer must be one JSON object; one surrounding Markdown code fence is accepted. The redacted answer is shown. Then it is checked: only the schema keys (`provider`, `model`, `timeout_s`, `max_output_tokens`, `max_calls_per_run`) and the schema providers (`off`, `claude-code`); values must be strings without control characters or whole numbers; then the lines must pass the existing config parser, which refuses credential-shaped and out-of-range values. A refused proposal is `assist.status: invalid_response` with the reason, and writes nothing.
+5. The proposed keys are merged into the `--config` file: a key already set is replaced on its line, a new key is appended, and every other line, comment included, is kept. The merged text must pass the config parser. The change is shown per key (`key: old -> new`), and a second, separate prompt asks to write it. Only `y` or `yes` there writes.
+6. The write: the file named by `--config FILE`, and no other. The file must exist when first-run starts (it may be empty), as for criteria a to c. Agentdog re-reads it and writes nothing if it changed since it was read; otherwise it creates a new file beside it with mode `0600`, syncs it and renames it over the original. The result is always mode `0600`. A symbolic link at that path is replaced by a regular file.
+7. Nothing is written, and the existing file is left byte for byte, when: the call fails (any adapter failure: not found, policy, timeout, non-zero exit, unparsable answer, tool activity); the proposal is refused; there is no `--config`; there is no terminal for the second prompt (`--no-prompt`, or no TTY on stdin, stdout or stderr); the answer to the second prompt is `n`, Enter, anything else, end of input or a read error; or the second prompt could not be shown in full.
+8. The grant expires after the attempt, including a failed one.
+
+Everything shown, reported or written passes through the credential redactor: the answer echo, failure details, the change lines and the report.
+
+**Report fields.** With consent `accepted`, `assist` is:
+
+| Field | Meaning |
+| --- | --- |
+| `status` | `ok`, or a failure kind from the explain receipt table (`unavailable`, `transport_unavailable`, `timeout`, `provider_error`, `auth_denied`, `rate_limited`, `unknown_model`, `invalid_response`, `tool_activity`). A refused proposal is `invalid_response`. |
+| `detail` | Why, redacted; `null` when nothing needs saying. |
+| `calls` | `1` when the `claude -p` process started, else `0` (not found, managed policy). |
+| `model`, `transport` | As reported by the call: the model named in the result, the executable path and its version line; `null` when unknown. |
+| `tokens` | `input` and `output` from the result's `usage`; `null` when not reported, never `0`. |
+| `proposal` | The accepted proposal object, or `null`. |
+| `confirmation` | `accepted`, `declined`, `no_tty`, `no_config`, or `not_asked` (no valid proposal). |
+| `config_written` | `true` only after a completed write. |
+| `config_path` | The `--config` path, home-relative when under `HOME`; `null` without `--config`. |
+
+Without consent `accepted`, `assist` stays `{"status": "not_attempted", "detail": null}`, so the four golden reports of criterion a are unchanged.
 
 **Revocation.** Nothing is stored that needs revoking: the consent covers one call. To undo the write, set `provider = "off"` in the config file or delete it. A hosted or `claude -p` call happens afterwards only when a person runs `agentdog explain` with a provider configured.
 
@@ -130,7 +152,7 @@ The page and the binary agree on:
 | --- | --- |
 | Command | `agentdog first-run [--json \| --text] [--no-prompt] [--assist claude-code --payload-sha256 HASH] [--config FILE] [--bin-root DIR]... [--npm-root DIR]...`. Text is the default on a TTY, JSON otherwise. `--bin-root` and `--npm-root` replace the default launcher and package roots, as in `inventory`. The local-only build has no `--assist`. |
 | Exit codes | `0` completed, including the user declining, the non-interactive default, and an unassistable client. `1` detection could not run at all (for example `HOME` unset, as for `inventory`), or no launcher or package root could be scanned; in that second case the report is still printed, with `coverage: degraded`, as `inventory` does. `2` usage error. No other code. A failed assisted call is `0` with `assist.status` set. |
-| JSON output | `schema: "agentdog.first-run/v1"`; `version` and `build_sha`; `state` (`neither`, `claude_only`, `codex_only`, `both`); per client `detected`, `signals`, `assistable`, `signin: "unverified"`; `coverage` (`ok`, or `degraded` when any launcher or package root or entry could not be scanned, so a missing client may be a miss) and `gaps` (`path`, `reason`); per client `reason` (`not_detected`, `no_tool_less_adapter`, `local_only_build`, or `null` when assistable); `consent` (`not_asked`, `declined`, `accepted`, `accepted_pending`, `non_interactive_default`; V1 writes `accepted_pending` for a yes); `payload` and `payload_sha256` (the redacted payload exactly as printed, or `null` when nothing is assistable); `estimate` (`input_tokens`, `output_tokens`, `calls`, `method`, `inputs`, `price: null` unless rated, `monitor`); `assist` (`not_attempted`, or a receipt `status` from the explain table); `monitoring` (`local_rules`, with the commands in use). Unknown values are `null`, never `0`. |
+| JSON output | `schema: "agentdog.first-run/v1"`; `version` and `build_sha`; `state` (`neither`, `claude_only`, `codex_only`, `both`); per client `detected`, `signals`, `assistable`, `signin: "unverified"`; `coverage` (`ok`, or `degraded` when any launcher or package root or entry could not be scanned, so a missing client may be a miss) and `gaps` (`path`, `reason`); per client `reason` (`not_detected`, `no_tool_less_adapter`, `local_only_build`, or `null` when assistable); `consent` (`not_asked`, `declined`, `accepted`, `non_interactive_default`); `payload` and `payload_sha256` (the redacted payload exactly as printed, or `null` when nothing is assistable); `estimate` (`input_tokens`, `output_tokens`, `calls`, `method`, `inputs`, `price: null` unless rated, `monitor`); `assist` (`not_attempted`, or the fields of [section 4](#4-accept-path) with a receipt `status` from the explain table); `monitoring` (`local_rules`, with the commands in use). Unknown values are `null`, never `0`. |
 | Version check | The page names the expected `agentdog --version` line and the SHA-256 of the artifact. The page reads `schema` and `version` from the JSON; an unknown `schema` major means "this page is older than your binary", and the page says so and sends the user to the release notes. The binary makes no network call to check for updates. |
 | Promise | The page states what the binary does: detection offline, one assisted call only after a printed payload and an explicit `y`. A browser choice never consents on the laptop. |
 | Codex | The page must show Codex as detected but not assistable in this version, per section 1. |
@@ -147,7 +169,7 @@ All tests use a temporary `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, fake lau
 4. **User declines** (`n`, empty input, closed stdin): exit 0, `consent: declined`, the fake `claude` never started, no config written, local rules named.
 5. **No outbound call before consent**: run the declined, non-interactive and `neither` flows in a sandbox with networking denied, and under `strace -f -e trace=network,execve` on Linux (macOS: the sandbox profile with `(deny network*)` and a process-exec trace), as in the live checks of PR 35 and PR 37. Assert zero `connect`, `socket` to a non-local address and zero `execve` of any discovered client. This test also runs `models` detection paths, which connect only to `127.0.0.1`.
 6. **Non-interactive default**: no TTY, no flags: exit 0, `consent: non_interactive_default`, no call. With `--assist claude-code` and a wrong or missing `--payload-sha256`: no call, exit 2.
-7. **Accept path**: with a fake `claude` that returns a valid answer, exactly one invocation, the printed payload byte-equal to the one sent, the diff shown, the write only after the second `y`. An answer with an unknown key or a credential-shaped value writes nothing.
+7. **Accept path**: with a fake `claude` that returns a valid answer, exactly one invocation, the printed payload byte-equal to the one sent, the diff shown, the write only after the second `y`. An answer with an unknown key or a credential-shaped value writes nothing. Built in `tests/first_run.rs` with a fake `claude` that records its argv and stdin: `assist_yes_makes_one_call_with_the_printed_payload`, `second_confirmation_alone_writes_config` (`y`, `n`, Enter, end of input, no terminal), `invalid_proposals_write_nothing`, `adapter_failures_write_nothing`, `assist_flag_needs_the_matching_payload_hash`, and `local_build_makes_no_call` in the local-only build.
 8. **Redaction**: a planted credential in the config directory name or inventory output never appears in the payload or JSON.
 9. **Local-only build**: `--no-default-features` build reports detection, never prompts, and never contains the `claude -p` adapter.
 10. **Contract**: a golden JSON for each of the four states; the schema string and exit codes asserted.
