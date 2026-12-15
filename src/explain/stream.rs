@@ -7,7 +7,8 @@
 //! What: each stdout line is one JSON event. Field names assumed (to be confirmed by the
 //! first live run; an unknown shape fails closed):
 //! - init: `{"type":"system","subtype":"init","tools":[],"mcp_servers":[],"plugins":[]}`;
-//!   all three must be present, be arrays and be empty. Before it, only
+//!   all three must be present and be arrays; `tools` and `mcp_servers` must be empty and
+//!   `plugins` may hold only the recorded built-ins in `BUILTIN_PLUGINS` (#38). Before it, only
 //!   `{"type":"system","subtype":"ui_invalidate"}` events are skipped (#38); any other
 //!   pre-init event fails closed, and the 1 MiB stdout cap ends an endless skipped prefix.
 //! - hook events: a `type` or `subtype` string containing `hook` (`hook_started`,
@@ -59,11 +60,53 @@ fn is_tool(v: &Value, line: &str) -> bool {
         || line.contains("\"tool_result\"")
 }
 
-/// The init event's isolation verdict: `None` when every list is present and empty.
+/// #38: built-in plugins accepted by owner ruling Dkp; recorded from claude 2.1.347
+///
+/// Why: claude 2.1.347 lists these in `init.plugins` even with an empty
+/// `CLAUDE_CONFIG_DIR`, so an empty-list rule refuses every live call.
+/// What: an init `plugins` entry passes only as exactly
+/// `{"name": N, "path": "builtin", "source": "N@builtin"}` with N in this list.
+/// Test: `monitor_accepts_recorded_builtin_plugins`,
+/// `monitor_rejects_unrecorded_or_malformed_plugins`.
+const BUILTIN_PLUGINS: [&str; 4] = [
+    "cc-plugin-agents-md",
+    "cc-plugin-privacy",
+    "cc-plugin-plugin-authoring",
+    "cc-plugin-verbs",
+];
+
+/// Why `plugins` is not a subset of [`BUILTIN_PLUGINS`] in the recorded shape, naming
+/// the first entry that fails, or `None` when every entry is a distinct recorded built-in.
+fn plugins_problem(plugins: &[Value]) -> Option<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, p) in plugins.iter().enumerate() {
+        let Some(name) = p["name"].as_str() else {
+            return Some(format!("init event plugins[{i}] has no name"));
+        };
+        let builtin = p.as_object().is_some_and(|o| o.len() == 3)
+            && p["path"].as_str() == Some("builtin")
+            && p["source"].as_str() == Some(format!("{name}@builtin").as_str())
+            && BUILTIN_PLUGINS.contains(&name);
+        if !builtin {
+            return Some(format!(
+                "init event lists plugin `{name}`, not a recorded built-in"
+            ));
+        }
+        if seen.contains(&name) {
+            return Some(format!("init event lists plugin `{name}` twice"));
+        }
+        seen.push(name);
+    }
+    None
+}
+
+/// The init event's isolation verdict: `None` when `tools` and `mcp_servers` are present
+/// and empty and `plugins` is present and holds only recorded built-ins.
 fn init_problem(v: &Value) -> Option<String> {
     for name in ["tools", "mcp_servers", "plugins"] {
         match v[name].as_array() {
             None => return Some(format!("init event has no `{name}` list")),
+            Some(a) if name == "plugins" => return plugins_problem(a),
             Some(a) if !a.is_empty() => {
                 return Some(format!("init event lists {} {name}", a.len()));
             }
@@ -76,11 +119,13 @@ fn init_problem(v: &Value) -> Option<String> {
 impl Monitor {
     /// Judges one stdout line; `false` means stop and kill now.
     ///
-    /// What: a hook event, or an init that is first missing or not empty, sets
+    /// What: a hook event, or an init that is first missing or not clean, sets
     /// `unavailable`; tool activity sets `tool_activity`; a non-JSON line sets
     /// `invalid_response`. Other events are discarded; only the last result is kept.
     /// Test: `monitor_requires_clean_init_and_stops_on_hooks_and_tools`,
-    /// `monitor_accepts_ui_invalidate_before_init`, `monitor_rejects_other_pre_init_events`.
+    /// `monitor_accepts_ui_invalidate_before_init`, `monitor_rejects_other_pre_init_events`,
+    /// `monitor_accepts_recorded_builtin_plugins`,
+    /// `monitor_rejects_unrecorded_or_malformed_plugins`.
     pub fn line(&mut self, raw: &[u8]) -> bool {
         if self.stop.is_some() {
             return false;
@@ -258,5 +303,64 @@ mod tests {
         // A bad init after the prefix is still refused.
         let tools = INIT.replace(r#""tools":[]"#, r#""tools":["Bash"]"#);
         assert_eq!(stopped(&[UI_INVALIDATE, &tools]), Kind::Unavailable);
+    }
+
+    /// One live `claude -p` stream (2.1.347, empty `CLAUDE_CONFIG_DIR`), ids and paths scrubbed.
+    const LIVE_BUILTIN_PLUGINS: &str =
+        include_str!("../../fixtures/claude-stream/init-builtin-plugins-2.1.347.jsonl");
+
+    fn with_plugins(entries: &str) -> String {
+        INIT.replace(r#""plugins":[]"#, &format!(r#""plugins":[{entries}]"#))
+    }
+
+    fn builtin(name: &str) -> String {
+        format!(r#"{{"name":"{name}","path":"builtin","source":"{name}@builtin"}}"#)
+    }
+
+    #[test]
+    fn monitor_accepts_recorded_builtin_plugins() {
+        let lines: Vec<&str> = LIVE_BUILTIN_PLUGINS.lines().collect();
+        let m = feed(&lines);
+        assert!(m.stop.is_none(), "{:?}", m.stop);
+        assert!(m.finish().unwrap().contains(r#""type":"result""#));
+        // Any subset of the recorded list passes.
+        let one = with_plugins(&builtin("cc-plugin-verbs"));
+        assert!(feed(&[&one, RESULT]).finish().is_ok());
+    }
+
+    #[test]
+    fn monitor_rejects_unrecorded_or_malformed_plugins() {
+        let verbs = builtin("cc-plugin-verbs");
+        let cases: Vec<(String, &str)> = vec![
+            (builtin("cc-plugin-other"), "`cc-plugin-other`"),
+            (format!("{verbs},{}", builtin("cc-plugin-other")), "`cc-plugin-other`"),
+            (
+                r#"{"name":"cc-plugin-verbs","path":"/p/verbs","source":"cc-plugin-verbs@builtin"}"#.into(),
+                "`cc-plugin-verbs`",
+            ),
+            (
+                r#"{"name":"cc-plugin-verbs","path":"builtin","source":"cc-plugin-verbs@market"}"#.into(),
+                "`cc-plugin-verbs`",
+            ),
+            (
+                r#"{"name":"cc-plugin-verbs","path":"builtin","source":"cc-plugin-privacy@builtin"}"#.into(),
+                "`cc-plugin-verbs`",
+            ),
+            (
+                r#"{"name":"cc-plugin-verbs","path":"builtin","source":"cc-plugin-verbs@builtin","hooks":{}}"#.into(),
+                "`cc-plugin-verbs`",
+            ),
+            (r#"{"name":"cc-plugin-verbs"}"#.into(), "`cc-plugin-verbs`"),
+            (format!("{verbs},{verbs}"), "`cc-plugin-verbs` twice"),
+            (r#""cc-plugin-verbs""#.into(), "plugins[0]"),
+            (r#"{"path":"builtin","source":"@builtin"}"#.into(), "plugins[0]"),
+            (format!(r#"{verbs},{{"name":7}}"#), "plugins[1]"),
+        ];
+        for (entries, named) in cases {
+            let init = with_plugins(&entries);
+            let stop = feed(&[&init, RESULT]).stop.expect("stream should stop");
+            assert_eq!(stop.kind, Kind::Unavailable, "{entries}");
+            assert!(stop.detail.contains(named), "{entries}: {}", stop.detail);
+        }
     }
 }
