@@ -312,6 +312,10 @@ impl Report {
             "gaps": self.found.gaps.iter()
                 .map(|(p, r)| json!({"path": self.show(p), "reason": r}))
                 .collect::<Vec<_>>(),
+            // #48: found but over the size cap, so not hashed; never a coverage gap.
+            "oversize_launchers": self.found.oversize.iter()
+                .map(|(p, n)| json!({"path": self.show(p), "size_bytes": n}))
+                .collect::<Vec<_>>(),
             "clients": {
                 "claude_code": self.client(true, &self.found.claude),
                 "codex": self.client(false, &self.found.codex),
@@ -344,6 +348,12 @@ impl Report {
         let _ = writeln!(s, "coverage: {}", self.coverage());
         for (p, r) in &self.found.gaps {
             let _ = writeln!(s, "  GAP {r} {}", printable(&self.show(p)));
+        }
+        // #48: listed apart from the gaps, with the size the cap refused.
+        for (p, n) in &self.found.oversize {
+            let mib = *n as f64 / (1024.0 * 1024.0);
+            let path = printable(&self.show(p));
+            let _ = writeln!(s, "  OVERSIZE {path} {n} bytes ({mib:.1} MiB), not hashed");
         }
         for (name, claude, signals) in [
             ("Claude Code", true, &self.found.claude),

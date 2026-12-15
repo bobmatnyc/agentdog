@@ -333,6 +333,21 @@ impl Report {
             .collect()
     }
 
+    /// #48: launchers found but over the per-file size cap, so not hashed, as
+    /// `(gap path, entry path, size in bytes)`. The gap path is the `over_size_cap` gap
+    /// this launcher left in `gap_list`; the entry path is as in `agent_entries`.
+    pub fn oversize_launchers(&self) -> Vec<(PathBuf, PathBuf, u64)> {
+        let s = &self.scanner;
+        let launchers = s.items.values().filter(|i| i.kind == ItemKind::CliLauncher);
+        launchers
+            .filter_map(|i| {
+                let size = *s.oversize.get(&i.path)?;
+                let entry = i.aliases.first().map_or(&i.path, |a| &a.path);
+                Some((i.path.clone(), entry.clone(), size))
+            })
+            .collect()
+    }
+
     /// 0 when at least one root was scanned, 1 when none was.
     pub fn exit_code(&self) -> u8 {
         u8::from(!self.scanner.roots.iter().any(|r| r.outcome == Ok(true)))

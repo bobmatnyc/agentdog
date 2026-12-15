@@ -140,6 +140,9 @@ pub struct Scanner {
     policy: Policy,
     pub items: BTreeMap<(ItemKind, PathBuf), Item>,
     pub gaps: Vec<Gap>,
+    /// #48: the size of each file refused as `over_size_cap`, by the gap's path, so
+    /// first-run can list an oversize launcher with its size.
+    pub oversize: BTreeMap<PathBuf, u64>,
     pub links: LinkTally,
     pub roots: Vec<RootStatus>,
 }
@@ -155,6 +158,7 @@ impl Scanner {
             policy,
             items: BTreeMap::new(),
             gaps: Vec::new(),
+            oversize: BTreeMap::new(),
             links: LinkTally::default(),
             roots: Vec::new(),
         }
@@ -490,6 +494,10 @@ impl Scanner {
             None
         };
         if let Some(r) = over {
+            // #48: keep the size from the metadata already read; the file is not read.
+            if r == Reason::OverSizeCap {
+                self.oversize.insert(path.to_path_buf(), size);
+            }
             self.gap(path.to_path_buf(), r);
             return Ok((None, None));
         }
