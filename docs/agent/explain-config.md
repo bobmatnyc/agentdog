@@ -143,3 +143,13 @@ Each value comes from the child's stream and is made safe before it reaches the 
 - An entry that is not an object, or a field that is absent or not a string, is listed with `null` for that field.
 
 `error.detail` names the first refused entry, with the same path rule.
+
+### Home directory and user name
+
+The receipt never shows the home directory or the user name in a host path. Agentdog takes the home directory from `HOME`, or from the account database when `HOME` is unset, and the user names from `USER` and the home directory's last segment. A value names the user when it holds the home directory, holds a user name as a whole word, or starts with `~`; case is ignored.
+
+- `transport.path` and each `managed_policy[].path`: a value that names the user goes through the plugin path rule above, so it reads `[path withheld]` (or `claude-plugins:<rest>` under `.claude/plugins/`). Other paths stay as they are. The device-level `/Library/Managed Preferences/com.anthropic.claudecode.plist` row keeps its path; the per-user `/Library/Managed Preferences/<user>/com.anthropic.claudecode.plist` row reads `[path withheld]`.
+- `transport.version` and `error.detail`: each space-separated word that names the user is replaced the same way, and a managed-policy refusal names a per-user file as `[path withheld]`. If the text still names the user, for example a home directory with a space in it, the whole value is `[path withheld]`.
+- When neither the home directory nor a user name is known, every path in these fields is `[path withheld]`.
+
+The text receipt's `policy` and `transport` lines use the same values. `evidence` and `explanation` are not changed: evidence is the incident's own text, redacted for credentials, and the explanation may cite only that evidence.

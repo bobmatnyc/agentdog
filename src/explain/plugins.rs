@@ -13,6 +13,8 @@
 use serde_json::{Value, json};
 
 use super::scrub;
+// #63: the path rule moved to a module shared by every receipt field.
+pub use super::withhold::withhold_path;
 use crate::inventory::printable;
 
 /// Most plugin entries a receipt lists; `count` still gives the full number.
@@ -20,12 +22,6 @@ pub const LIST_MAX: usize = 32;
 
 /// Longest value, in chars, a receipt keeps for one plugin field.
 pub const VALUE_MAX: usize = 128;
-
-/// Stand-in for a path-like value that sits outside the Claude plugins folder.
-pub const WITHHELD: &str = "[path withheld]";
-
-/// The Claude Code plugins folder; a path under it is shown relative to it.
-const PLUGINS_ROOT: &str = ".claude/plugins/";
 
 /// One init-event plugin entry; a field that is absent or not a string is `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,28 +38,6 @@ pub struct Plugins {
     pub count: usize,
     /// The first [`LIST_MAX`] entries, in init-event order.
     pub listed: Vec<Plugin>,
-}
-
-/// #15: a stream value with any path in it withheld
-///
-/// Why: plugin paths and some sources are absolute paths under the user's home.
-/// What: a value holding `/`, `\` or starting with `~` becomes `claude-plugins:<rest>`
-/// when it lies under `.claude/plugins/` with no `..` segment, else [`WITHHELD`]. Any
-/// other value is returned unchanged.
-/// Test: `list_withholds_home_paths`.
-pub fn withhold_path(raw: &str) -> String {
-    if !(raw.contains('/') || raw.contains('\\') || raw.starts_with('~')) {
-        return raw.to_string();
-    }
-    let unix = raw.replace('\\', "/");
-    let Some(at) = unix.find(PLUGINS_ROOT) else {
-        return WITHHELD.into();
-    };
-    let rest = &unix[at + PLUGINS_ROOT.len()..];
-    if rest.is_empty() || rest.split('/').any(|s| s == "..") {
-        return WITHHELD.into();
-    }
-    format!("claude-plugins:{rest}")
 }
 
 /// A stream value as a receipt keeps it: path withheld, then scrubbed, then capped.
@@ -136,6 +110,7 @@ impl Plugins {
 
 #[cfg(test)]
 mod tests {
+    use super::super::withhold::WITHHELD;
     use super::*;
 
     fn parse(s: &str) -> Vec<Value> {

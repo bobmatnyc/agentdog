@@ -24,6 +24,7 @@ mod policy;
 mod prompt;
 mod receipt;
 mod stream;
+mod withhold;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -149,6 +150,10 @@ pub trait Host {
     fn managed_policy(&self) -> Vec<policy::PolicyFile> {
         policy::system_files(self.env("USER").as_deref())
     }
+    /// #63: the home directory a receipt withholds; `HOME` by default.
+    fn home(&self) -> Option<String> {
+        self.env("HOME")
+    }
 }
 
 /// The real host: process environment and `/usr/bin/security`.
@@ -157,6 +162,13 @@ pub struct SystemHost;
 impl Host for SystemHost {
     fn env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
+    }
+
+    // #63: `HOME`, else the account database's entry, so a run with no `HOME` still knows
+    // which paths name the user. Deprecated before Rust 1.86 (the declared MSRV is 1.85).
+    #[allow(deprecated)]
+    fn home(&self) -> Option<String> {
+        std::env::home_dir().map(|p| p.display().to_string())
     }
 
     fn keychain(&self, service: &str) -> Result<String, String> {
@@ -347,6 +359,8 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
     receipt.latency_ms = Some(start.elapsed().as_millis());
     match call {
         Ok(call) => {
+            // #63: no home directory or user name in the receipt's host paths.
+            let call = withhold::call(call, &withhold::Owner::from_host(host));
             receipt.model = call.model.or(receipt.model);
             receipt.transport = call.transport;
             receipt.managed_policy = call.policy;

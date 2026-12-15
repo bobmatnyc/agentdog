@@ -8,6 +8,10 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 - A Claude Code plugin refusal in the `explain` receipt names each plugin's name, source and path from the init event, with home paths withheld. ([#15](https://github.com/bobmatnyc/agentdog/issues/15))
 
+### Fixed
+
+- The `explain` receipt withholds the home directory and the user name from `transport.path`, `transport.version`, `managed_policy` paths and `error.detail`, with the plugin-list path rule. ([#63](https://github.com/bobmatnyc/agentdog/issues/63))
+
 ## [0.8.1] - 2026-12-15
 
 ### Added
