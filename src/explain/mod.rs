@@ -53,6 +53,9 @@ pub(crate) use config::strip_comment;
 pub(crate) use http::{SYSTEM_CURL, discover_curl};
 use incident::Explanation;
 pub use receipt::Receipt;
+// #63: first-run's tests plant managed-policy files through the `Host` seam.
+#[cfg(all(test, feature = "hosted-explain"))]
+pub(crate) use policy::{Format as PolicyFormat, PolicyFile};
 
 use crate::redact::redact;
 
@@ -385,7 +388,10 @@ pub fn run(opts: &Options, host: &dyn Host, limiter: &Limiter) -> Result<Receipt
 /// `claude_max_budget_usd`, forces the provider to Claude Code, then runs one
 /// [`claude::run`] under a fresh [`Limiter`] capped at one call. `system` goes to
 /// `--system-prompt`, `user` to stdin byte for byte.
-/// Test: `assist_yes_makes_one_call_with_the_printed_payload` (tests/first_run.rs).
+/// The call's transport, policy paths and failure detail then pass through
+/// [`withhold::call`] (#63).
+/// Test: `assist_yes_makes_one_call_with_the_printed_payload` (tests/first_run.rs),
+/// `assist_report_withholds_home_and_user` (src/first_run/assist.rs).
 #[cfg(feature = "hosted-explain")]
 pub(crate) fn setup_call<T>(
     config_text: Option<&str>,
@@ -400,7 +406,12 @@ pub(crate) fn setup_call<T>(
     cfg.provider = Provider::ClaudeCode;
     let limiter = Limiter::default();
     match limiter.call(1, || claude::run(&cfg, system, user, host, check)) {
-        Ok(out) => out,
+        // #63: the assist report prints this call's paths and detail; withhold the home
+        // directory and user name as the explain receipt does.
+        Ok(out) => SetupOutcome {
+            call: withhold::call(out.call, &withhold::Owner::from_host(host)),
+            ..out
+        },
         // Unreachable with a fresh limiter; typed all the same.
         Err(f) => SetupOutcome {
             call: Call {

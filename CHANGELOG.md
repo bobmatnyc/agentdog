@@ -10,7 +10,7 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 ### Fixed
 
-- The `explain` receipt withholds the home directory and the user name from `transport.path`, `transport.version`, `managed_policy` paths and `error.detail`, with the plugin-list path rule. ([#63](https://github.com/bobmatnyc/agentdog/issues/63))
+- The `explain` receipt withholds the home directory and the user name from `transport.path`, `transport.version`, `managed_policy` paths and `error.detail`, with the plugin-list path rule; the first-run assist report does the same for its `transport.path` and `detail`. ([#63](https://github.com/bobmatnyc/agentdog/issues/63))
 
 ## [0.8.1] - 2026-12-15
 

@@ -504,6 +504,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// #63: a host with a synthetic `HOME`, `USER` and `PATH`, and planted policy files.
+    #[cfg(feature = "hosted-explain")]
+    struct SynthHost {
+        vars: Vec<(&'static str, String)>,
+        policy: Vec<explain::PolicyFile>,
+    }
+
+    #[cfg(feature = "hosted-explain")]
+    impl Host for SynthHost {
+        fn env(&self, name: &str) -> Option<String> {
+            self.vars
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.clone())
+        }
+        fn keychain(&self, _: &str) -> Result<String, String> {
+            Err("none".into())
+        }
+        fn managed_policy(&self) -> Vec<explain::PolicyFile> {
+            self.policy.clone()
+        }
+    }
+
+    /// #63: a per-user managed-policy file that blocks the setup call is quoted in the
+    /// failure detail; the assist report, text and JSON, names neither home nor user.
+    #[cfg(feature = "hosted-explain")]
+    #[test]
+    fn assist_report_withholds_home_and_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let user = "agentdog-synth-login";
+        let d = tmp("synth-owner");
+        let home = d.join("Users").join("agentdog-synth-home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        // Never run: the policy pre-flight refuses before `claude` starts.
+        let exe = bin.join("claude");
+        std::fs::write(&exe, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let per_user = d
+            .join("Managed Preferences")
+            .join(user)
+            .join("com.anthropic.claudecode.plist");
+        std::fs::create_dir_all(per_user.parent().unwrap()).unwrap();
+        std::fs::write(&per_user, r#"{"hooks":{"Stop":[]}}"#).unwrap();
+
+        let home_os = home.clone().into_os_string();
+        let env = move |k: &str| (k == "HOME").then(|| home_os.clone());
+        let opts = super::super::Options {
+            roots: vec![(crate::inventory::Kind::Bin, d.join("bin"))],
+            ..Default::default()
+        };
+        let mut report =
+            super::super::run(&opts, &env, true, &mut Vec::new(), &mut &b"y\n"[..]).unwrap();
+        assert_eq!(report.consent, Consent::Accepted);
+        let home_s = home.display().to_string();
+        let host = SynthHost {
+            vars: vec![
+                ("HOME", home_s.clone()),
+                ("USER", user.into()),
+                ("PATH", bin.display().to_string()),
+            ],
+            policy: vec![explain::PolicyFile {
+                path: per_user,
+                format: explain::PolicyFormat::Json,
+            }],
+        };
+        report.assist(&host, false, &mut Vec::new(), &mut &b""[..]);
+        let a = report.assisted.clone().unwrap();
+        assert_eq!(a["status"], "unavailable", "{a}");
+        assert_eq!(a["calls"], 0);
+        let detail = a["detail"].as_str().unwrap();
+        assert!(
+            detail.ends_with("[path withheld] (names hooks)"),
+            "{detail}"
+        );
+        let out = report.to_json() + &report.to_text();
+        for s in [home_s.as_str(), user, "agentdog-synth-home"] {
+            assert!(!out.contains(s), "{s} in {out}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn merge_replaces_and_appends() {
         let current = "# mine\n[explain]\nprovider = \"off\" # was\napi_key_env = \"K_EY\"\n";
