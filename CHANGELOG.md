@@ -2,6 +2,12 @@
 
 All notable changes to AgentDog are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- A Claude Code plugin refusal in the `explain` receipt names each plugin's name, source and path from the init event, with home paths withheld. ([#15](https://github.com/bobmatnyc/agentdog/issues/15))
+
 ## [0.8.1] - 2026-12-15
 
 ### Added

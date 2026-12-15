@@ -19,6 +19,7 @@ mod config;
 #[cfg(any(feature = "cloud-account", feature = "hosted-explain"))]
 mod http;
 mod incident;
+mod plugins;
 mod policy;
 mod prompt;
 mod receipt;
@@ -91,6 +92,8 @@ impl Kind {
 pub struct Failure {
     pub kind: Kind,
     pub detail: String,
+    /// #15: the init event's plugins, set only when they are why the call was refused.
+    pub plugins: Option<plugins::Plugins>,
 }
 
 impl Failure {
@@ -98,6 +101,15 @@ impl Failure {
         Failure {
             kind,
             detail: scrub(&detail.into(), None),
+            plugins: None,
+        }
+    }
+
+    /// #15: the same failure, naming the init event's plugins in the receipt.
+    pub fn with_plugins(self, plugins: plugins::Plugins) -> Failure {
+        Failure {
+            plugins: Some(plugins),
+            ..self
         }
     }
 }

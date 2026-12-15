@@ -777,6 +777,76 @@ fn claude_stream_fails_closed() {
     }
 }
 
+/// #15: a plugin refusal names each plugin's name, source and path in the JSON and text
+/// receipt, with home paths withheld and credentials redacted; it still fails closed.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn claude_plugin_refusal_names_plugins() {
+    let host = TestHost::with_canary();
+    let with = |entries: &str| {
+        CLAUDE_INIT.replace(r#""plugins":[]"#, &format!(r#""plugins":[{entries}]"#))
+    };
+    let respond = |name: &str, init: &str| {
+        let t = Tmp::new(name);
+        t.write(
+            "response",
+            &format!("{init}\n{}\n", claude_result_event(&good_answer())),
+        );
+        let exe = fake_claude(&t, &format!("/bin/cat {}/response", t.0.display()));
+        let config = format!(
+            "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = 10\n",
+            exe.display()
+        );
+        explain_with(&t, &config, &host, None)
+    };
+
+    // Zero plugins: ok, and no plugin list anywhere.
+    let r = respond("plugins-none", CLAUDE_INIT);
+    assert_eq!(r.status(), "ok");
+    assert!(!r.to_text().contains("plugin "));
+
+    let home = "/Users/agentdog-fixture-user";
+    let key = ["sk-ant-api03-", &"C".repeat(40)].concat();
+    let entries = format!(
+        r#"{{"name":"cc-plugin-verbs","path":"builtin","source":"cc-plugin-verbs@builtin"}},
+           {{"name":"lint-kit","path":"{home}/.claude/plugins/cache/acme/lint-kit/1.0.0","source":"lint-kit@acme"}},
+           {{"name":"local-tool","path":"{home}/src/local-tool","source":"local-tool@{home}/mkt"}},
+           {{"name":"leaky","path":"builtin","source":"leaky@{key}"}},
+           "bare",
+           {{"name":["not","a","string"]}}"#
+    );
+    // One stream line: the entries above are split across source lines for reading.
+    let entries: String = entries.lines().map(str::trim).collect();
+    let r = respond("plugins-some", &with(&entries));
+    let v = receipt_json(&r);
+    assert_eq!(v["status"], "unavailable", "{v}");
+    assert!(v["explanation"].is_null());
+    let listed = &v["error"]["plugins"];
+    assert_eq!(listed["count"], 6);
+    assert_eq!(
+        listed["listed"],
+        json!([
+            {"name": "cc-plugin-verbs", "source": "cc-plugin-verbs@builtin", "path": "builtin"},
+            {"name": "lint-kit", "source": "lint-kit@acme", "path": "claude-plugins:cache/acme/lint-kit/1.0.0"},
+            {"name": "local-tool", "source": "[path withheld]", "path": "[path withheld]"},
+            {"name": "leaky", "source": "leaky@[REDACTED:sk_api_key]", "path": "builtin"},
+            {"name": null, "source": null, "path": null},
+            {"name": null, "source": null, "path": null},
+        ]),
+        "{v}"
+    );
+    let text = r.to_text();
+    assert!(
+        text.contains("plugin     lint-kit  source lint-kit@acme  path claude-plugins:cache/acme/lint-kit/1.0.0\n"),
+        "{text}"
+    );
+    assert!(text.contains("plugin     -  source -  path -\n"), "{text}");
+    for out in [r.to_json(), text] {
+        assert!(!out.contains("agentdog-fixture-user"), "{out}");
+        assert!(!out.contains(&key), "{out}");
+    }
+}
+
 /// #38: the live claude stream opens with system/ui_invalidate before init; that prefix is
 /// accepted, and an endless run of it still ends at the 1 MiB stdout cap, fail-closed.
 #[cfg(feature = "hosted-explain")]
