@@ -135,9 +135,14 @@ const INCIDENT: &str = include_str!("../../fixtures/incidents/disk-reserve.json"
 
 /// Fake curl: records argv and stdin per call, replays `response`, `status`, `exit`.
 fn fake_curl(t: &Tmp) -> PathBuf {
+    fake_curl_at(t, "curl")
+}
+
+/// The fake curl at `name` under `t`, whose parent directory must exist.
+fn fake_curl_at(t: &Tmp, name: &str) -> PathBuf {
     let d = t.0.display();
     t.script(
-        "curl",
+        name,
         &format!(
             r#"printf '%s\n' "--- call" "$@" >> {d}/argv
 if [ "$1" = "--version" ]; then echo "curl 0.0-fake"; exit 0; fi
@@ -427,10 +432,13 @@ fn canary_secret_never_on_argv_or_receipt() {
         assert!(!(r.to_json() + &r.to_text()).contains(&c));
         assert!(!t.read("agentdog.toml").contains(&c));
         if keychain {
-            assert_eq!(
-                host.reads(),
-                vec!["keychain:agentdog-test-service".to_string()]
-            );
+            // #63: HOME and USER are read to withhold them from the receipt's paths.
+            let reads: Vec<String> = host
+                .reads()
+                .into_iter()
+                .filter(|r| r != "env:HOME" && r != "env:USER")
+                .collect();
+            assert_eq!(reads, vec!["keychain:agentdog-test-service".to_string()]);
         }
     }
 }
@@ -527,11 +535,16 @@ fn limiter_refuses_over_budget_and_concurrent_calls() {
 /// Fake claude: `--version` prints a version; otherwise records argv, cwd, its listing,
 /// environment and stdin, then runs `tail`.
 fn fake_claude(t: &Tmp, tail: &str) -> PathBuf {
+    fake_claude_at(t, "claude", "9.9.9 (Claude Code)", tail)
+}
+
+/// The fake claude at `name` under `t`, printing `version` for `--version`.
+fn fake_claude_at(t: &Tmp, name: &str, version: &str, tail: &str) -> PathBuf {
     let d = t.0.display();
     t.script(
-        "claude",
+        name,
         &format!(
-            r#"if [ "$1" = "--version" ]; then echo "9.9.9 (Claude Code)"; exit 0; fi
+            r#"if [ "$1" = "--version" ]; then echo "{version}"; exit 0; fi
 printf '%s\n' "$@" > {d}/argv
 pwd > {d}/pwd
 /bin/ls -A > {d}/ls
@@ -1148,4 +1161,182 @@ fn usage_is_unknown_when_absent_partial_malformed_or_failed() {
             "{name}"
         );
     }
+}
+
+/// #63: the synthetic user name the withholding tests set as `USER`; never the real one.
+const SYNTH_USER: &str = "agentdog-synth-login";
+/// #63: the last segment of the synthetic `HOME`.
+const SYNTH_HOME: &str = "agentdog-synth-home";
+
+/// #63: a canary host whose `HOME` is a directory under `t` and whose `USER` is
+/// [`SYNTH_USER`]; returns the host and the home path.
+fn synth_host(t: &Tmp) -> (TestHost, String) {
+    let home = t.0.join("Users").join(SYNTH_HOME);
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    let home = home.display().to_string();
+    let mut host = TestHost::with_canary();
+    host.vars.insert("HOME".into(), home.clone());
+    host.vars.insert("USER".into(), SYNTH_USER.into());
+    (host, home)
+}
+
+/// #63: `out` holds neither the synthetic home nor either synthetic user name.
+fn assert_names_no_owner(out: &str, home: &str) {
+    for s in [home, SYNTH_USER, SYNTH_HOME] {
+        assert!(!out.contains(s), "{s} in {out}");
+    }
+}
+
+/// #63: a claude config for the executable at `exe`.
+fn claude_config(exe: &Path) -> String {
+    format!(
+        "provider = \"claude-code\"\nclaude_path = \"{}\"\ntimeout_s = 10\n",
+        exe.display()
+    )
+}
+
+/// #63: an executable under the home directory is `[path withheld]` in `transport.path`,
+/// for `claude` and `curl`, and a home path in the version line is withheld too.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn receipt_withholds_transport_path_and_version() {
+    let t = Tmp::new("synth-transport");
+    let (host, home) = synth_host(&t);
+    t.write("response", &claude_result(&good_answer()));
+    let exe = fake_claude_at(
+        &t,
+        &format!("Users/{SYNTH_HOME}/.local/bin/claude"),
+        &format!("9.9.9 (Claude Code) {home}/lib"),
+        &format!("/bin/cat {}/response", t.0.display()),
+    );
+    let r = explain_with(&t, &claude_config(&exe), &host, None);
+    let v = receipt_json(&r);
+    assert_eq!(v["status"], "ok", "{v}");
+    assert_eq!(v["transport"]["path"], "[path withheld]");
+    assert_eq!(
+        v["transport"]["version"],
+        "9.9.9 (Claude Code) [path withheld]"
+    );
+    let text = r.to_text();
+    assert!(
+        text.contains("transport  [path withheld] (9.9.9 (Claude Code) [path withheld])\n"),
+        "{text}"
+    );
+    assert_names_no_owner(&(r.to_json() + &text), &home);
+
+    let curl = fake_curl_at(&t, &format!("Users/{SYNTH_HOME}/.local/bin/curl"));
+    respond(&t, 200, &openai_body(&good_answer()), 0);
+    let r = explain_with(&t, &http_config("openrouter", &curl), &host, None);
+    let v = receipt_json(&r);
+    assert_eq!(v["status"], "ok", "{v}");
+    assert_eq!(v["transport"]["path"], "[path withheld]");
+    assert_eq!(v["transport"]["version"], "curl 0.0-fake");
+    assert_names_no_owner(&(r.to_json() + &r.to_text()), &home);
+}
+
+/// #63: the per-user managed-preferences path names the user, so its row is
+/// `[path withheld]`; the device-level path stays as it is.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn receipt_withholds_per_user_policy_path() {
+    let t = Tmp::new("synth-policy");
+    let (mut host, home) = synth_host(&t);
+    t.write("response", &claude_result(&good_answer()));
+    let prefs = t.0.join("Managed Preferences");
+    std::fs::create_dir_all(prefs.join(SYNTH_USER)).unwrap();
+    let system = prefs.join("com.anthropic.claudecode.plist");
+    let per_user = prefs
+        .join(SYNTH_USER)
+        .join("com.anthropic.claudecode.plist");
+    std::fs::write(&per_user, r#"{"permissions":{"deny":["WebFetch"]}}"#).unwrap();
+    let json_file = |path: &PathBuf| policy::PolicyFile {
+        path: path.clone(),
+        format: policy::Format::Json,
+    };
+    host.policy = vec![json_file(&system), json_file(&per_user)];
+    let tail = format!("/bin/cat {}/response", t.0.display());
+    let exe = fake_claude(&t, &tail);
+    let r = explain_with(&t, &claude_config(&exe), &host, None);
+    let v = receipt_json(&r);
+    assert_eq!(v["status"], "ok", "{v}");
+    let system = system.display().to_string();
+    assert_eq!(
+        v["managed_policy"],
+        json!([
+            {"path": system, "state": "absent", "reason": null},
+            {"path": "[path withheld]", "state": "present_clean", "reason": null},
+        ])
+    );
+    let text = r.to_text();
+    assert!(
+        text.contains(&format!("policy     {system} absent\n"))
+            && text.contains("policy     [path withheld] present_clean\n"),
+        "{text}"
+    );
+    assert_names_no_owner(&(r.to_json() + &text), &home);
+}
+
+/// #63: `error.detail` withholds a home path or user name, both from a blocking per-user
+/// policy file and from what `claude` printed on stderr.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn receipt_withholds_home_in_error_detail() {
+    let t = Tmp::new("synth-detail");
+    let (mut host, home) = synth_host(&t);
+    let per_user =
+        t.0.join("Managed Preferences")
+            .join(SYNTH_USER)
+            .join("com.anthropic.claudecode.plist");
+    std::fs::create_dir_all(per_user.parent().unwrap()).unwrap();
+    std::fs::write(&per_user, r#"{"hooks":{"Stop":[]}}"#).unwrap();
+    host.policy = vec![policy::PolicyFile {
+        path: per_user,
+        format: policy::Format::Json,
+    }];
+    let r = explain_with(&t, &claude_config(&fake_claude(&t, "")), &host, None);
+    let v = receipt_json(&r);
+    assert_eq!(v["status"], "unavailable", "{v}");
+    assert_eq!(
+        v["error"]["detail"],
+        format!("{}: [path withheld] (names hooks)", policy::REASON)
+    );
+    assert_names_no_owner(&(r.to_json() + &r.to_text()), &home);
+
+    host.policy = Vec::new();
+    let tail = format!("echo \"cannot read {home}/.claude.json\" >&2\nexit 1");
+    let r = explain_with(&t, &claude_config(&fake_claude(&t, &tail)), &host, None);
+    let v = receipt_json(&r);
+    assert_eq!(v["status"], "provider_error", "{v}");
+    assert_eq!(
+        v["error"]["detail"],
+        "claude exit 1: cannot read [path withheld]"
+    );
+    assert_names_no_owner(&(r.to_json() + &r.to_text()), &home);
+}
+
+/// #63: a whole ok receipt, JSON and text, with claude under the home directory and a
+/// per-user policy file, holds neither the home path nor the user name.
+#[cfg(feature = "hosted-explain")]
+#[test]
+fn ok_receipt_names_no_home_or_user() {
+    let t = Tmp::new("synth-ok");
+    let (mut host, home) = synth_host(&t);
+    t.write("response", &claude_result(&good_answer()));
+    let per_user = t.0.join(SYNTH_USER).join("com.anthropic.claudecode.plist");
+    std::fs::create_dir_all(per_user.parent().unwrap()).unwrap();
+    std::fs::write(&per_user, "{}").unwrap();
+    host.policy = vec![policy::PolicyFile {
+        path: per_user,
+        format: policy::Format::Json,
+    }];
+    let exe = fake_claude_at(
+        &t,
+        &format!("Users/{SYNTH_HOME}/.local/bin/claude"),
+        &format!("9.9.9 (Claude Code) {home}"),
+        &format!("/bin/cat {}/response", t.0.display()),
+    );
+    let r = explain_with(&t, &claude_config(&exe), &host, None);
+    assert_eq!(r.status(), "ok");
+    assert_names_no_owner(&r.to_json(), &home);
+    assert_names_no_owner(&r.to_text(), &home);
 }
