@@ -362,7 +362,9 @@ fn npm_name(name: &str) -> bool {
         !s.is_empty() && s.len() <= 214 && s.chars().all(ok)
     };
     match name.strip_prefix('@') {
-        Some(scoped) => scoped.split_once('/').is_some_and(|(s, n)| part(s) && part(n)),
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(s, n)| part(s) && part(n)),
         None => part(name),
     }
 }
@@ -492,7 +494,13 @@ mod tests {
         );
         let cases: &[Case] = &[
             (Npm, "pkg@1.2.3", Some("pkg"), Some("1.2.3"), Pin::Exact),
-            (Npm, "@s/pkg@1.2.3-rc.1", Some("@s/pkg"), Some("1.2.3-rc.1"), Pin::Exact),
+            (
+                Npm,
+                "@s/pkg@1.2.3-rc.1",
+                Some("@s/pkg"),
+                Some("1.2.3-rc.1"),
+                Pin::Exact,
+            ),
             (Npm, "@s/pkg", Some("@s/pkg"), None, Pin::None),
             (Npm, "pkg", Some("pkg"), None, Pin::None),
             (Npm, "pkg@latest", Some("pkg"), None, Pin::Latest),
@@ -501,19 +509,43 @@ mod tests {
             (Npm, "pkg@^1.2.3", Some("pkg"), None, Pin::Range),
             (Npm, "pkg@1.2", Some("pkg"), None, Pin::Range),
             (Npm, "pkg@1.x", Some("pkg"), None, Pin::Range),
-            (Npm, "https://u:t@host.invalid/p.tgz", None, None, Pin::Unresolved),
-            (Npm, "git+https://t@host.invalid/o/r.git", None, None, Pin::Unresolved),
+            (
+                Npm,
+                "https://u:t@host.invalid/p.tgz",
+                None,
+                None,
+                Pin::Unresolved,
+            ),
+            (
+                Npm,
+                "git+https://t@host.invalid/o/r.git",
+                None,
+                None,
+                Pin::Unresolved,
+            ),
             (Npm, "github:o/r", None, None, Pin::Unresolved),
             (Npm, "pkg@npm:other@1.0.0", None, None, Pin::Unresolved),
             (Npm, "./local", None, None, Pin::Unresolved),
             (Python, "srv==0.6.2", Some("srv"), Some("0.6.2"), Pin::Exact),
             (Python, "srv@0.6.2", Some("srv"), Some("0.6.2"), Pin::Exact),
-            (Python, "srv[cli]==1.0", Some("srv"), Some("1.0"), Pin::Exact),
+            (
+                Python,
+                "srv[cli]==1.0",
+                Some("srv"),
+                Some("1.0"),
+                Pin::Exact,
+            ),
             (Python, "srv", Some("srv"), None, Pin::None),
             (Python, "srv@latest", Some("srv"), None, Pin::Latest),
             (Python, "srv>=1.0", Some("srv"), None, Pin::Range),
             (Python, "srv==1.*", Some("srv"), None, Pin::Range),
-            (Python, "git+https://t@host.invalid/r", None, None, Pin::Unresolved),
+            (
+                Python,
+                "git+https://t@host.invalid/r",
+                None,
+                None,
+                Pin::Unresolved,
+            ),
             (Python, "./srv", None, None, Pin::Unresolved),
         ];
         for (eco, spec, name, version, pin) in cases {
@@ -535,13 +567,21 @@ mod tests {
             ("bunx", &["pkg@1.0.0"], Some("pkg@1.0.0")),
             ("pnpm", &["dlx", "pkg@1.0.0"], Some("pkg@1.0.0")),
             ("yarn", &["dlx", "-p", "pkg", "bin"], Some("pkg")),
-            ("uvx", &["--python", "3.12", "srv==1.0.0"], Some("srv==1.0.0")),
+            (
+                "uvx",
+                &["--python", "3.12", "srv==1.0.0"],
+                Some("srv==1.0.0"),
+            ),
             ("uvx", &["--from", "srv==1.0.0", "bin"], Some("srv==1.0.0")),
             ("pipx", &["run", "--spec", "srv", "bin"], Some("srv")),
             ("npx", &["-y"], None),
             ("npx", &["-y", "--", "pkg"], Some("pkg")),
             ("bunx", &["--bun", "pkg"], Some("pkg")),
-            ("uvx", &["--isolated", "--from=srv==1.0.0", "bin"], Some("srv==1.0.0")),
+            (
+                "uvx",
+                &["--isolated", "--from=srv==1.0.0", "bin"],
+                Some("srv==1.0.0"),
+            ),
             // #19: an unknown flag, or a switch given a value, fails closed.
             ("npx", &["--token", "v", "pkg"], None),
             ("npx", &["--token=v", "pkg"], None),
@@ -589,7 +629,10 @@ mod tests {
         ];
         assert_eq!(names, want);
         let dump = format!("{got:?}{}", json(&got));
-        assert!(!dump.contains("fake-token") && !dump.contains("h.invalid"), "{dump}");
+        assert!(
+            !dump.contains("fake-token") && !dump.contains("h.invalid"),
+            "{dump}"
+        );
         assert!(servers("x", path, b"[1]").is_none());
         assert!(servers("x", path, b"{").is_none());
     }

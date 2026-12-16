@@ -1213,7 +1213,10 @@ fn config_hidden_characters_in_rules_named_by_line() {
         let f = all.iter().find(|f| f["path"] == path).unwrap();
         f["characters"].clone()
     };
-    let (bidi, tag) = (serde_json::json!(["bidi_control"]), serde_json::json!(["tag"]));
+    let (bidi, tag) = (
+        serde_json::json!(["bidi_control"]),
+        serde_json::json!(["tag"]),
+    );
     assert_eq!(characters(&cursorrules), bidi);
     assert_eq!(characters(&copilot), tag);
     let text = inventory_text(&l.t.0, &[&repo], &["--repo-root"]);
@@ -1454,7 +1457,10 @@ fn mcp_tokens_never_leave_report_or_baseline() {
     let l = Layout::new("mcptoken");
     let repo = l.t.dir("repo");
     let t = |n: &str| format!("agentdog-fake-token-not-a-secret-{n}");
-    let tarball = format!("https://user:{}@registry.example.invalid/pkg.tgz", t("4444"));
+    let tarball = format!(
+        "https://user:{}@registry.example.invalid/pkg.tgz",
+        t("4444")
+    );
     let git = format!("git+https://{}@git.example.invalid/o/r.git", t("5555"));
     let url = format!("https://mcp.example.invalid/?key={}", t("6666"));
     let bearer = format!("Bearer {}", t("3333"));
@@ -1475,7 +1481,13 @@ fn mcp_tokens_never_leave_report_or_baseline() {
     let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
     assert!(baseline.contains(".mcp.json"), "{baseline}");
     for out in [r.to_string(), text, baseline] {
-        let leaks = ["agentdog-fake-token", "example.invalid", "API_TOKEN", "Bearer", "--api-key"];
+        let leaks = [
+            "agentdog-fake-token",
+            "example.invalid",
+            "API_TOKEN",
+            "Bearer",
+            "--api-key",
+        ];
         for leak in leaks {
             assert!(!out.contains(leak), "leaked {leak:?}: {out}");
         }
@@ -1488,7 +1500,10 @@ fn mcp_tokens_never_leave_report_or_baseline() {
     assert_eq!(mcp_server(&r, "env")["pin"], "exact");
     assert_eq!(mcp_server(&r, "remote")["command"], Value::Null);
     let path = mcp.to_string_lossy().into_owned();
-    let want = vec![("git".to_string(), path.clone()), ("tarball".to_string(), path)];
+    let want = vec![
+        ("git".to_string(), path.clone()),
+        ("tarball".to_string(), path),
+    ];
     assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
 }
 
@@ -1528,10 +1543,16 @@ fn mcp_unknown_launcher_flag_fails_closed() {
         assert_eq!(row["pin"], "unresolved", "{server}");
         assert!(text.contains(&format!("{server} command=")), "{text}");
     }
-    assert_eq!(text.matches("package=- version=- pin=unresolved").count(), 4, "{text}");
+    assert_eq!(
+        text.matches("package=- version=- pin=unresolved").count(),
+        4,
+        "{text}"
+    );
     let path = mcp.to_string_lossy().into_owned();
-    let want: Vec<(String, String)> =
-        servers.iter().map(|s| (s.to_string(), path.clone())).collect();
+    let want: Vec<(String, String)> = servers
+        .iter()
+        .map(|s| (s.to_string(), path.clone()))
+        .collect();
     assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
     let unpinned = r["findings"].as_array().unwrap().iter();
     for f in unpinned.filter(|f| f["rule"] == "mcp.unpinned_launch") {
