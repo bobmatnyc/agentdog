@@ -861,6 +861,8 @@ fn first_run_reaches_no_network_or_exec_code() {
         "inventory/config.rs",
         "inventory/fsx.rs",
         "inventory/manifest.rs",
+        // #19: the MCP server inventory is reached through the config scan.
+        "inventory/mcp.rs",
         "inventory/roots.rs",
         "inventory/scan.rs",
         "models/sessions.rs",

@@ -6,7 +6,8 @@
 //! an agent runs without asking, and a changed entry takes effect with no new prompt.
 //! Rules files steer the agent and can hide instructions in invisible code points.
 //! Config values can be secrets, so nothing from a file's content leaves this module
-//! except a hash (into the baseline only) and the line numbers of hidden characters.
+//! except a hash (into the baseline only), the line numbers of hidden characters, and
+//! the MCP server names and package pins `mcp` keeps (#19).
 //! What: `scan` opens the fixed paths of `CONFIG_FILES` under each config root (an
 //! enrolled repository, or the home directory) through the scanner's bounded reader,
 //! under a policy that allows only the config roots. No file or directory on the way is
@@ -26,6 +27,7 @@ use serde_json::{Value, json};
 use super::BaselineState;
 use super::baseline;
 use super::fsx::{self, EntryType, Policy, Reason};
+use super::mcp;
 use super::roots::Root;
 use super::scan::{Gap, RootStatus, Scanner};
 
@@ -141,6 +143,8 @@ pub struct ConfigScan {
     /// Canonical path to class and `sha256:<hex>`.
     pub files: BTreeMap<PathBuf, (Class, String)>,
     pub hidden: Vec<Hidden>,
+    /// #19: MCP servers listed from the MCP config files; names only, never a value.
+    pub mcp: Vec<mcp::Server>,
     /// Canonical config roots scanned.
     roots: Vec<PathBuf>,
     /// Table paths, files or directories, found missing.
@@ -221,7 +225,9 @@ fn scan_root(
         if entry.dir {
             list(scanner, &path, entry.class, policy, out);
         } else {
-            read(scanner, &path, entry.class, policy, out);
+            // #19: a file with MCP servers is parsed for the server inventory.
+            let harness = mcp::harness_for(entry.rel);
+            read(scanner, &path, entry.class, harness, policy, out);
         }
     }
     Ok(true)
@@ -293,20 +299,28 @@ fn list(scanner: &mut Scanner, dir: &Path, class: Class, policy: &Policy, out: &
             scanner.gap(path, Reason::TimeBudget);
             continue;
         }
-        read(scanner, &path, class, policy, out);
+        read(scanner, &path, class, None, policy, out);
     }
 }
 
-/// Hashes one config file; a rules file is also checked for hidden characters. The body
-/// is dropped before return.
-fn read(scanner: &mut Scanner, path: &Path, class: Class, policy: &Policy, out: &mut ConfigScan) {
+/// Hashes one config file; a rules file is also checked for hidden characters, and a
+/// file with a `harness` has its MCP servers listed (#19). The body is dropped before
+/// return.
+fn read(
+    scanner: &mut Scanner,
+    path: &Path,
+    class: Class,
+    harness: Option<&'static str>,
+    policy: &Policy,
+    out: &mut ConfigScan,
+) {
     if out.files.contains_key(path) {
         return;
     }
     let dir = path.parent().unwrap_or(Path::new("/"));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let keep = match class {
-        Class::Rules => scanner.limits().max_manifest_bytes,
+    let keep = match (class, harness) {
+        (Class::Rules, _) | (_, Some(_)) => scanner.limits().max_manifest_bytes,
         _ => 0,
     };
     let (hash, body) = match scanner.read_config(dir, &name, policy, keep) {
@@ -319,6 +333,15 @@ fn read(scanner: &mut Scanner, path: &Path, class: Class, policy: &Policy, out: 
         }
         Err(r) => return scanner.gap(path.to_path_buf(), r),
     };
+    // #19: servers keep names only; a body that is not a JSON object, or is larger than
+    // the parse cap, is a gap, so a server list is never silently short.
+    if let Some(h) = harness {
+        match body.as_deref().map(|b| mcp::servers(h, path, b)) {
+            Some(Some(servers)) => out.mcp.extend(servers),
+            Some(None) => scanner.gap(path.to_path_buf(), Reason::InvalidManifest),
+            None => scanner.gap(path.to_path_buf(), Reason::OverSizeCap),
+        }
+    }
     if class == Class::Rules {
         match body {
             Some(b) => out.hidden.extend(hidden(path, &b)),
@@ -491,6 +514,10 @@ mod tests {
         ];
         for (rel, want) in cases {
             assert_eq!(class_for(Path::new(rel)), want, "{rel}");
+        }
+        // #19: every MCP-class path has a harness, so its servers are listed.
+        for e in CONFIG_FILES.iter().filter(|e| e.class == Class::Mcp) {
+            assert!(mcp::harness_for(e.rel).is_some(), "{}", e.rel);
         }
     }
 }

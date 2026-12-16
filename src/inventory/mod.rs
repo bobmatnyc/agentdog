@@ -10,7 +10,9 @@
 //! renders JSON or text. Each discovered harness with no log adapter is an adapter gap
 //! (`adapters`, #18); any gap makes coverage `degraded`. Agent and MCP config files under
 //! the config roots get their own baseline section and a hidden-character check
-//! (`config`, #17). Exit 0 when at least one root was scanned, 1 when none was.
+//! (`config`, #17); the MCP servers in them are listed with an unpinned-launch check and
+//! an advisory match (`mcp`, #19). Exit 0 when at least one root was scanned, 1 when
+//! none was.
 //! Test: `parse_inventory_options`, `budgets_emit_gaps_not_silence`, `tests/inventory.rs`.
 // See #12
 
@@ -20,6 +22,7 @@ mod catalog;
 mod config;
 mod fsx;
 mod manifest;
+mod mcp;
 mod roots;
 mod scan;
 
@@ -260,6 +263,8 @@ pub fn run(
     let mut findings = findings(&scanner, &baseline);
     // #17: config findings hold a path, kind, class and line; never a hash or a value.
     findings.extend(config::findings(&config, &config_baseline, &scanner.gaps));
+    // #19: unpinned MCP launches and advisory matches name a server and a file only.
+    findings.extend(mcp::findings(&config.mcp));
     // #18: a harness agentdog cannot read logs for is a named coverage gap.
     let adapter_gaps = adapters::gaps(&scanner);
     Ok(Report {
@@ -504,6 +509,8 @@ impl Report {
         // #17: tracked config files (path and class) and the config baseline status.
         let config_baseline = state_json(&self.config_baseline, "files");
         v["config"] = self.config.json(config_baseline);
+        // #19: each MCP server's harness, file, name, program, package and exact version.
+        v["mcp_servers"] = mcp::json(&self.config.mcp);
         // #18: adapter gaps and the planned adapter order, beside `gaps`.
         v["adapter_gaps"] = adapters::json(&self.adapter_gaps);
         v["adapter_priority"] = json!(adapters::priority_names());
@@ -536,6 +543,7 @@ impl Report {
             self.config.files.len(),
             config_baseline["status"].as_str().unwrap_or("?")
         );
+        let _ = writeln!(out, "mcp servers: {}", self.config.mcp.len()); // #19
         let _ = writeln!(
             out,
             "items: {}  findings: {}  gaps: {}  links: {} ({} resolved)",
@@ -558,6 +566,7 @@ impl Report {
                 p(&i.path.to_string_lossy())
             );
         }
+        mcp::text(&self.config.mcp, &mut out); // #19
         for f in &self.findings {
             // #17: a hidden-character finding names its first line, never the text.
             let line = f["line"].as_u64().map(|n| format!(":{n}"));

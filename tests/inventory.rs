@@ -1277,3 +1277,217 @@ fn config_token_never_leaves_in_report_or_baseline() {
     assert!(text.contains("FINDING config.changed mcp "), "{text}");
     check(&changed, &text);
 }
+
+/// #19: findings of `rule` as `(name, path)`, sorted.
+fn findings_of(report: &Value, rule: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"] == rule)
+        .map(|f| {
+            let name = f["name"].as_str().unwrap().to_string();
+            (name, f["path"].as_str().unwrap().to_string())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// #19: the `mcp_servers` row for `server`.
+fn mcp_server<'a>(report: &'a Value, server: &str) -> &'a Value {
+    let rows = report["mcp_servers"].as_array().unwrap();
+    rows.iter().find(|s| s["server"] == server).unwrap()
+}
+
+/// #19 (row 6: an MCP server started with `npx` has no lockfile entry): exact pins with
+/// `npx` and `uvx` are listed with harness, file, program, package and version, and
+/// raise no finding; a server that is not a package runner is listed as such.
+/// Expected verdict: three `mcp_servers` rows, no finding, no gap.
+#[test]
+fn mcp_pinned_launch_is_listed_without_finding() {
+    let l = Layout::new("mcppin");
+    let repo = l.t.dir("repo");
+    let body = serde_json::json!({"mcpServers": {
+        "files": {"command": "npx", "args": ["-y", "@example/mcp-files@1.4.2"]},
+        "time": {"command": "/opt/tools/bin/uvx", "args": ["mcp-server-time==0.6.2"]},
+        "local": {"command": "node", "args": ["server.js"]},
+    }});
+    let mcp = repo_file(&repo, ".mcp.json", &body.to_string());
+    let (code, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(code, 0);
+    assert!(rules(&r).is_empty(), "{r}");
+    assert_eq!(r["gaps"], Value::Array(vec![]));
+    let path = mcp.to_string_lossy();
+    let want = serde_json::json!([
+        {"harness": "claude_code", "path": path, "server": "files", "command": "npx",
+            "package": "@example/mcp-files", "version": "1.4.2", "pin": "exact"},
+        {"harness": "claude_code", "path": path, "server": "local", "command": "node",
+            "package": null, "version": null, "pin": "not_applicable"},
+        {"harness": "claude_code", "path": path, "server": "time", "command": "uvx",
+            "package": "mcp-server-time", "version": "0.6.2", "pin": "exact"},
+    ]);
+    assert_eq!(r["mcp_servers"], want);
+    let text = inventory_text(&l.t.0, &[&repo], &["--repo-root"]);
+    assert!(text.contains("mcp servers: 3\n"), "{text}");
+    let line = format!(
+        "MCP claude_code files command=npx package=@example/mcp-files version=1.4.2 \
+         pin=exact {}\n",
+        mcp.display()
+    );
+    assert!(text.contains(&line), "{text}");
+}
+
+/// #19: a runner launch with no exact version is a finding naming the server and the
+/// file, for `npx`, `bunx`, `pnpm dlx`, `uvx` and `pipx run`: no version, a range, a
+/// tag.
+/// Expected verdict: one `mcp.unpinned_launch` per server, with its pin class.
+#[test]
+fn mcp_unpinned_launch_is_a_finding() {
+    let l = Layout::new("mcpunpin");
+    let repo = l.t.dir("repo");
+    let body = serde_json::json!({"mcpServers": {
+        "bare": {"command": "npx", "args": ["-y", "@example/mcp-files"]},
+        "range": {"command": "bunx", "args": ["@example/mcp-files@^1.4.0"]},
+        "dlx": {"command": "pnpm", "args": ["dlx", "@example/mcp-files@next"]},
+        "py": {"command": "uvx", "args": ["mcp-server-time"]},
+        "pipx": {"command": "pipx", "args": ["run", "mcp-server-time>=0.6"]},
+        "tag": {"command": "npx -y @example/mcp-files@beta"},
+    }});
+    let mcp = repo_file(&repo, ".cursor/mcp.json", &body.to_string());
+    let (code, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(code, 0);
+    let path = mcp.to_string_lossy().into_owned();
+    let mut want: Vec<(String, String)> = ["bare", "dlx", "pipx", "py", "range", "tag"]
+        .iter()
+        .map(|n| (n.to_string(), path.clone()))
+        .collect();
+    want.sort();
+    assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
+    assert_eq!(rules(&r).len(), 6, "{r}");
+    for f in r["findings"].as_array().unwrap() {
+        assert_eq!(f["harness"], "cursor");
+    }
+    let pins = [
+        ("bare", "none"),
+        ("range", "range"),
+        ("dlx", "next"),
+        ("py", "none"),
+        ("pipx", "range"),
+        ("tag", "tag"),
+    ];
+    for (server, pin) in pins {
+        let row = mcp_server(&r, server);
+        assert_eq!(row["pin"], pin, "{server}");
+        assert_eq!(row["version"], Value::Null, "{server}");
+    }
+    assert_eq!(mcp_server(&r, "tag")["command"], "npx");
+    assert_eq!(mcp_server(&r, "pipx")["package"], "mcp-server-time");
+}
+
+/// #19: `@latest` is not a pin. The VS Code `servers` shape is read too.
+/// Expected verdict: one `mcp.unpinned_launch` with pin `latest`, named in `--text`.
+#[test]
+fn mcp_latest_tag_is_unpinned() {
+    let l = Layout::new("mcplatest");
+    let repo = l.t.dir("repo");
+    let server = serde_json::json!({"type": "stdio", "command": "npx",
+        "args": ["@example/mcp-gh@latest"]});
+    let body = serde_json::json!({"servers": {"gh": server}, "inputs": []});
+    let mcp = repo_file(&repo, ".vscode/mcp.json", &body.to_string());
+    let (code, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(code, 0);
+    let path = mcp.to_string_lossy().into_owned();
+    let want = vec![("gh".to_string(), path)];
+    assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
+    let row = mcp_server(&r, "gh");
+    assert_eq!(row["harness"], "vscode");
+    assert_eq!(row["package"], "@example/mcp-gh");
+    assert_eq!(row["pin"], "latest");
+    assert_eq!(row["version"], Value::Null);
+    let text = inventory_text(&l.t.0, &[&repo], &["--repo-root"]);
+    let line = format!("FINDING mcp.unpinned_launch gh {}\n", mcp.display());
+    assert!(text.contains(&line), "{text}");
+}
+
+/// #19 (row 6: postmark-mcp 1.0.16 started with `npx`): the exact pin matches the
+/// advisory catalog and raises the same malicious-release finding as an installed
+/// package, naming the server and file. The same name and version from PyPI (`uvx`) is
+/// not matched, since the catalog is npm-only. The clean prior release is quiet.
+/// Expected verdict: one `package.advisory_match` for 1.0.16, none for 1.0.15.
+#[test]
+fn mcp_advisory_match_names_server_and_file() {
+    let l = Layout::new("mcpadv");
+    let repo = l.t.dir("repo");
+    let body = |v: &str| {
+        let spec = format!("postmark-mcp@{v}");
+        let py = format!("postmark-mcp=={v}");
+        serde_json::json!({"mcpServers": {
+            "mail": {"command": "npx", "args": ["-y", spec]},
+            "pymail": {"command": "uvx", "args": [py]},
+        }})
+        .to_string()
+    };
+    let mcp = repo_file(&repo, ".mcp.json", &body("1.0.16"));
+    let (_, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(rules(&r), vec!["package.advisory_match"], "{r}");
+    let f = &r["findings"][0];
+    assert_eq!(f["name"], "postmark-mcp");
+    assert_eq!(f["version"], "1.0.16");
+    assert_eq!(f["server"], "mail");
+    let path = mcp.to_string_lossy().into_owned();
+    assert_eq!(f["path"].as_str(), Some(path.as_str()));
+    assert_eq!(f["advisory"]["kind"], "malicious_release");
+    assert_eq!(f["advisory"]["id"], Value::Null);
+    std::fs::write(&mcp, body("1.0.15")).unwrap();
+    let (_, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert!(rules(&r).is_empty(), "{r}");
+}
+
+/// #19: fake tokens in a server's env, its arguments, its headers, its remote URL, and
+/// in URL-form package specs (`https://user:TOKEN@host/pkg.tgz`, `git+https://TOKEN@..`)
+/// never reach the JSON report, the text report or the baseline. A URL-form spec yields
+/// no package name and pin `unresolved`.
+/// Expected verdict: no token, host or env key in any output; two unresolved launches.
+#[test]
+fn mcp_tokens_never_leave_report_or_baseline() {
+    let l = Layout::new("mcptoken");
+    let repo = l.t.dir("repo");
+    let t = |n: &str| format!("agentdog-fake-token-not-a-secret-{n}");
+    let tarball = format!("https://user:{}@registry.example.invalid/pkg.tgz", t("4444"));
+    let git = format!("git+https://{}@git.example.invalid/o/r.git", t("5555"));
+    let url = format!("https://mcp.example.invalid/?key={}", t("6666"));
+    let bearer = format!("Bearer {}", t("3333"));
+    let key = t("2222");
+    let args = ["-y", "@example/mcp-files@1.4.2", "--api-key", key.as_str()];
+    let body = serde_json::json!({"mcpServers": {
+        "env": {"command": "npx", "args": args, "env": {"API_TOKEN": t("1111")}},
+        "tarball": {"command": "npx", "args": ["-y", tarball]},
+        "git": {"command": "npx", "args": ["-y", git]},
+        "remote": {"type": "http", "url": url, "headers": {"Authorization": bearer}},
+    }});
+    let mcp = repo_file(&repo, ".mcp.json", &body.to_string());
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    let (code, r) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    let text = inventory_text(&l.t.0, &args, &flags);
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    assert!(baseline.contains(".mcp.json"), "{baseline}");
+    for out in [r.to_string(), text, baseline] {
+        let leaks = ["agentdog-fake-token", "example.invalid", "API_TOKEN", "Bearer", "--api-key"];
+        for leak in leaks {
+            assert!(!out.contains(leak), "leaked {leak:?}: {out}");
+        }
+    }
+    for server in ["tarball", "git"] {
+        let row = mcp_server(&r, server);
+        assert_eq!(row["package"], Value::Null, "{server}");
+        assert_eq!(row["pin"], "unresolved", "{server}");
+    }
+    assert_eq!(mcp_server(&r, "env")["pin"], "exact");
+    assert_eq!(mcp_server(&r, "remote")["command"], Value::Null);
+    let path = mcp.to_string_lossy().into_owned();
+    let want = vec![("git".to_string(), path.clone()), ("tarball".to_string(), path)];
+    assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
+}
