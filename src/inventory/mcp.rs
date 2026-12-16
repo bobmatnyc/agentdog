@@ -8,7 +8,8 @@
 //! What: `harness_for` names the harness of a config-table path whose servers are
 //! listed. `servers` parses one body that `config::read` kept and keeps, per server, the
 //! harness, config path, server name, launch program name, package name, exact version
-//! and a pin class. Every other value is dropped before return. `findings` raises
+//! and a pin class. Every other value is dropped before return; a launch with a flag
+//! the runner table does not know reports no package, pin `unresolved`. `findings` raises
 //! `mcp.unpinned_launch` for a runner launch with no exact version, and
 //! `package.advisory_match` for an npm-runner package whose exact version is in
 //! `catalog::ADVISORIES`. Tool-definition drift is not covered.
@@ -39,47 +40,117 @@ const HARNESS: &[(&str, &str)] = &[
     (".gemini/settings.json", "gemini_cli"),
 ];
 
-/// Flags of `npx`, `bunx`, `pnpm dlx` and `yarn dlx` that take a value.
-const NPM_VALUE_FLAGS: &[&str] = &[
-    "-c",
-    "--call",
-    "--registry",
-    "--cache",
-    "--userconfig",
-    "--node-options",
-    "-w",
-    "--workspace",
-    "--prefix",
-];
-/// Flags that name the package to run.
-const NPM_PACKAGE_FLAGS: &[&str] = &["-p", "--package"];
-/// Flags of `uvx` that take a value.
-const UV_VALUE_FLAGS: &[&str] = &[
-    "--with",
-    "-w",
-    "--with-editable",
-    "--with-requirements",
-    "--python",
-    "-p",
-    "--index",
-    "--index-url",
-    "-i",
-    "--extra-index-url",
-    "--default-index",
-    "--find-links",
-    "-f",
-    "--constraints",
-    "-c",
-    "--overrides",
-    "--directory",
-    "--project",
-    "--cache-dir",
-    "--config-file",
-    "--python-preference",
-    "--color",
-];
-/// Flags of `pipx run` that take a value.
-const PIPX_VALUE_FLAGS: &[&str] = &["--python", "--index-url", "-i", "--pip-args"];
+/// The flags one runner is known to accept before the package. A flag in none of the
+/// three lists fails the launch closed: its value could be the next word, so no word is
+/// guessed to be the package (#19).
+struct Flags {
+    /// Flags that take a value, as `--flag value` or `--flag=value`.
+    value: &'static [&'static str],
+    /// Flags whose value is the package spec.
+    package: &'static [&'static str],
+    /// Flags that take no value; a `--flag=value` form of one is unknown.
+    switch: &'static [&'static str],
+}
+
+/// `npx` and `bunx`.
+const NPX: Flags = Flags {
+    value: &[
+        "-c",
+        "--call",
+        "--registry",
+        "--cache",
+        "--userconfig",
+        "--node-options",
+        "-w",
+        "--workspace",
+        "--prefix",
+    ],
+    package: &["-p", "--package"],
+    switch: &[
+        "-y",
+        "--yes",
+        "--no",
+        "--no-yes",
+        "-q",
+        "--quiet",
+        "-s",
+        "--silent",
+        "--ignore-existing",
+        "--no-install",
+        "--prefer-offline",
+        "--prefer-online",
+        "--offline",
+        "--bun",
+    ],
+};
+/// `pnpm dlx` and `yarn dlx`. `-c` is a switch there (shell mode) whose command takes
+/// the package's place, so it is left unknown.
+const DLX: Flags = Flags {
+    value: &[],
+    package: &["-p", "--package"],
+    switch: &["-q", "--quiet", "-s", "--silent"],
+};
+/// `uvx`.
+const UVX: Flags = Flags {
+    value: &[
+        "--with",
+        "-w",
+        "--with-editable",
+        "--with-requirements",
+        "--python",
+        "-p",
+        "--index",
+        "--index-url",
+        "-i",
+        "--extra-index-url",
+        "--default-index",
+        "--find-links",
+        "-f",
+        "--constraints",
+        "-c",
+        "--overrides",
+        "--directory",
+        "--project",
+        "--cache-dir",
+        "--config-file",
+        "--python-preference",
+        "--color",
+    ],
+    package: &["--from"],
+    switch: &[
+        "--isolated",
+        "--no-cache",
+        "-n",
+        "--offline",
+        "--refresh",
+        "--upgrade",
+        "-U",
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "--native-tls",
+        "--no-progress",
+        "--no-config",
+        "--no-python-downloads",
+        "--managed-python",
+        "--no-managed-python",
+    ],
+};
+/// `pipx run`.
+const PIPX: Flags = Flags {
+    value: &["--python", "--index-url", "-i", "--pip-args"],
+    package: &["--spec"],
+    switch: &[
+        "--no-cache",
+        "-v",
+        "--verbose",
+        "-q",
+        "--quiet",
+        "--system-site-packages",
+        "--pypackages",
+    ],
+};
 
 /// The registry a runner fetches from. Advisories are npm-only, so only `Npm` is matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,26 +280,18 @@ fn runner<'a>(program: &str, words: &[&'a str]) -> Option<(Ecosystem, Option<&'a
         .unwrap_or(lower.as_str());
     let first = words.first().copied();
     match stem {
-        "npx" | "bunx" => Some((Ecosystem::Npm, spec(words, NPM_VALUE_FLAGS, NPM_PACKAGE_FLAGS))),
-        "pnpm" | "yarn" if first == Some("dlx") => Some((
-            Ecosystem::Npm,
-            spec(&words[1..], NPM_VALUE_FLAGS, NPM_PACKAGE_FLAGS),
-        )),
-        "uvx" => Some((Ecosystem::Python, spec(words, UV_VALUE_FLAGS, &["--from"]))),
-        "pipx" if first == Some("run") => Some((
-            Ecosystem::Python,
-            spec(&words[1..], PIPX_VALUE_FLAGS, &["--spec"]),
-        )),
+        "npx" | "bunx" => Some((Ecosystem::Npm, spec(words, &NPX))),
+        "pnpm" | "yarn" if first == Some("dlx") => Some((Ecosystem::Npm, spec(&words[1..], &DLX))),
+        "uvx" => Some((Ecosystem::Python, spec(words, &UVX))),
+        "pipx" if first == Some("run") => Some((Ecosystem::Python, spec(&words[1..], &PIPX))),
         _ => None,
     }
 }
 
-/// The value of the first package flag, else the first positional argument.
-fn spec<'a>(
-    words: &[&'a str],
-    value_flags: &[&str],
-    package_flags: &[&str],
-) -> Option<&'a str> {
+/// The value of the first package flag, else the first positional argument. `None` on
+/// any flag not in `flags`, or a switch given an inline value: the launch is then
+/// unresolved rather than a guessed word reported as the package (#19).
+fn spec<'a>(words: &[&'a str], flags: &Flags) -> Option<&'a str> {
     let mut it = words.iter().copied();
     while let Some(w) = it.next() {
         if w == "--" {
@@ -241,13 +304,15 @@ fn spec<'a>(
             Some((f, v)) => (f, Some(v)),
             None => (w, None),
         };
-        let package = package_flags.contains(&flag);
-        let value = match inline {
-            None if package || value_flags.contains(&flag) => it.next(),
-            other => other,
-        };
-        if package {
-            return value;
+        let package = flags.package.contains(&flag);
+        if package || flags.value.contains(&flag) {
+            let value = inline.or_else(|| it.next());
+            if package {
+                return value;
+            }
+        } else if inline.is_some() || !flags.switch.contains(&flag) {
+            // #19: fail closed on an unknown flag; never guess past it.
+            return None;
         }
     }
     None
@@ -466,6 +531,18 @@ mod tests {
             ("uvx", &["--from", "srv==1.0.0", "bin"], Some("srv==1.0.0")),
             ("pipx", &["run", "--spec", "srv", "bin"], Some("srv")),
             ("npx", &["-y"], None),
+            ("npx", &["-y", "--", "pkg"], Some("pkg")),
+            ("bunx", &["--bun", "pkg"], Some("pkg")),
+            ("uvx", &["--isolated", "--from=srv==1.0.0", "bin"], Some("srv==1.0.0")),
+            // #19: an unknown flag, or a switch given a value, fails closed.
+            ("npx", &["--token", "v", "pkg"], None),
+            ("npx", &["--token=v", "pkg"], None),
+            ("npx", &["-y=v", "pkg"], None),
+            ("npx", &["-yq", "pkg"], None),
+            ("pnpm", &["dlx", "-c", "v", "pkg"], None),
+            ("uvx", &["--token", "v", "srv"], None),
+            ("uvx", &["--token=v", "srv"], None),
+            ("pipx", &["run", "--token", "v", "srv"], None),
         ];
         for (program, words, want) in cases {
             let got = runner(program, words).map(|(_, s)| s);

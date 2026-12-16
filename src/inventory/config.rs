@@ -15,8 +15,8 @@
 //! tag and bidirectional-control characters. `findings` compares the hashes with the
 //! baseline's config section (added, changed, removed) and reports hidden characters
 //! on every run.
-//! Test: `hidden_lines_name_lines_and_classes`, `class_for_maps_table_paths`, and the
-//! `config_*` fixtures in `tests/inventory.rs`.
+//! Test: `hidden_lines_name_lines_and_classes`, `leading_bom_is_not_hidden_but_a_later_one_is`,
+//! `class_for_maps_table_paths`, and the `config_*` fixtures in `tests/inventory.rs`.
 // See #17
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -364,7 +364,11 @@ fn hidden_class(c: char) -> Option<&'static str> {
 
 /// The 1-based lines of `body` holding a hidden character, or `None` when there is none.
 fn hidden(path: &Path, body: &[u8]) -> Option<Hidden> {
-    let text = String::from_utf8_lossy(body);
+    let decoded = String::from_utf8_lossy(body);
+    let text: &str = &decoded;
+    // #17: a byte-order mark at the start of the file is an encoding marker, not hidden
+    // text; U+FEFF anywhere else is still flagged.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut h = Hidden {
         path: path.to_path_buf(),
         lines: Vec::new(),
@@ -500,6 +504,19 @@ mod tests {
             (h.lines.len(), h.line_count),
             (MAX_HIDDEN_LINES, MAX_HIDDEN_LINES + 3)
         );
+    }
+
+    #[test]
+    fn leading_bom_is_not_hidden_but_a_later_one_is() {
+        let path = Path::new("/r/.cursorrules");
+        assert!(hidden(path, "\u{feff}Use tabs.\nok\n".as_bytes()).is_none());
+        let h = hidden(path, "\u{feff}a\u{feff}b\nok\n\u{feff}\n".as_bytes()).unwrap();
+        assert_eq!(h.lines, vec![1, 3]);
+        let classes: Vec<_> = h.classes.into_iter().collect();
+        assert_eq!(classes, vec!["zero_width"]);
+        // Only one leading mark is the encoding marker; a second one is still flagged.
+        let h = hidden(path, "\u{feff}\u{feff}x\n".as_bytes()).unwrap();
+        assert_eq!(h.lines, vec![1]);
     }
 
     #[test]

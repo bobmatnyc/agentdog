@@ -1491,3 +1491,51 @@ fn mcp_tokens_never_leave_report_or_baseline() {
     let want = vec![("git".to_string(), path.clone()), ("tarball".to_string(), path)];
     assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
 }
+
+/// #19: a fake token passed through a flag the runner table does not know, before the
+/// package, as `--flag value` and `--flag=value`, for `npx` and `uvx`, never reaches the
+/// JSON report, the text report or the baseline. The package is not guessed.
+/// Expected verdict: four servers with no package and pin `unresolved`, each an
+/// `mcp.unpinned_launch` with no package; no token in any output.
+#[test]
+fn mcp_unknown_launcher_flag_fails_closed() {
+    let l = Layout::new("mcpflag");
+    let repo = l.t.dir("repo");
+    let token = "agentdog-fake-token-not-a-secret-2222";
+    let inline = format!("--token={token}");
+    let body = serde_json::json!({"mcpServers": {
+        "npx_split": {"command": "npx", "args": ["--token", token, "@example/mcp-files@1.4.2"]},
+        "npx_inline": {"command": "npx", "args": [inline, "@example/mcp-files@1.4.2"]},
+        "uvx_split": {"command": "uvx", "args": ["--token", token, "mcp-server-time==0.6.2"]},
+        "uvx_inline": {"command": "uvx", "args": [inline, "mcp-server-time==0.6.2"]},
+    }});
+    let mcp = repo_file(&repo, ".mcp.json", &body.to_string());
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    let (code, r) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    let text = inventory_text(&l.t.0, &args, &flags);
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    assert!(baseline.contains(".mcp.json"), "{baseline}");
+    for out in [r.to_string(), text.clone(), baseline] {
+        assert!(!out.contains("agentdog-fake-token"), "leaked: {out}");
+    }
+    let servers = ["npx_inline", "npx_split", "uvx_inline", "uvx_split"];
+    for server in servers {
+        let row = mcp_server(&r, server);
+        assert_eq!(row["package"], Value::Null, "{server}");
+        assert_eq!(row["version"], Value::Null, "{server}");
+        assert_eq!(row["pin"], "unresolved", "{server}");
+        assert!(text.contains(&format!("{server} command=")), "{text}");
+    }
+    assert_eq!(text.matches("package=- version=- pin=unresolved").count(), 4, "{text}");
+    let path = mcp.to_string_lossy().into_owned();
+    let want: Vec<(String, String)> =
+        servers.iter().map(|s| (s.to_string(), path.clone())).collect();
+    assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
+    let unpinned = r["findings"].as_array().unwrap().iter();
+    for f in unpinned.filter(|f| f["rule"] == "mcp.unpinned_launch") {
+        assert_eq!(f["package"], Value::Null, "{f}");
+        assert_eq!(f["pin"], "unresolved", "{f}");
+    }
+}
