@@ -4,9 +4,9 @@
 //! can see the whole read surface in one place.
 //! What: `DEFAULT_ROOTS` lists per-user skill directories, global npm `node_modules`
 //! directories, bin directories that may hold an agent CLI launcher, extra allowed roots
-//! that a link may resolve into, and the credential deny list. `defaults` expands the
-//! table with an injected environment lookup and returns a gap for a required variable
-//! that is unset.
+//! that a link may resolve into, the credential deny list, and the home directory as
+//! the user config root (#17). `defaults` expands the table with an injected
+//! environment lookup and returns a gap for a required variable that is unset.
 //! Test: `defaults_expand_home_deny_credentials_and_report_unset_home`.
 // See #12
 
@@ -28,6 +28,10 @@ pub enum Kind {
     Allow,
     /// Never listed or opened, even under an allowed root: a credential location.
     Deny,
+    // #17: enrolled repositories and the home directory; only `config::CONFIG_FILES`
+    // paths under them are opened, with a policy of their own.
+    /// Not listed; the fixed agent and MCP config paths under it are hashed.
+    Config,
 }
 
 impl Kind {
@@ -39,6 +43,7 @@ impl Kind {
             Kind::Bin => "bin",
             Kind::Allow => "allow",
             Kind::Deny => "deny",
+            Kind::Config => "config",
         }
     }
 }
@@ -168,6 +173,9 @@ const DEFAULT_ROOTS: &[Spec] = &[
     spec(Kind::Deny, "docker", Base::Home, ".docker"),
     spec(Kind::Deny, "netrc", Base::Home, ".netrc"),
     spec(Kind::Deny, "keychains", Base::Home, "Library/Keychains"),
+    // #17: user-level agent and MCP config files, at fixed paths under the home
+    // directory. Not an allow root: a skill or launcher link may still not lead here.
+    spec(Kind::Config, "user_config", Base::Home, ""),
 ];
 
 /// A root to scan or allow.
@@ -247,8 +255,13 @@ mod tests {
         );
 
         // The home directory itself is never an allow root; credential dirs are denied.
+        // #17: it is the user config root, which opens only fixed config paths.
         let home_dir = PathBuf::from("/home/example");
-        assert!(roots.iter().all(|r| r.path != home_dir));
+        assert!(
+            roots
+                .iter()
+                .all(|r| r.path != home_dir || r.kind == Kind::Config)
+        );
         assert!(
             roots
                 .iter()

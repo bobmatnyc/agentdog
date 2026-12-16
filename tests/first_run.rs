@@ -857,6 +857,8 @@ fn first_run_reaches_no_network_or_exec_code() {
         "inventory/mod.rs",
         "inventory/baseline.rs",
         "inventory/catalog.rs",
+        // #17: the config scan is reached through `inventory::run`.
+        "inventory/config.rs",
         "inventory/fsx.rs",
         "inventory/manifest.rs",
         "inventory/roots.rs",

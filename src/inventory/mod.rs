@@ -8,14 +8,16 @@
 //! explicit roots when any is given), scans them with `scan::Scanner`, compares skills to
 //! the baseline in `--state-dir`, matches packages against `catalog::ADVISORIES`, and
 //! renders JSON or text. Each discovered harness with no log adapter is an adapter gap
-//! (`adapters`, #18); any gap makes coverage `degraded`. Exit 0 when at least one root
-//! was scanned, 1 when none was.
+//! (`adapters`, #18); any gap makes coverage `degraded`. Agent and MCP config files under
+//! the config roots get their own baseline section and a hidden-character check
+//! (`config`, #17). Exit 0 when at least one root was scanned, 1 when none was.
 //! Test: `parse_inventory_options`, `budgets_emit_gaps_not_silence`, `tests/inventory.rs`.
 // See #12
 
 mod adapters;
 mod baseline;
 mod catalog;
+mod config;
 mod fsx;
 mod manifest;
 mod roots;
@@ -65,6 +67,8 @@ pub fn parse(args: &[String]) -> Result<Options, ()> {
             "--bin-root" => Some(Kind::Bin),
             "--allow-root" => Some(Kind::Allow),
             "--deny-root" => Some(Kind::Deny),
+            // #17: an enrolled repository; its agent and MCP config files are tracked.
+            "--repo-root" => Some(Kind::Config),
             "--state-dir" => None,
             _ => return Err(()),
         };
@@ -115,6 +119,9 @@ pub struct Report {
     scanner: Scanner,
     allow: Vec<Root>,
     baseline: BaselineState,
+    /// #17: config files found (path, class, hash) and their baseline state.
+    config: config::ConfigScan,
+    config_baseline: BaselineState,
     findings: Vec<Value>,
     /// #18: discovered harnesses with no log adapter; kept apart from scanner gaps.
     adapter_gaps: Vec<adapters::AdapterGap>,
@@ -156,6 +163,7 @@ pub fn run(
             Kind::Bin => "explicit_bin",
             Kind::Allow => "explicit_allow",
             Kind::Deny => "explicit_deny",
+            Kind::Config => "explicit_repo",
         };
         let roots = opts.roots.iter().map(|(k, p)| Root {
             kind: *k,
@@ -172,16 +180,23 @@ pub fn run(
     let (deny, mut all): (Vec<Root>, Vec<Root>) =
         all.into_iter().partition(|r| r.kind == Kind::Deny);
     let dropped = all.split_off(all.len().min(limits.max_roots));
+    // #17: config roots get a policy of their own; they never widen where a skill,
+    // package or launcher link may lead.
+    let (config_roots, all): (Vec<Root>, Vec<Root>) =
+        all.into_iter().partition(|r| r.kind == Kind::Config);
     // Scan roots and allow roots are both allowed link destinations, in canonical form.
     // A deny root is matched both as given and resolved.
     let canonical = |r: &Root| fsx::resolve(&r.path).ok().map(|x| x.canonical);
-    let policy = fsx::Policy::new(
-        all.iter().filter_map(canonical).collect(),
-        deny.iter()
-            .flat_map(|r| [Some(r.path.clone()), canonical(r)])
-            .flatten()
-            .collect(),
+    let denied: Vec<PathBuf> = deny
+        .iter()
+        .flat_map(|r| [Some(r.path.clone()), canonical(r)])
+        .flatten()
+        .collect();
+    let config_policy = fsx::Policy::new(
+        config_roots.iter().filter_map(canonical).collect(),
+        denied.clone(),
     );
+    let policy = fsx::Policy::new(all.iter().filter_map(canonical).collect(), denied);
     let mut scanner = Scanner::new(limits, policy);
     for r in dropped {
         scanner.gaps.push(scan::Gap {
@@ -195,41 +210,83 @@ pub fn run(
     for root in scan_roots {
         scanner.scan_root(root, !explicit);
     }
-    let baseline = match &opts.state_dir {
-        None => BaselineState::NotConfigured,
+    // #17: config files after the skill, npm and bin roots, under the same budgets.
+    let config = config::scan(&mut scanner, config_roots, &config_policy, !explicit);
+    let (baseline, config_baseline) = match &opts.state_dir {
+        None => (BaselineState::NotConfigured, BaselineState::NotConfigured),
         Some(dir) => match baseline::load(dir) {
             baseline::Loaded::FirstRun => {
-                let written = baseline::write(dir, &skill_hashes(&scanner), &rfc3339(collected_at));
+                let skills = skill_hashes(&scanner);
+                let at = rfc3339(collected_at);
+                let written = baseline::write(dir, &skills, &config.hashes(), &at);
                 if let Err(r) = written {
                     scanner.gaps.push(scan::Gap {
                         path: dir.join(baseline::FILE_NAME),
                         reason: r,
                     });
                 }
-                BaselineState::FirstRun(written)
+                let first = || BaselineState::FirstRun(written);
+                (first(), first())
             }
-            baseline::Loaded::Present(s) => BaselineState::Present(s),
+            baseline::Loaded::Present(stored) => {
+                // #17: a baseline from before config tracking gains its config section
+                // once, as a config first run; its skill section is kept as it was.
+                let config_state = match stored.config {
+                    Some(c) => BaselineState::Present(c),
+                    None => {
+                        let now = rfc3339(collected_at);
+                        let at = stored.created_at.as_deref().unwrap_or(&now);
+                        let written = baseline::write(dir, &stored.skills, &config.hashes(), at);
+                        if let Err(r) = written {
+                            scanner.gaps.push(scan::Gap {
+                                path: dir.join(baseline::FILE_NAME),
+                                reason: r,
+                            });
+                        }
+                        BaselineState::FirstRun(written)
+                    }
+                };
+                (BaselineState::Present(stored.skills), config_state)
+            }
             baseline::Loaded::Unreadable(r) => {
                 scanner.gaps.push(scan::Gap {
                     path: dir.join(baseline::FILE_NAME),
                     reason: r,
                 });
-                BaselineState::Unreadable(r)
+                (BaselineState::Unreadable(r), BaselineState::Unreadable(r))
             }
         },
     };
-    let findings = findings(&scanner, &baseline);
+    let mut findings = findings(&scanner, &baseline);
+    // #17: config findings hold a path, kind, class and line; never a hash or a value.
+    findings.extend(config::findings(&config, &config_baseline, &scanner.gaps));
     // #18: a harness agentdog cannot read logs for is a named coverage gap.
     let adapter_gaps = adapters::gaps(&scanner);
     Ok(Report {
         scanner,
         allow,
         baseline,
+        config,
+        config_baseline,
         findings,
         adapter_gaps,
         collected_at,
         limits,
     })
+}
+
+/// The JSON status of a baseline section; `count` names the entry count when loaded.
+fn state_json(state: &BaselineState, count: &str) -> Value {
+    match state {
+        BaselineState::NotConfigured => json!({"status": "not_configured"}),
+        BaselineState::FirstRun(w) => json!({"status": "first_run", "written": w.is_ok()}),
+        BaselineState::Present(s) => {
+            let mut v = json!({"status": "loaded"});
+            v[count] = json!(s.len());
+            v
+        }
+        BaselineState::Unreadable(r) => json!({"status": "unreadable", "reason": r.as_str()}),
+    }
 }
 
 /// Skill canonical path to hash, for skills that have a hash.
@@ -371,12 +428,7 @@ impl Report {
     }
 
     fn baseline_json(&self) -> Value {
-        match &self.baseline {
-            BaselineState::NotConfigured => json!({"status": "not_configured"}),
-            BaselineState::FirstRun(w) => json!({"status": "first_run", "written": w.is_ok()}),
-            BaselineState::Present(s) => json!({"status": "loaded", "skills": s.len()}),
-            BaselineState::Unreadable(r) => json!({"status": "unreadable", "reason": r.as_str()}),
-        }
+        state_json(&self.baseline, "skills")
     }
 
     fn item_json(&self, item: &Item) -> Value {
@@ -449,6 +501,9 @@ impl Report {
             "gaps": s.gaps.iter().map(|g| json!({"path": g.path.to_string_lossy(),
                 "reason": g.reason.as_str()})).collect::<Vec<_>>(),
         });
+        // #17: tracked config files (path and class) and the config baseline status.
+        let config_baseline = state_json(&self.config_baseline, "files");
+        v["config"] = self.config.json(config_baseline);
         // #18: adapter gaps and the planned adapter order, beside `gaps`.
         v["adapter_gaps"] = adapters::json(&self.adapter_gaps);
         v["adapter_priority"] = json!(adapters::priority_names());
@@ -473,6 +528,14 @@ impl Report {
             "baseline: {}",
             self.baseline_json()["status"].as_str().unwrap_or("?")
         );
+        // #17: config files tracked, and whether this run recorded their baseline.
+        let config_baseline = state_json(&self.config_baseline, "files");
+        let _ = writeln!(
+            out,
+            "config files: {}  config baseline: {}",
+            self.config.files.len(),
+            config_baseline["status"].as_str().unwrap_or("?")
+        );
         let _ = writeln!(
             out,
             "items: {}  findings: {}  gaps: {}  links: {} ({} resolved)",
@@ -496,12 +559,15 @@ impl Report {
             );
         }
         for f in &self.findings {
+            // #17: a hidden-character finding names its first line, never the text.
+            let line = f["line"].as_u64().map(|n| format!(":{n}"));
             let _ = writeln!(
                 out,
-                "FINDING {} {} {}",
+                "FINDING {} {} {}{}",
                 f["rule"].as_str().unwrap_or("?"),
                 p(f["name"].as_str().unwrap_or("?")),
-                p(f["path"].as_str().unwrap_or("?"))
+                p(f["path"].as_str().unwrap_or("?")),
+                line.unwrap_or_default()
             );
         }
         for g in &s.gaps {

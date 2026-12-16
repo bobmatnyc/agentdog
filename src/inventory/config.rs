@@ -1,0 +1,496 @@
+//! Agent and MCP config files: a path-and-hash baseline section, and a hidden-character
+//! check on rules files.
+//!
+//! Why: issue #17, gap 1 of `docs/research/agentic-attacks.md` (rows 3, 4, 9, 10, 11).
+//! Harness settings, hook definitions, MCP config and approval-policy keys decide what
+//! an agent runs without asking, and a changed entry takes effect with no new prompt.
+//! Rules files steer the agent and can hide instructions in invisible code points.
+//! Config values can be secrets, so nothing from a file's content leaves this module
+//! except a hash (into the baseline only) and the line numbers of hidden characters.
+//! What: `scan` opens the fixed paths of `CONFIG_FILES` under each config root (an
+//! enrolled repository, or the home directory) through the scanner's bounded reader,
+//! under a policy that allows only the config roots. No file or directory on the way is
+//! followed as a link. Each file is hashed; a rules file is also checked for zero-width,
+//! tag and bidirectional-control characters. `findings` compares the hashes with the
+//! baseline's config section (added, changed, removed) and reports hidden characters
+//! on every run.
+//! Test: `hidden_lines_name_lines_and_classes`, `class_for_maps_table_paths`, and the
+//! `config_*` fixtures in `tests/inventory.rs`.
+// See #17
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::BaselineState;
+use super::baseline;
+use super::fsx::{self, EntryType, Policy, Reason};
+use super::roots::Root;
+use super::scan::{Gap, RootStatus, Scanner};
+
+/// What a config file configures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Harness settings, including approval-policy and sandbox keys.
+    Settings,
+    /// Hook definitions and hook scripts.
+    Hooks,
+    /// MCP server definitions.
+    Mcp,
+    /// Instruction files the agent reads as trusted context.
+    Rules,
+}
+
+impl Class {
+    /// The schema string for this class.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Settings => "settings",
+            Class::Hooks => "hooks",
+            Class::Mcp => "mcp",
+            Class::Rules => "rules",
+        }
+    }
+}
+
+/// One row of the config table: a file, or a directory whose files are all read.
+struct Entry {
+    rel: &'static str,
+    class: Class,
+    dir: bool,
+}
+
+const fn file(rel: &'static str, class: Class) -> Entry {
+    Entry {
+        rel,
+        class,
+        dir: false,
+    }
+}
+
+const fn dir(rel: &'static str, class: Class) -> Entry {
+    Entry {
+        rel,
+        class,
+        dir: true,
+    }
+}
+
+use Class::{Hooks, Mcp, Rules, Settings};
+
+/// Every path read under a config root. The same table serves a repository and the home
+/// directory; a path that does not exist is absent, not a gap.
+const CONFIG_FILES: &[Entry] = &[
+    // Harness settings. Approval-policy keys live here: Claude Code `permissions`,
+    // VS Code `chat.tools.autoApprove`, Codex `approval_policy` and `sandbox_mode`.
+    file(".claude/settings.json", Settings),
+    file(".claude/settings.local.json", Settings),
+    file(".gemini/settings.json", Settings),
+    file(".codex/config.toml", Settings),
+    file(".vscode/settings.json", Settings),
+    file(".config/opencode/opencode.json", Settings),
+    file(
+        "Library/Application Support/Code/User/settings.json",
+        Settings,
+    ),
+    file(".config/Code/User/settings.json", Settings),
+    // Hook definitions (Claude Code hooks also sit in its settings files).
+    file(".cursor/hooks.json", Hooks),
+    dir(".claude/hooks", Hooks),
+    // MCP server definitions.
+    file(".mcp.json", Mcp),
+    file(".cursor/mcp.json", Mcp),
+    file(".vscode/mcp.json", Mcp),
+    file(".codeium/windsurf/mcp_config.json", Mcp),
+    file("Library/Application Support/Code/User/mcp.json", Mcp),
+    file(".config/Code/User/mcp.json", Mcp),
+    file(
+        "Library/Application Support/Claude/claude_desktop_config.json",
+        Mcp,
+    ),
+    // Rules files.
+    file("CLAUDE.md", Rules),
+    file("CLAUDE.local.md", Rules),
+    file(".claude/CLAUDE.md", Rules),
+    file("AGENTS.md", Rules),
+    file(".codex/AGENTS.md", Rules),
+    file("GEMINI.md", Rules),
+    file(".gemini/GEMINI.md", Rules),
+    file(".cursorrules", Rules),
+    file(".windsurfrules", Rules),
+    file(".github/copilot-instructions.md", Rules),
+    dir(".cursor/rules", Rules),
+    dir(".github/instructions", Rules),
+];
+
+/// Lines with a hidden character listed per rules file; `line_count` counts them all.
+const MAX_HIDDEN_LINES: usize = 32;
+
+/// A rules file with hidden characters: line numbers and character classes, never text.
+pub struct Hidden {
+    pub path: PathBuf,
+    pub lines: Vec<usize>,
+    pub line_count: usize,
+    pub classes: BTreeSet<&'static str>,
+}
+
+/// The config scan: paths, classes and hashes only.
+#[derive(Default)]
+pub struct ConfigScan {
+    /// Canonical path to class and `sha256:<hex>`.
+    pub files: BTreeMap<PathBuf, (Class, String)>,
+    pub hidden: Vec<Hidden>,
+    /// Canonical config roots scanned.
+    roots: Vec<PathBuf>,
+    /// Table paths, files or directories, found missing.
+    absent: BTreeSet<PathBuf>,
+    /// Table directories listed in full.
+    complete: BTreeSet<PathBuf>,
+}
+
+/// Scans each config root; every root gets a status, every skipped path a gap.
+pub fn scan(
+    scanner: &mut Scanner,
+    roots: Vec<Root>,
+    policy: &Policy,
+    missing_ok: bool,
+) -> ConfigScan {
+    let mut out = ConfigScan::default();
+    let mut refused = BTreeSet::new();
+    for root in roots {
+        let outcome = scan_root(scanner, &root, policy, missing_ok, &mut out, &mut refused);
+        if let Err(r) = outcome {
+            scanner.gap(root.path.clone(), r);
+        }
+        scanner.roots.push(RootStatus { root, outcome });
+    }
+    out
+}
+
+fn scan_root(
+    scanner: &mut Scanner,
+    root: &Root,
+    policy: &Policy,
+    missing_ok: bool,
+    out: &mut ConfigScan,
+    refused: &mut BTreeSet<PathBuf>,
+) -> Result<bool, Reason> {
+    if scanner.out_of_time() {
+        return Err(Reason::TimeBudget);
+    }
+    let canonical = match fsx::resolve(&root.path) {
+        // A root inside a credential location is never read.
+        Ok(r) if policy.sensitive(&r.canonical) => return Err(Reason::SensitivePath),
+        Ok(r) => r.canonical,
+        Err(Reason::Dangling) if missing_ok => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // The root must be a directory. It is not listed; only table paths are opened.
+    fsx::open_canonical(&canonical, true)?;
+    if out.roots.contains(&canonical) {
+        return Ok(true);
+    }
+    out.roots.push(canonical.clone());
+    for entry in CONFIG_FILES {
+        let path = canonical.join(entry.rel);
+        if scanner.out_of_time() {
+            scanner.gap(path, Reason::TimeBudget);
+            continue;
+        }
+        let rel = Path::new(entry.rel);
+        let dirs = if entry.dir {
+            rel
+        } else {
+            rel.parent().unwrap_or(Path::new(""))
+        };
+        match plain_dirs(&canonical, dirs, policy) {
+            Ok(None) => {}
+            Ok(Some(missing)) => {
+                out.absent.insert(missing);
+                continue;
+            }
+            Err((p, r)) => {
+                // `.claude` and its siblings are on several rows; one gap each.
+                if refused.insert(p.clone()) {
+                    scanner.gap(p, r);
+                }
+                continue;
+            }
+        }
+        if entry.dir {
+            list(scanner, &path, entry.class, policy, out);
+        } else {
+            read(scanner, &path, entry.class, policy, out);
+        }
+    }
+    Ok(true)
+}
+
+/// Walks `rel` under `root` with `lstat`: `Ok(None)` when every component is a plain
+/// directory, `Ok(Some(p))` for the first missing one, `Err` for a link
+/// (`sensitive_path` when it resolves into a denied location, else `linked_manifest`)
+/// or a component that is not a directory.
+fn plain_dirs(
+    root: &Path,
+    rel: &Path,
+    policy: &Policy,
+) -> Result<Option<PathBuf>, (PathBuf, Reason)> {
+    let mut p = root.to_path_buf();
+    for c in rel.components() {
+        p.push(c);
+        let reason = match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => match fsx::resolve(&p) {
+                Ok(r) if policy.sensitive(&r.canonical) => Reason::SensitivePath,
+                _ => Reason::LinkedManifest,
+            },
+            Ok(m) if m.is_dir() => continue,
+            Ok(_) => Reason::NotDirectory,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(p)),
+            Err(e) => Reason::from_io(&e),
+        };
+        return Err((p, reason));
+    }
+    Ok(None)
+}
+
+/// Reads every non-dot file of a table directory, up to the per-directory caps.
+fn list(scanner: &mut Scanner, dir: &Path, class: Class, policy: &Policy, out: &mut ConfigScan) {
+    let limits = scanner.limits();
+    let listed = policy
+        .check(dir)
+        .and_then(|()| fsx::open_canonical(dir, true))
+        .and_then(|f| fsx::list_dir(&f, limits.max_dir_raw));
+    let (entries, truncated) = match listed {
+        Ok(l) => l,
+        Err(r) => return scanner.gap(dir.to_path_buf(), r),
+    };
+    if truncated {
+        scanner.gap(dir.to_path_buf(), Reason::DirEntryCap);
+    } else {
+        out.complete.insert(dir.to_path_buf());
+    }
+    let mut taken = 0;
+    for (name, ty) in entries {
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = dir.join(&name);
+        match ty {
+            Ok(EntryType::Dir) => continue,
+            Ok(_) => {}
+            Err(r) => {
+                scanner.gap(path, r);
+                continue;
+            }
+        }
+        if taken == limits.max_dir_candidates {
+            scanner.gap(path, Reason::DirEntryCap);
+            continue;
+        }
+        taken += 1;
+        if scanner.out_of_time() {
+            scanner.gap(path, Reason::TimeBudget);
+            continue;
+        }
+        read(scanner, &path, class, policy, out);
+    }
+}
+
+/// Hashes one config file; a rules file is also checked for hidden characters. The body
+/// is dropped before return.
+fn read(scanner: &mut Scanner, path: &Path, class: Class, policy: &Policy, out: &mut ConfigScan) {
+    if out.files.contains_key(path) {
+        return;
+    }
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let keep = match class {
+        Class::Rules => scanner.limits().max_manifest_bytes,
+        _ => 0,
+    };
+    let (hash, body) = match scanner.read_config(dir, &name, policy, keep) {
+        Ok((Some(h), body)) => (h, body),
+        // The read recorded its own gap.
+        Ok((None, _)) => return,
+        Err(Reason::Dangling) => {
+            out.absent.insert(path.to_path_buf());
+            return;
+        }
+        Err(r) => return scanner.gap(path.to_path_buf(), r),
+    };
+    if class == Class::Rules {
+        match body {
+            Some(b) => out.hidden.extend(hidden(path, &b)),
+            // Hashed, but larger than the rules-check cap.
+            None => scanner.gap(path.to_path_buf(), Reason::OverSizeCap),
+        }
+    }
+    out.files.insert(path.to_path_buf(), (class, hash));
+}
+
+/// The class of a hidden character: zero-width, Unicode tag, or bidirectional control.
+fn hidden_class(c: char) -> Option<&'static str> {
+    match c {
+        '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => Some("zero_width"),
+        '\u{e0000}'..='\u{e007f}' => Some("tag"),
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => Some("bidi_control"),
+        _ => None,
+    }
+}
+
+/// The 1-based lines of `body` holding a hidden character, or `None` when there is none.
+fn hidden(path: &Path, body: &[u8]) -> Option<Hidden> {
+    let text = String::from_utf8_lossy(body);
+    let mut h = Hidden {
+        path: path.to_path_buf(),
+        lines: Vec::new(),
+        line_count: 0,
+        classes: BTreeSet::new(),
+    };
+    for (i, line) in text.split('\n').enumerate() {
+        let mut found = false;
+        for class in line.chars().filter_map(hidden_class) {
+            found = true;
+            h.classes.insert(class);
+        }
+        if !found {
+            continue;
+        }
+        h.line_count += 1;
+        if h.lines.len() < MAX_HIDDEN_LINES {
+            h.lines.push(i + 1);
+        }
+    }
+    (h.line_count > 0).then_some(h)
+}
+
+/// The class of a root-relative path in the table, if it is one.
+fn class_for(rel: &Path) -> Option<Class> {
+    CONFIG_FILES
+        .iter()
+        .find(|e| {
+            if e.dir {
+                rel.parent() == Some(Path::new(e.rel))
+            } else {
+                rel == Path::new(e.rel)
+            }
+        })
+        .map(|e| e.class)
+}
+
+impl ConfigScan {
+    /// Path to hash, for the baseline's config section.
+    pub fn hashes(&self) -> baseline::Config {
+        self.files
+            .iter()
+            .map(|(p, (_, h))| (p.to_string_lossy().into_owned(), h.clone()))
+            .collect()
+    }
+
+    /// The `config` section of the JSON report: the baseline status and each tracked
+    /// file's path and class. No hash, no content.
+    pub fn json(&self, baseline: Value) -> Value {
+        let files: Vec<Value> = self
+            .files
+            .iter()
+            .map(|(p, (c, _))| json!({"path": p.to_string_lossy(), "class": c.as_str()}))
+            .collect();
+        json!({"baseline": baseline, "files": files})
+    }
+
+    /// The table class of a path under a scanned root.
+    fn class_of(&self, path: &Path) -> Option<Class> {
+        self.roots
+            .iter()
+            .filter_map(|r| path.strip_prefix(r).ok())
+            .find_map(class_for)
+    }
+}
+
+/// One added, changed or removed finding: rule, kind, class and path. Never a hash or a
+/// value.
+fn change(kind: &str, class: Option<Class>, path: &str) -> Value {
+    json!({
+        "rule": format!("config.{kind}"), "severity": "medium", "kind": kind,
+        "name": class.map_or("config", Class::as_str), "class": class.map(Class::as_str),
+        "path": path,
+    })
+}
+
+/// Added, changed and removed findings against a loaded config baseline, then a
+/// hidden-character finding per rules file on every run. A path that is a gap this run
+/// is never reported removed.
+pub(super) fn findings(scan: &ConfigScan, baseline: &BaselineState, gaps: &[Gap]) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let BaselineState::Present(recorded) = baseline {
+        for (path, (class, hash)) in &scan.files {
+            let key = path.to_string_lossy();
+            let kind = match recorded.get(&*key) {
+                None => "added",
+                Some(h) if h != hash => "changed",
+                Some(_) => continue,
+            };
+            out.push(change(kind, Some(*class), &key));
+        }
+        for key in recorded.keys() {
+            let path = Path::new(key);
+            if scan.files.contains_key(path) || gaps.iter().any(|g| g.path.as_path() == path) {
+                continue;
+            }
+            let gone = scan.absent.iter().any(|a| path.starts_with(a))
+                || path.parent().is_some_and(|d| scan.complete.contains(d));
+            if gone {
+                out.push(change("removed", scan.class_of(path), key));
+            }
+        }
+    }
+    for h in &scan.hidden {
+        out.push(json!({
+            "rule": "config.hidden_character", "severity": "high", "kind": "hidden_character",
+            "name": Class::Rules.as_str(), "class": Class::Rules.as_str(),
+            "path": h.path.to_string_lossy(), "line": h.lines.first(), "lines": h.lines,
+            "line_count": h.line_count, "characters": h.classes,
+        }));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_lines_name_lines_and_classes() {
+        let body = "ok\nzero\u{200b}width\nplain\nbidi\u{202e}x\u{2066}\ntag\u{e0041}\n\u{feff}";
+        let h = hidden(Path::new("/r/.cursorrules"), body.as_bytes()).unwrap();
+        assert_eq!(h.lines, vec![2, 4, 5, 6]);
+        assert_eq!(h.line_count, 4);
+        let classes: Vec<_> = h.classes.into_iter().collect();
+        assert_eq!(classes, vec!["bidi_control", "tag", "zero_width"]);
+        // Neighbours of each range are not flagged: U+200E (LRM), U+2065, U+E0080.
+        let clean = "a\u{200e}b\u{2065}c\u{e0080}d\u{202f}";
+        assert!(hidden(Path::new("/r/x"), clean.as_bytes()).is_none());
+        let many = "\u{200b}\n".repeat(MAX_HIDDEN_LINES + 3);
+        let h = hidden(Path::new("/r/x"), many.as_bytes()).unwrap();
+        assert_eq!(
+            (h.lines.len(), h.line_count),
+            (MAX_HIDDEN_LINES, MAX_HIDDEN_LINES + 3)
+        );
+    }
+
+    #[test]
+    fn class_for_maps_table_paths() {
+        let cases = [
+            (".mcp.json", Some(Class::Mcp)),
+            (".cursor/rules/a.mdc", Some(Class::Rules)),
+            (".claude/hooks/pre.sh", Some(Class::Hooks)),
+            (".claude/settings.json", Some(Class::Settings)),
+            ("src/main.rs", None),
+            (".cursor/rules/sub/a.mdc", None),
+        ];
+        for (rel, want) in cases {
+            assert_eq!(class_for(Path::new(rel)), want, "{rel}");
+        }
+    }
+}

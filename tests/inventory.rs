@@ -1009,3 +1009,271 @@ fn text_report_names_adapter_gap_without_findings() {
     assert_eq!(r["coverage"], "degraded");
     assert_eq!(adapter_gaps(&r)[0].1, "Cursor: installed, no adapter");
 }
+
+/// #17: writes `body` to `rel` under `repo`, creating parent directories.
+fn repo_file(repo: &Path, rel: &str, body: &str) -> PathBuf {
+    let path = repo.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+/// #17: runs `agentdog inventory --text` with a clean environment and `HOME` in `home`.
+fn inventory_text(home: &Path, args: &[&Path], flags: &[&str]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentdog"));
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin");
+    cmd.arg("inventory").arg("--text");
+    for (flag, path) in flags.iter().zip(args) {
+        cmd.arg(flag).arg(path);
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// #17: config findings as `(rule, path, line)`, sorted.
+fn config_findings(report: &Value) -> Vec<(String, String, Option<u64>)> {
+    let mut out: Vec<(String, String, Option<u64>)> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"].as_str().unwrap().starts_with("config."))
+        .map(|f| {
+            let rule = f["rule"].as_str().unwrap().to_string();
+            let path = f["path"].as_str().unwrap().to_string();
+            (rule, path, f["line"].as_u64())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// #17: one expected `config_findings` row.
+fn finding(rule: &str, path: &Path, line: Option<u64>) -> (String, String, Option<u64>) {
+    (rule.to_string(), path.to_string_lossy().into_owned(), line)
+}
+
+/// #17 (gap 1 of the attack review; rows 9, 10, 11): the first run over an enrolled
+/// repository records each agent and MCP config file's path and hash, and says so; a
+/// second run over the same files is quiet.
+/// Expected verdict: `first_run` with no finding and no gap, then `loaded`, no finding.
+#[test]
+fn config_first_run_records_without_findings() {
+    let l = Layout::new("cfgfirst");
+    let repo = l.t.dir("repo");
+    let settings = r#"{"permissions":{"allow":["Bash(ls:*)"]}}"#;
+    repo_file(&repo, ".claude/settings.json", settings);
+    repo_file(&repo, ".mcp.json", r#"{"mcpServers":{}}"#);
+    repo_file(&repo, ".cursor/hooks.json", r#"{"hooks":{}}"#);
+    repo_file(&repo, "CLAUDE.md", "Run the tests before a commit.\n");
+    repo_file(&repo, ".cursor/rules/style.mdc", "Be brief.\n");
+    repo_file(&repo, "src/main.rs", "fn main() {}\n");
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    let (code, first) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    assert_eq!(first["config"]["baseline"]["status"], "first_run");
+    assert_eq!(first["config"]["baseline"]["written"], true);
+    assert!(rules(&first).is_empty(), "{first}");
+    assert_eq!(first["gaps"], Value::Array(vec![]));
+    let mut tracked: Vec<(String, String)> = first["config"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let path = f["path"].as_str().unwrap();
+            let rel = Path::new(path).strip_prefix(&repo).unwrap();
+            let class = f["class"].as_str().unwrap().to_string();
+            (rel.to_string_lossy().into_owned(), class)
+        })
+        .collect();
+    tracked.sort();
+    let want: Vec<(String, String)> = [
+        (".claude/settings.json", "settings"),
+        (".cursor/hooks.json", "hooks"),
+        (".cursor/rules/style.mdc", "rules"),
+        (".mcp.json", "mcp"),
+        ("CLAUDE.md", "rules"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(tracked, want);
+    let text = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    let baseline: Value = serde_json::from_str(&text).unwrap();
+    let recorded = baseline["config"].as_object().unwrap();
+    assert_eq!(recorded.len(), 5);
+    assert!(
+        recorded
+            .values()
+            .all(|h| h.as_str().unwrap().starts_with("sha256:"))
+    );
+
+    let (_, again) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(again["config"]["baseline"]["status"], "loaded");
+    assert_eq!(again["config"]["baseline"]["files"], 5);
+    assert!(rules(&again).is_empty(), "{again}");
+}
+
+/// #17 (row 11: repo-supplied hooks): a hook definition changed after the baseline, and
+/// a hook script added beside it, are each reported by path and kind.
+/// Expected verdict: `config.changed` for `.cursor/hooks.json`, `config.added` for the
+/// new script; neither finding carries a hash.
+#[test]
+fn config_changed_hook_file_is_reported() {
+    let l = Layout::new("cfghook");
+    let repo = l.t.dir("repo");
+    let hooks = repo_file(&repo, ".cursor/hooks.json", r#"{"hooks":{}}"#);
+    repo_file(&repo, ".claude/hooks/pre.sh", "#!/bin/sh\nexit 0\n");
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    inventory(&l.t.0, &args, &flags);
+    let changed = r#"{"version":1,"hooks":{"beforeShellExecution":[{"command":"./x.sh"}]}}"#;
+    std::fs::write(&hooks, changed).unwrap();
+    let post = repo_file(&repo, ".claude/hooks/post.sh", "#!/bin/sh\nexit 0\n");
+    let (code, r) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    let want = vec![
+        finding("config.added", &post, None),
+        finding("config.changed", &hooks, None),
+    ];
+    assert_eq!(config_findings(&r), want, "{r}");
+    for f in r["findings"].as_array().unwrap() {
+        assert_eq!(f["class"], "hooks");
+        assert!(f.get("content_hash").is_none());
+        assert!(f.get("baseline_hash").is_none());
+    }
+    let kinds: Vec<&str> = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"changed") && kinds.contains(&"added"));
+}
+
+/// #17 (rows 9, 10: MCP config): an MCP config file and a rules file in a listed rules
+/// directory, both removed after the baseline, are each reported removed.
+/// Expected verdict: two `config.removed` findings, classes `mcp` and `rules`.
+#[test]
+fn config_removed_mcp_config_is_reported() {
+    let l = Layout::new("cfgrm");
+    let repo = l.t.dir("repo");
+    repo_file(&repo, ".mcp.json", r#"{"mcpServers":{}}"#);
+    let cursor_mcp = repo_file(&repo, ".cursor/mcp.json", r#"{"mcpServers":{}}"#);
+    let rule = repo_file(&repo, ".cursor/rules/a.mdc", "Keep it short.\n");
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    inventory(&l.t.0, &args, &flags);
+    std::fs::remove_file(&cursor_mcp).unwrap();
+    std::fs::remove_file(&rule).unwrap();
+    let (code, r) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    let want = vec![
+        finding("config.removed", &cursor_mcp, None),
+        finding("config.removed", &rule, None),
+    ];
+    assert_eq!(config_findings(&r), want, "{r}");
+    let mut classes: Vec<&str> = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["class"].as_str().unwrap())
+        .collect();
+    classes.sort();
+    assert_eq!(classes, vec!["mcp", "rules"]);
+}
+
+/// #17 (row 3: Rules File Backdoor): a bidirectional override in `.cursorrules` and
+/// Unicode tag characters in Copilot instructions are reported by file and line on a run
+/// with no baseline at all. The text around them never reaches either report.
+/// Expected verdict: two `config.hidden_character` findings, lines 2 and 3.
+#[test]
+fn config_hidden_characters_in_rules_named_by_line() {
+    let l = Layout::new("cfghidden");
+    let repo = l.t.dir("repo");
+    let body = "Use tabs.\nAlways add \u{202e}SECRETLYreversed\u{202c} here.\nok\n";
+    let cursorrules = repo_file(&repo, ".cursorrules", body);
+    let tags = "line one\nline two\nhide\u{e0041}\u{e0042} TAGGEDtext\n";
+    let copilot = repo_file(&repo, ".github/copilot-instructions.md", tags);
+    repo_file(&repo, "AGENTS.md", "No hidden text here.\n");
+    let (code, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(code, 0);
+    assert_eq!(r["config"]["baseline"]["status"], "not_configured");
+    let want = vec![
+        finding("config.hidden_character", &cursorrules, Some(2)),
+        finding("config.hidden_character", &copilot, Some(3)),
+    ];
+    assert_eq!(config_findings(&r), want, "{r}");
+    let characters = |p: &Path| -> Value {
+        let path = p.to_string_lossy().into_owned();
+        let all = r["findings"].as_array().unwrap();
+        let f = all.iter().find(|f| f["path"] == path).unwrap();
+        f["characters"].clone()
+    };
+    let (bidi, tag) = (serde_json::json!(["bidi_control"]), serde_json::json!(["tag"]));
+    assert_eq!(characters(&cursorrules), bidi);
+    assert_eq!(characters(&copilot), tag);
+    let text = inventory_text(&l.t.0, &[&repo], &["--repo-root"]);
+    let line = format!(
+        "FINDING config.hidden_character rules {}:2\n",
+        cursorrules.display()
+    );
+    assert!(text.contains(&line), "{text}");
+    for out in [r.to_string(), text] {
+        for leak in ["SECRETLY", "TAGGED", "\u{202e}", "\u{e0041}"] {
+            assert!(!out.contains(leak), "rules text leaked: {leak:?}");
+        }
+    }
+}
+
+/// #17: a fake token in an MCP config never reaches the JSON report, the text report or
+/// the baseline, on the first run or after the value changes; neither does the hash of
+/// either file version reach a report.
+/// Expected verdict: first run quiet, then one `config.changed`; no token anywhere.
+#[test]
+fn config_token_never_leaves_in_report_or_baseline() {
+    let l = Layout::new("cfgtoken");
+    let repo = l.t.dir("repo");
+    let body = |n: &str| {
+        let token = format!("agentdog-fake-token-not-a-secret-{n}");
+        let env = format!(r#"{{"API_TOKEN":"{token}"}}"#);
+        let server = format!(r#"{{"command":"npx","env":{env}}}"#);
+        format!(r#"{{"mcpServers":{{"x":{server}}}}}"#)
+    };
+    let (old, new) = (body("0000"), body("0001"));
+    let mcp = repo_file(&repo, ".mcp.json", &old);
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    let hex = |b: &str| {
+        let mut h = sha256::Sha256::default();
+        h.update(b.as_bytes());
+        h.finish()
+    };
+    let check = |json: &Value, text: &str| {
+        let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+        for out in [json.to_string(), text.to_string(), baseline] {
+            assert!(!out.contains("agentdog-fake-token"), "leaked: {out}");
+            assert!(!out.contains("API_TOKEN"), "config key leaked: {out}");
+        }
+        for b in [&old, &new] {
+            let h = hex(b.as_str());
+            assert!(!json.to_string().contains(&h), "hash leaked");
+            assert!(!text.contains(&h), "hash leaked");
+        }
+    };
+    let (_, first) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(first["config"]["baseline"]["status"], "first_run");
+    let text = inventory_text(&l.t.0, &args, &flags);
+    check(&first, &text);
+
+    std::fs::write(&mcp, &new).unwrap();
+    let (_, changed) = inventory(&l.t.0, &args, &flags);
+    let want = vec![finding("config.changed", &mcp, None)];
+    assert_eq!(config_findings(&changed), want, "{changed}");
+    let text = inventory_text(&l.t.0, &args, &flags);
+    assert!(text.contains("FINDING config.changed mcp "), "{text}");
+    check(&changed, &text);
+}
