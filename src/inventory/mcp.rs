@@ -482,7 +482,15 @@ mod tests {
     #[test]
     fn package_specs_classify_pins() {
         use Ecosystem::{Npm, Python};
-        let cases: &[(Ecosystem, &str, Option<&str>, Option<&str>, Pin)] = &[
+        // One row: ecosystem, spec, expected name, expected version, expected pin.
+        type Case = (
+            Ecosystem,
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+            Pin,
+        );
+        let cases: &[Case] = &[
             (Npm, "pkg@1.2.3", Some("pkg"), Some("1.2.3"), Pin::Exact),
             (Npm, "@s/pkg@1.2.3-rc.1", Some("@s/pkg"), Some("1.2.3-rc.1"), Pin::Exact),
             (Npm, "@s/pkg", Some("@s/pkg"), None, Pin::None),
