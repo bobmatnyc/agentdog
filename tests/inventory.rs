@@ -898,3 +898,665 @@ fn unset_or_relative_home_refuses_to_run() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("HOME"));
     }
 }
+
+/// #18: the adapter gaps of a report, as `(harness, text, found paths)`.
+fn adapter_gaps(report: &Value) -> Vec<(String, String, Vec<String>)> {
+    report["adapter_gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            let found = g["found"].as_array().unwrap();
+            (
+                g["harness"].as_str().unwrap().to_string(),
+                g["text"].as_str().unwrap().to_string(),
+                found
+                    .iter()
+                    .map(|p| p.as_str().unwrap().to_string())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// #18 (gap 2 of the attack review): a Cursor launcher and a Gemini CLI package are
+/// installed and agentdog has no log adapter for either. Each is a named adapter gap with
+/// the path that found it; the scanner `gaps` stay empty; coverage is `degraded`; the
+/// adapter priority order is in the report.
+/// Expected verdict: two adapter gaps, coverage degraded, no finding.
+#[test]
+fn discovered_harness_without_adapter_degrades_coverage() {
+    let l = Layout::new("adapter");
+    let cursor = l.bin.join("cursor-agent");
+    std::fs::write(&cursor, "#!/bin/sh\nexit 0\n").unwrap();
+    make_executable(&cursor);
+    l.package("@google/gemini-cli", "9.9.9");
+    let (code, r) = l.scan();
+    assert_eq!(code, 0);
+    assert!(rules(&r).is_empty(), "{r}");
+    assert_eq!(r["gaps"], Value::Array(vec![]));
+    let gemini = l.npm.join("@google/gemini-cli");
+    let want = vec![
+        (
+            "cursor".to_string(),
+            "Cursor: installed, no adapter".to_string(),
+            vec![cursor.to_string_lossy().into_owned()],
+        ),
+        (
+            "gemini_cli".to_string(),
+            "Gemini CLI: installed, no adapter".to_string(),
+            vec![gemini.to_string_lossy().into_owned()],
+        ),
+    ];
+    assert_eq!(adapter_gaps(&r), want);
+    assert_eq!(r["adapter_gaps"][0]["reason"], "no_adapter");
+    assert_eq!(r["coverage"], "degraded");
+    assert_eq!(
+        r["adapter_priority"],
+        serde_json::json!(["Cursor", "Copilot", "Gemini CLI"])
+    );
+}
+
+/// #18: a skill and a package that ship no agent CLI give no adapter gap, and coverage
+/// stays `ok`.
+/// Expected verdict: no adapter gap, coverage ok.
+#[test]
+fn no_harness_gives_no_adapter_gap() {
+    let l = Layout::new("noadapter");
+    l.skill("one", "---\nname: one\n---\n");
+    l.package("mcp-remote", "0.1.15");
+    let (code, r) = l.scan();
+    assert_eq!(code, 0);
+    assert!(adapter_gaps(&r).is_empty(), "{r}");
+    assert_eq!(r["gaps"], Value::Array(vec![]));
+    assert_eq!(r["coverage"], "ok");
+}
+
+/// #18: with a discovered harness and no finding, the text report reads `degraded` and
+/// names the adapter gap and the priority order, so "no findings" never stands alone; the
+/// JSON report carries the same gap.
+/// Expected verdict: text names `Cursor: installed, no adapter`; JSON has the gap.
+#[test]
+fn text_report_names_adapter_gap_without_findings() {
+    let l = Layout::new("adaptertext");
+    let cursor = l.bin.join("cursor-agent");
+    std::fs::write(&cursor, "#!/bin/sh\nexit 0\n").unwrap();
+    make_executable(&cursor);
+    let out = Command::new(env!("CARGO_BIN_EXE_agentdog"))
+        .arg("inventory")
+        .arg("--text")
+        .arg("--bin-root")
+        .arg(&l.bin)
+        .env_clear()
+        .env("HOME", &l.t.0)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text.contains("coverage: degraded\n"), "{text}");
+    assert!(text.contains("findings: 0"), "{text}");
+    let line = format!(
+        "GAP no_adapter Cursor: installed, no adapter ({})\n",
+        cursor.display()
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(
+        text.contains("adapter priority: Cursor, Copilot, Gemini CLI\n"),
+        "{text}"
+    );
+    assert!(!text.contains("no findings"), "{text}");
+    let (_, r) = inventory(&l.t.0, &[&l.bin], &["--bin-root"]);
+    assert_eq!(r["coverage"], "degraded");
+    assert_eq!(adapter_gaps(&r)[0].1, "Cursor: installed, no adapter");
+}
+
+/// #17: writes `body` to `rel` under `repo`, creating parent directories.
+fn repo_file(repo: &Path, rel: &str, body: &str) -> PathBuf {
+    let path = repo.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+/// #17: runs `agentdog inventory --text` with a clean environment and `HOME` in `home`.
+fn inventory_text(home: &Path, args: &[&Path], flags: &[&str]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentdog"));
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin");
+    cmd.arg("inventory").arg("--text");
+    for (flag, path) in flags.iter().zip(args) {
+        cmd.arg(flag).arg(path);
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// #17: config findings as `(rule, path, line)`, sorted.
+fn config_findings(report: &Value) -> Vec<(String, String, Option<u64>)> {
+    let mut out: Vec<(String, String, Option<u64>)> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"].as_str().unwrap().starts_with("config."))
+        .map(|f| {
+            let rule = f["rule"].as_str().unwrap().to_string();
+            let path = f["path"].as_str().unwrap().to_string();
+            (rule, path, f["line"].as_u64())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// #17: one expected `config_findings` row.
+fn finding(rule: &str, path: &Path, line: Option<u64>) -> (String, String, Option<u64>) {
+    (rule.to_string(), path.to_string_lossy().into_owned(), line)
+}
+
+/// #17 (gap 1 of the attack review; rows 9, 10, 11): the first run over an enrolled
+/// repository records each agent and MCP config file's path and hash, and says so; a
+/// second run over the same files is quiet.
+/// Expected verdict: `first_run` with no finding and no gap, then `loaded`, no finding.
+#[test]
+fn config_first_run_records_without_findings() {
+    let l = Layout::new("cfgfirst");
+    let repo = l.t.dir("repo");
+    let settings = r#"{"permissions":{"allow":["Bash(ls:*)"]}}"#;
+    repo_file(&repo, ".claude/settings.json", settings);
+    repo_file(&repo, ".mcp.json", r#"{"mcpServers":{}}"#);
+    repo_file(&repo, ".cursor/hooks.json", r#"{"hooks":{}}"#);
+    repo_file(&repo, "CLAUDE.md", "Run the tests before a commit.\n");
+    repo_file(&repo, ".cursor/rules/style.mdc", "Be brief.\n");
+    repo_file(&repo, "src/main.rs", "fn main() {}\n");
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    let (code, first) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    assert_eq!(first["config"]["baseline"]["status"], "first_run");
+    assert_eq!(first["config"]["baseline"]["written"], true);
+    assert!(rules(&first).is_empty(), "{first}");
+    assert_eq!(first["gaps"], Value::Array(vec![]));
+    let mut tracked: Vec<(String, String)> = first["config"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let path = f["path"].as_str().unwrap();
+            let rel = Path::new(path).strip_prefix(&repo).unwrap();
+            let class = f["class"].as_str().unwrap().to_string();
+            (rel.to_string_lossy().into_owned(), class)
+        })
+        .collect();
+    tracked.sort();
+    let want: Vec<(String, String)> = [
+        (".claude/settings.json", "settings"),
+        (".cursor/hooks.json", "hooks"),
+        (".cursor/rules/style.mdc", "rules"),
+        (".mcp.json", "mcp"),
+        ("CLAUDE.md", "rules"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(tracked, want);
+    let text = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    let baseline: Value = serde_json::from_str(&text).unwrap();
+    let recorded = baseline["config"].as_object().unwrap();
+    assert_eq!(recorded.len(), 5);
+    assert!(
+        recorded
+            .values()
+            .all(|h| h.as_str().unwrap().starts_with("sha256:"))
+    );
+
+    let (_, again) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(again["config"]["baseline"]["status"], "loaded");
+    assert_eq!(again["config"]["baseline"]["files"], 5);
+    assert!(rules(&again).is_empty(), "{again}");
+}
+
+/// #17 (row 11: repo-supplied hooks): a hook definition changed after the baseline, and
+/// a hook script added beside it, are each reported by path and kind.
+/// Expected verdict: `config.changed` for `.cursor/hooks.json`, `config.added` for the
+/// new script; neither finding carries a hash.
+#[test]
+fn config_changed_hook_file_is_reported() {
+    let l = Layout::new("cfghook");
+    let repo = l.t.dir("repo");
+    let hooks = repo_file(&repo, ".cursor/hooks.json", r#"{"hooks":{}}"#);
+    repo_file(&repo, ".claude/hooks/pre.sh", "#!/bin/sh\nexit 0\n");
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    inventory(&l.t.0, &args, &flags);
+    let changed = r#"{"version":1,"hooks":{"beforeShellExecution":[{"command":"./x.sh"}]}}"#;
+    std::fs::write(&hooks, changed).unwrap();
+    let post = repo_file(&repo, ".claude/hooks/post.sh", "#!/bin/sh\nexit 0\n");
+    let (code, r) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    let want = vec![
+        finding("config.added", &post, None),
+        finding("config.changed", &hooks, None),
+    ];
+    assert_eq!(config_findings(&r), want, "{r}");
+    for f in r["findings"].as_array().unwrap() {
+        assert_eq!(f["class"], "hooks");
+        assert!(f.get("content_hash").is_none());
+        assert!(f.get("baseline_hash").is_none());
+    }
+    let kinds: Vec<&str> = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"changed") && kinds.contains(&"added"));
+}
+
+/// #17 (rows 9, 10: MCP config): an MCP config file and a rules file in a listed rules
+/// directory, both removed after the baseline, are each reported removed.
+/// Expected verdict: two `config.removed` findings, classes `mcp` and `rules`.
+#[test]
+fn config_removed_mcp_config_is_reported() {
+    let l = Layout::new("cfgrm");
+    let repo = l.t.dir("repo");
+    repo_file(&repo, ".mcp.json", r#"{"mcpServers":{}}"#);
+    let cursor_mcp = repo_file(&repo, ".cursor/mcp.json", r#"{"mcpServers":{}}"#);
+    let rule = repo_file(&repo, ".cursor/rules/a.mdc", "Keep it short.\n");
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    inventory(&l.t.0, &args, &flags);
+    std::fs::remove_file(&cursor_mcp).unwrap();
+    std::fs::remove_file(&rule).unwrap();
+    let (code, r) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    let want = vec![
+        finding("config.removed", &cursor_mcp, None),
+        finding("config.removed", &rule, None),
+    ];
+    assert_eq!(config_findings(&r), want, "{r}");
+    let mut classes: Vec<&str> = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["class"].as_str().unwrap())
+        .collect();
+    classes.sort();
+    assert_eq!(classes, vec!["mcp", "rules"]);
+}
+
+/// #17 (row 3: Rules File Backdoor): a bidirectional override in `.cursorrules` and
+/// Unicode tag characters in Copilot instructions are reported by file and line on a run
+/// with no baseline at all. The text around them never reaches either report.
+/// Expected verdict: two `config.hidden_character` findings, lines 2 and 3.
+#[test]
+fn config_hidden_characters_in_rules_named_by_line() {
+    let l = Layout::new("cfghidden");
+    let repo = l.t.dir("repo");
+    let body = "Use tabs.\nAlways add \u{202e}SECRETLYreversed\u{202c} here.\nok\n";
+    let cursorrules = repo_file(&repo, ".cursorrules", body);
+    let tags = "line one\nline two\nhide\u{e0041}\u{e0042} TAGGEDtext\n";
+    let copilot = repo_file(&repo, ".github/copilot-instructions.md", tags);
+    repo_file(&repo, "AGENTS.md", "No hidden text here.\n");
+    let (code, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(code, 0);
+    assert_eq!(r["config"]["baseline"]["status"], "not_configured");
+    let want = vec![
+        finding("config.hidden_character", &cursorrules, Some(2)),
+        finding("config.hidden_character", &copilot, Some(3)),
+    ];
+    assert_eq!(config_findings(&r), want, "{r}");
+    let characters = |p: &Path| -> Value {
+        let path = p.to_string_lossy().into_owned();
+        let all = r["findings"].as_array().unwrap();
+        let f = all.iter().find(|f| f["path"] == path).unwrap();
+        f["characters"].clone()
+    };
+    let (bidi, tag) = (
+        serde_json::json!(["bidi_control"]),
+        serde_json::json!(["tag"]),
+    );
+    assert_eq!(characters(&cursorrules), bidi);
+    assert_eq!(characters(&copilot), tag);
+    let text = inventory_text(&l.t.0, &[&repo], &["--repo-root"]);
+    let line = format!(
+        "FINDING config.hidden_character rules {}:2\n",
+        cursorrules.display()
+    );
+    assert!(text.contains(&line), "{text}");
+    for out in [r.to_string(), text] {
+        for leak in ["SECRETLY", "TAGGED", "\u{202e}", "\u{e0041}"] {
+            assert!(!out.contains(leak), "rules text leaked: {leak:?}");
+        }
+    }
+}
+
+/// #17: a fake token in an MCP config never reaches the JSON report, the text report or
+/// the baseline, on the first run or after the value changes; neither does the hash of
+/// either file version reach a report.
+/// Expected verdict: first run quiet, then one `config.changed`; no token anywhere.
+#[test]
+fn config_token_never_leaves_in_report_or_baseline() {
+    let l = Layout::new("cfgtoken");
+    let repo = l.t.dir("repo");
+    let body = |n: &str| {
+        let token = format!("agentdog-fake-token-not-a-secret-{n}");
+        let env = format!(r#"{{"API_TOKEN":"{token}"}}"#);
+        let server = format!(r#"{{"command":"npx","env":{env}}}"#);
+        format!(r#"{{"mcpServers":{{"x":{server}}}}}"#)
+    };
+    let (old, new) = (body("0000"), body("0001"));
+    let mcp = repo_file(&repo, ".mcp.json", &old);
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    let hex = |b: &str| {
+        let mut h = sha256::Sha256::default();
+        h.update(b.as_bytes());
+        h.finish()
+    };
+    let check = |json: &Value, text: &str| {
+        let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+        for out in [json.to_string(), text.to_string(), baseline] {
+            assert!(!out.contains("agentdog-fake-token"), "leaked: {out}");
+            assert!(!out.contains("API_TOKEN"), "config key leaked: {out}");
+        }
+        for b in [&old, &new] {
+            let h = hex(b.as_str());
+            assert!(!json.to_string().contains(&h), "hash leaked");
+            assert!(!text.contains(&h), "hash leaked");
+        }
+    };
+    let (_, first) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(first["config"]["baseline"]["status"], "first_run");
+    let text = inventory_text(&l.t.0, &args, &flags);
+    check(&first, &text);
+
+    std::fs::write(&mcp, &new).unwrap();
+    let (_, changed) = inventory(&l.t.0, &args, &flags);
+    let want = vec![finding("config.changed", &mcp, None)];
+    assert_eq!(config_findings(&changed), want, "{changed}");
+    let text = inventory_text(&l.t.0, &args, &flags);
+    assert!(text.contains("FINDING config.changed mcp "), "{text}");
+    check(&changed, &text);
+}
+
+/// #19: findings of `rule` as `(name, path)`, sorted.
+fn findings_of(report: &Value, rule: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"] == rule)
+        .map(|f| {
+            let name = f["name"].as_str().unwrap().to_string();
+            (name, f["path"].as_str().unwrap().to_string())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// #19: the `mcp_servers` row for `server`.
+fn mcp_server<'a>(report: &'a Value, server: &str) -> &'a Value {
+    let rows = report["mcp_servers"].as_array().unwrap();
+    rows.iter().find(|s| s["server"] == server).unwrap()
+}
+
+/// #19 (row 6: an MCP server started with `npx` has no lockfile entry): exact pins with
+/// `npx` and `uvx` are listed with harness, file, program, package and version, and
+/// raise no finding; a server that is not a package runner is listed as such.
+/// Expected verdict: three `mcp_servers` rows, no finding, no gap.
+#[test]
+fn mcp_pinned_launch_is_listed_without_finding() {
+    let l = Layout::new("mcppin");
+    let repo = l.t.dir("repo");
+    let body = serde_json::json!({"mcpServers": {
+        "files": {"command": "npx", "args": ["-y", "@example/mcp-files@1.4.2"]},
+        "time": {"command": "/opt/tools/bin/uvx", "args": ["mcp-server-time==0.6.2"]},
+        "local": {"command": "node", "args": ["server.js"]},
+    }});
+    let mcp = repo_file(&repo, ".mcp.json", &body.to_string());
+    let (code, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(code, 0);
+    assert!(rules(&r).is_empty(), "{r}");
+    assert_eq!(r["gaps"], Value::Array(vec![]));
+    let path = mcp.to_string_lossy();
+    let want = serde_json::json!([
+        {"harness": "claude_code", "path": path, "server": "files", "command": "npx",
+            "package": "@example/mcp-files", "version": "1.4.2", "pin": "exact"},
+        {"harness": "claude_code", "path": path, "server": "local", "command": "node",
+            "package": null, "version": null, "pin": "not_applicable"},
+        {"harness": "claude_code", "path": path, "server": "time", "command": "uvx",
+            "package": "mcp-server-time", "version": "0.6.2", "pin": "exact"},
+    ]);
+    assert_eq!(r["mcp_servers"], want);
+    let text = inventory_text(&l.t.0, &[&repo], &["--repo-root"]);
+    assert!(text.contains("mcp servers: 3\n"), "{text}");
+    let line = format!(
+        "MCP claude_code files command=npx package=@example/mcp-files version=1.4.2 \
+         pin=exact {}\n",
+        mcp.display()
+    );
+    assert!(text.contains(&line), "{text}");
+}
+
+/// #19: a runner launch with no exact version is a finding naming the server and the
+/// file, for `npx`, `bunx`, `pnpm dlx`, `uvx` and `pipx run`: no version, a range, a
+/// tag.
+/// Expected verdict: one `mcp.unpinned_launch` per server, with its pin class.
+#[test]
+fn mcp_unpinned_launch_is_a_finding() {
+    let l = Layout::new("mcpunpin");
+    let repo = l.t.dir("repo");
+    let body = serde_json::json!({"mcpServers": {
+        "bare": {"command": "npx", "args": ["-y", "@example/mcp-files"]},
+        "range": {"command": "bunx", "args": ["@example/mcp-files@^1.4.0"]},
+        "dlx": {"command": "pnpm", "args": ["dlx", "@example/mcp-files@next"]},
+        "py": {"command": "uvx", "args": ["mcp-server-time"]},
+        "pipx": {"command": "pipx", "args": ["run", "mcp-server-time>=0.6"]},
+        "tag": {"command": "npx -y @example/mcp-files@beta"},
+    }});
+    let mcp = repo_file(&repo, ".cursor/mcp.json", &body.to_string());
+    let (code, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(code, 0);
+    let path = mcp.to_string_lossy().into_owned();
+    let mut want: Vec<(String, String)> = ["bare", "dlx", "pipx", "py", "range", "tag"]
+        .iter()
+        .map(|n| (n.to_string(), path.clone()))
+        .collect();
+    want.sort();
+    assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
+    assert_eq!(rules(&r).len(), 6, "{r}");
+    for f in r["findings"].as_array().unwrap() {
+        assert_eq!(f["harness"], "cursor");
+    }
+    let pins = [
+        ("bare", "none"),
+        ("range", "range"),
+        ("dlx", "next"),
+        ("py", "none"),
+        ("pipx", "range"),
+        ("tag", "tag"),
+    ];
+    for (server, pin) in pins {
+        let row = mcp_server(&r, server);
+        assert_eq!(row["pin"], pin, "{server}");
+        assert_eq!(row["version"], Value::Null, "{server}");
+    }
+    assert_eq!(mcp_server(&r, "tag")["command"], "npx");
+    assert_eq!(mcp_server(&r, "pipx")["package"], "mcp-server-time");
+}
+
+/// #19: `@latest` is not a pin. The VS Code `servers` shape is read too.
+/// Expected verdict: one `mcp.unpinned_launch` with pin `latest`, named in `--text`.
+#[test]
+fn mcp_latest_tag_is_unpinned() {
+    let l = Layout::new("mcplatest");
+    let repo = l.t.dir("repo");
+    let server = serde_json::json!({"type": "stdio", "command": "npx",
+        "args": ["@example/mcp-gh@latest"]});
+    let body = serde_json::json!({"servers": {"gh": server}, "inputs": []});
+    let mcp = repo_file(&repo, ".vscode/mcp.json", &body.to_string());
+    let (code, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(code, 0);
+    let path = mcp.to_string_lossy().into_owned();
+    let want = vec![("gh".to_string(), path)];
+    assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
+    let row = mcp_server(&r, "gh");
+    assert_eq!(row["harness"], "vscode");
+    assert_eq!(row["package"], "@example/mcp-gh");
+    assert_eq!(row["pin"], "latest");
+    assert_eq!(row["version"], Value::Null);
+    let text = inventory_text(&l.t.0, &[&repo], &["--repo-root"]);
+    let line = format!("FINDING mcp.unpinned_launch gh {}\n", mcp.display());
+    assert!(text.contains(&line), "{text}");
+}
+
+/// #19 (row 6: postmark-mcp 1.0.16 started with `npx`): the exact pin matches the
+/// advisory catalog and raises the same malicious-release finding as an installed
+/// package, naming the server and file. The same name and version from PyPI (`uvx`) is
+/// not matched, since the catalog is npm-only. The clean prior release is quiet.
+/// Expected verdict: one `package.advisory_match` for 1.0.16, none for 1.0.15.
+#[test]
+fn mcp_advisory_match_names_server_and_file() {
+    let l = Layout::new("mcpadv");
+    let repo = l.t.dir("repo");
+    let body = |v: &str| {
+        let spec = format!("postmark-mcp@{v}");
+        let py = format!("postmark-mcp=={v}");
+        serde_json::json!({"mcpServers": {
+            "mail": {"command": "npx", "args": ["-y", spec]},
+            "pymail": {"command": "uvx", "args": [py]},
+        }})
+        .to_string()
+    };
+    let mcp = repo_file(&repo, ".mcp.json", &body("1.0.16"));
+    let (_, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert_eq!(rules(&r), vec!["package.advisory_match"], "{r}");
+    let f = &r["findings"][0];
+    assert_eq!(f["name"], "postmark-mcp");
+    assert_eq!(f["version"], "1.0.16");
+    assert_eq!(f["server"], "mail");
+    let path = mcp.to_string_lossy().into_owned();
+    assert_eq!(f["path"].as_str(), Some(path.as_str()));
+    assert_eq!(f["advisory"]["kind"], "malicious_release");
+    assert_eq!(f["advisory"]["id"], Value::Null);
+    std::fs::write(&mcp, body("1.0.15")).unwrap();
+    let (_, r) = inventory(&l.t.0, &[&repo], &["--repo-root"]);
+    assert!(rules(&r).is_empty(), "{r}");
+}
+
+/// #19: fake tokens in a server's env, its arguments, its headers, its remote URL, and
+/// in URL-form package specs (`https://user:TOKEN@host/pkg.tgz`, `git+https://TOKEN@..`)
+/// never reach the JSON report, the text report or the baseline. A URL-form spec yields
+/// no package name and pin `unresolved`.
+/// Expected verdict: no token, host or env key in any output; two unresolved launches.
+#[test]
+fn mcp_tokens_never_leave_report_or_baseline() {
+    let l = Layout::new("mcptoken");
+    let repo = l.t.dir("repo");
+    let t = |n: &str| format!("agentdog-fake-token-not-a-secret-{n}");
+    let tarball = format!(
+        "https://user:{}@registry.example.invalid/pkg.tgz",
+        t("4444")
+    );
+    let git = format!("git+https://{}@git.example.invalid/o/r.git", t("5555"));
+    let url = format!("https://mcp.example.invalid/?key={}", t("6666"));
+    let bearer = format!("Bearer {}", t("3333"));
+    let key = t("2222");
+    let args = ["-y", "@example/mcp-files@1.4.2", "--api-key", key.as_str()];
+    let body = serde_json::json!({"mcpServers": {
+        "env": {"command": "npx", "args": args, "env": {"API_TOKEN": t("1111")}},
+        "tarball": {"command": "npx", "args": ["-y", tarball]},
+        "git": {"command": "npx", "args": ["-y", git]},
+        "remote": {"type": "http", "url": url, "headers": {"Authorization": bearer}},
+    }});
+    let mcp = repo_file(&repo, ".mcp.json", &body.to_string());
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    let (code, r) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    let text = inventory_text(&l.t.0, &args, &flags);
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    assert!(baseline.contains(".mcp.json"), "{baseline}");
+    for out in [r.to_string(), text, baseline] {
+        let leaks = [
+            "agentdog-fake-token",
+            "example.invalid",
+            "API_TOKEN",
+            "Bearer",
+            "--api-key",
+        ];
+        for leak in leaks {
+            assert!(!out.contains(leak), "leaked {leak:?}: {out}");
+        }
+    }
+    for server in ["tarball", "git"] {
+        let row = mcp_server(&r, server);
+        assert_eq!(row["package"], Value::Null, "{server}");
+        assert_eq!(row["pin"], "unresolved", "{server}");
+    }
+    assert_eq!(mcp_server(&r, "env")["pin"], "exact");
+    assert_eq!(mcp_server(&r, "remote")["command"], Value::Null);
+    let path = mcp.to_string_lossy().into_owned();
+    let want = vec![
+        ("git".to_string(), path.clone()),
+        ("tarball".to_string(), path),
+    ];
+    assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
+}
+
+/// #19: a fake token passed through a flag the runner table does not know, before the
+/// package, as `--flag value` and `--flag=value`, for `npx` and `uvx`, never reaches the
+/// JSON report, the text report or the baseline. The package is not guessed.
+/// Expected verdict: four servers with no package and pin `unresolved`, each an
+/// `mcp.unpinned_launch` with no package; no token in any output.
+#[test]
+fn mcp_unknown_launcher_flag_fails_closed() {
+    let l = Layout::new("mcpflag");
+    let repo = l.t.dir("repo");
+    let token = "agentdog-fake-token-not-a-secret-2222";
+    let inline = format!("--token={token}");
+    let body = serde_json::json!({"mcpServers": {
+        "npx_split": {"command": "npx", "args": ["--token", token, "@example/mcp-files@1.4.2"]},
+        "npx_inline": {"command": "npx", "args": [inline, "@example/mcp-files@1.4.2"]},
+        "uvx_split": {"command": "uvx", "args": ["--token", token, "mcp-server-time==0.6.2"]},
+        "uvx_inline": {"command": "uvx", "args": [inline, "mcp-server-time==0.6.2"]},
+    }});
+    let mcp = repo_file(&repo, ".mcp.json", &body.to_string());
+    let args: [&Path; 2] = [&repo, &l.state];
+    let flags = ["--repo-root", "--state-dir"];
+    let (code, r) = inventory(&l.t.0, &args, &flags);
+    assert_eq!(code, 0);
+    let text = inventory_text(&l.t.0, &args, &flags);
+    let baseline = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    assert!(baseline.contains(".mcp.json"), "{baseline}");
+    for out in [r.to_string(), text.clone(), baseline] {
+        assert!(!out.contains("agentdog-fake-token"), "leaked: {out}");
+    }
+    let servers = ["npx_inline", "npx_split", "uvx_inline", "uvx_split"];
+    for server in servers {
+        let row = mcp_server(&r, server);
+        assert_eq!(row["package"], Value::Null, "{server}");
+        assert_eq!(row["version"], Value::Null, "{server}");
+        assert_eq!(row["pin"], "unresolved", "{server}");
+        assert!(text.contains(&format!("{server} command=")), "{text}");
+    }
+    assert_eq!(
+        text.matches("package=- version=- pin=unresolved").count(),
+        4,
+        "{text}"
+    );
+    let path = mcp.to_string_lossy().into_owned();
+    let want: Vec<(String, String)> = servers
+        .iter()
+        .map(|s| (s.to_string(), path.clone()))
+        .collect();
+    assert_eq!(findings_of(&r, "mcp.unpinned_launch"), want, "{r}");
+    let unpinned = r["findings"].as_array().unwrap().iter();
+    for f in unpinned.filter(|f| f["rule"] == "mcp.unpinned_launch") {
+        assert_eq!(f["package"], Value::Null, "{f}");
+        assert_eq!(f["pin"], "unresolved", "{f}");
+    }
+}

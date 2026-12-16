@@ -1,13 +1,16 @@
-//! The skill baseline: canonical skill path to content hash, kept in a caller-supplied
-//! state directory.
+//! The inventory baseline: canonical skill path to content hash, and config file path
+//! to content hash, kept in a caller-supplied state directory.
 //!
 //! Why: issue #12 raises a provenance finding for a skill that is new or changed since a
-//! recorded baseline. The first scan has nothing to compare against, so it records the
-//! baseline and says so instead of flagging every skill.
+//! recorded baseline; issue #17 does the same for agent and MCP config files. The first
+//! scan has nothing to compare against, so it records the baseline and says so instead
+//! of flagging every entry. Config files can hold secrets, so the baseline keeps a path
+//! and a hash per file and never a value.
 //! What: `load` reads `inventory-baseline.json` (bounded, no link following); a missing
-//! file is `FirstRun`. `write` stores a new baseline through a temp file and `rename`,
-//! mode 0600. The baseline is never rewritten after the first run; delete the file to
-//! accept the current state.
+//! file is `FirstRun`. A baseline written before #17 has no `config` section
+//! (`Stored::config` is `None`). `write` stores a new baseline through a temp file and
+//! `rename`, mode 0600. The baseline is rewritten only to add a missing config section;
+//! delete the file to accept the current state.
 //! Test: `baseline_round_trips_and_rejects_garbage`.
 // See #12
 
@@ -28,6 +31,17 @@ const MAX_BASELINE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Skill path to `sha256:<hex>` hash.
 pub type Skills = BTreeMap<String, String>;
+/// #17: config file path to `sha256:<hex>` hash; no value from the file.
+pub type Config = BTreeMap<String, String>;
+
+/// A parsed baseline file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub created_at: Option<String>,
+    pub skills: Skills,
+    /// #17: `None` for a baseline written before config tracking.
+    pub config: Option<Config>,
+}
 
 /// The outcome of loading the baseline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +49,7 @@ pub enum Loaded {
     /// No baseline file existed.
     FirstRun,
     /// The baseline parsed.
-    Present(Skills),
+    Present(Stored),
     /// The file exists but could not be read or parsed.
     Unreadable(Reason),
 }
@@ -80,21 +94,41 @@ pub fn load(state_dir: &Path) -> Loaded {
 }
 
 /// Parses baseline JSON; `None` if the shape is wrong.
-fn parse(text: &str) -> Option<Skills> {
+fn parse(text: &str) -> Option<Stored> {
     let v: Value = serde_json::from_str(text).ok()?;
     if v.get("schema_version")?.as_u64()? != 1 {
         return None;
     }
-    v.get("skills")?
-        .as_object()?
-        .iter()
-        .map(|(k, h)| Some((k.clone(), h.as_str()?.to_string())))
-        .collect()
+    let hashes = |m: &Value| -> Option<BTreeMap<String, String>> {
+        m.as_object()?
+            .iter()
+            .map(|(k, h)| Some((k.clone(), h.as_str()?.to_string())))
+            .collect()
+    };
+    let skills = hashes(v.get("skills")?)?;
+    // #17: an absent section is a pre-#17 baseline; a malformed one is garbage.
+    let config = match v.get("config") {
+        None => None,
+        Some(c) => Some(hashes(c)?),
+    };
+    let created_at = v.get("created_at").and_then(Value::as_str);
+    Some(Stored {
+        created_at: created_at.map(str::to_string),
+        skills,
+        config,
+    })
 }
 
-/// Writes `skills` as the baseline in `state_dir`, replacing any existing file.
-pub fn write(state_dir: &Path, skills: &Skills, created_at: &str) -> Result<(), Reason> {
-    let body = json!({"schema_version": 1, "created_at": created_at, "skills": skills});
+/// Writes `skills` and `config` as the baseline in `state_dir`, replacing any existing
+/// file. `config` holds paths and hashes only.
+pub fn write(
+    state_dir: &Path,
+    skills: &Skills,
+    config: &Config,
+    created_at: &str,
+) -> Result<(), Reason> {
+    let body = json!({"schema_version": 1, "created_at": created_at, "skills": skills,
+        "config": config});
     let tmp = state_dir.join(format!(".{FILE_NAME}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = OpenOptions::new()
@@ -126,8 +160,25 @@ mod tests {
         assert_eq!(load(&state), Loaded::FirstRun);
         let mut skills = Skills::new();
         skills.insert("/x/skill".into(), "sha256:00".into());
-        write(&state, &skills, "2026-01-01T00:00:00Z").unwrap();
-        assert_eq!(load(&state), Loaded::Present(skills));
+        let mut config = Config::new();
+        config.insert("/x/.mcp.json".into(), "sha256:11".into());
+        write(&state, &skills, &config, "2026-01-01T00:00:00Z").unwrap();
+        let stored = Stored {
+            created_at: Some("2026-01-01T00:00:00Z".into()),
+            skills: skills.clone(),
+            config: Some(config),
+        };
+        assert_eq!(load(&state), Loaded::Present(stored));
+        // #17: a baseline from before config tracking loads with no config section.
+        let old = r#"{"schema_version":1,"created_at":"x","skills":{"/x/skill":"sha256:00"}}"#;
+        std::fs::write(state.join(FILE_NAME), old).unwrap();
+        let Loaded::Present(old) = load(&state) else {
+            panic!("pre-#17 baseline did not load");
+        };
+        assert_eq!((old.skills, old.config), (skills, None));
+        let bad = r#"{"schema_version":1,"skills":{},"config":{"/x":1}}"#;
+        std::fs::write(state.join(FILE_NAME), bad).unwrap();
+        assert_eq!(load(&state), Loaded::Unreadable(Reason::InvalidManifest));
         std::fs::write(state.join(FILE_NAME), "{").unwrap();
         assert_eq!(load(&state), Loaded::Unreadable(Reason::InvalidManifest));
         std::fs::remove_file(state.join(FILE_NAME)).unwrap();

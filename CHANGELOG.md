@@ -6,6 +6,9 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- `inventory` lists each MCP server in the MCP config files it tracks (harness, file, server name, program name, package name and exact version only), reports a `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `uvx` or `pipx run` launch with no exact version, and matches an exact npm package version against the advisory catalog. No env value, header, URL or other argument is kept; a URL-form package spec yields no name. Tool-definition drift is not covered yet. ([#19](https://github.com/bobmatnyc/agentdog/issues/19))
+- `inventory` tracks agent and MCP config files (harness settings with their approval-policy keys, hook definitions, MCP config, rules files) in enrolled repositories (`--repo-root`) and the home directory by path and hash in the baseline, reports each file added, changed or removed since it, and reports zero-width, tag and bidirectional-control characters in rules files by file and line on every run. No finding, report or baseline holds a config value. ([#17](https://github.com/bobmatnyc/agentdog/issues/17))
+- `inventory` records each discovered agent harness that agentdog has no log adapter for as a named coverage gap (for example `Cursor: installed, no adapter`), which makes coverage `degraded`, and lists the adapter priority Cursor, Copilot, Gemini CLI. ([#18](https://github.com/bobmatnyc/agentdog/issues/18))
 - A Claude Code plugin refusal in the `explain` receipt names each plugin's name, source and path from the init event, with home paths withheld. ([#15](https://github.com/bobmatnyc/agentdog/issues/15))
 
 ### Fixed

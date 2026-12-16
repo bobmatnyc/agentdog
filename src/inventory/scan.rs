@@ -169,12 +169,18 @@ impl Scanner {
         self.start.elapsed()
     }
 
-    fn gap(&mut self, path: PathBuf, reason: Reason) {
+    // #17: `gap`, `out_of_time` and `limits` are shared with the config scan.
+    pub(super) fn gap(&mut self, path: PathBuf, reason: Reason) {
         self.gaps.push(Gap { path, reason });
     }
 
-    fn out_of_time(&self) -> bool {
+    pub(super) fn out_of_time(&self) -> bool {
         self.start.elapsed() >= self.limits.max_time
+    }
+
+    /// The limits this scan runs under.
+    pub(super) fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Scans one root. `canonical` is the root's resolved path; `missing_ok` turns a
@@ -212,7 +218,7 @@ impl Scanner {
                 Kind::Skills => self.skill(&path, is_link, root.class),
                 Kind::Npm => self.npm_entry(&path, is_link, root.class),
                 Kind::Bin => self.launcher(&path, is_link, root.class),
-                Kind::Allow | Kind::Deny => {}
+                Kind::Allow | Kind::Deny | Kind::Config => {}
             }
         }
         Ok(true)
@@ -478,13 +484,42 @@ impl Scanner {
         if self.files >= self.limits.max_files {
             return Err(Reason::FileBudget);
         }
-        let mut file = if manifest {
+        let file = if manifest {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let dir = path.parent().unwrap_or(Path::new("/"));
             fsx::open_manifest(dir, &name, &self.policy)?
         } else {
             fsx::open_checked(path, &self.policy, false)?.0
         };
+        self.read_open(file, path, keep, whole)
+    }
+
+    /// #17: opens the config file `name` in `dir` under the config scan's own `policy`,
+    /// never through a link (`fsx::open_manifest`), and hashes it as `read_checked` does,
+    /// keeping the whole body when it is at most `keep` bytes.
+    pub(super) fn read_config(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        policy: &Policy,
+        keep: u64,
+    ) -> Result<(Option<String>, Option<Vec<u8>>), Reason> {
+        if self.files >= self.limits.max_files {
+            return Err(Reason::FileBudget);
+        }
+        let file = fsx::open_manifest(dir, name, policy)?;
+        self.read_open(file, &dir.join(name), keep, true)
+    }
+
+    /// The budgeted read behind `read_checked` and `read_config`: hard-link refusal, the
+    /// per-file and byte caps, then a streamed hash that keeps at most `keep` bytes.
+    fn read_open(
+        &mut self,
+        mut file: File,
+        path: &Path,
+        keep: u64,
+        whole: bool,
+    ) -> Result<(Option<String>, Option<Vec<u8>>), Reason> {
         let meta = file.metadata().map_err(|e| Reason::from_io(&e))?;
         // #13: refuse a hard-linked file by the fstat of the open descriptor, so the file
         // checked is the file read; it is neither counted, read nor hashed.
