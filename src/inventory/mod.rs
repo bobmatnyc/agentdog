@@ -7,10 +7,13 @@
 //! What: `parse` reads the subcommand options; `run` expands roots (defaults, or only the
 //! explicit roots when any is given), scans them with `scan::Scanner`, compares skills to
 //! the baseline in `--state-dir`, matches packages against `catalog::ADVISORIES`, and
-//! renders JSON or text. Exit 0 when at least one root was scanned, 1 when none was.
+//! renders JSON or text. Each discovered harness with no log adapter is an adapter gap
+//! (`adapters`, #18); any gap makes coverage `degraded`. Exit 0 when at least one root
+//! was scanned, 1 when none was.
 //! Test: `parse_inventory_options`, `budgets_emit_gaps_not_silence`, `tests/inventory.rs`.
 // See #12
 
+mod adapters;
 mod baseline;
 mod catalog;
 mod fsx;
@@ -113,6 +116,8 @@ pub struct Report {
     allow: Vec<Root>,
     baseline: BaselineState,
     findings: Vec<Value>,
+    /// #18: discovered harnesses with no log adapter; kept apart from scanner gaps.
+    adapter_gaps: Vec<adapters::AdapterGap>,
     collected_at: SystemTime,
     limits: Limits,
 }
@@ -214,11 +219,14 @@ pub fn run(
         },
     };
     let findings = findings(&scanner, &baseline);
+    // #18: a harness agentdog cannot read logs for is a named coverage gap.
+    let adapter_gaps = adapters::gaps(&scanner);
     Ok(Report {
         scanner,
         allow,
         baseline,
         findings,
+        adapter_gaps,
         collected_at,
         limits,
     })
@@ -354,7 +362,8 @@ impl Report {
     }
 
     fn coverage(&self) -> &'static str {
-        if self.scanner.gaps.is_empty() {
+        // #18: an installed harness with no adapter degrades coverage like a scanner gap.
+        if self.scanner.gaps.is_empty() && self.adapter_gaps.is_empty() {
             "ok"
         } else {
             "degraded"
@@ -421,7 +430,7 @@ impl Report {
             .map(|(r, n)| (r.as_str(), *n))
             .collect();
         let l = self.limits;
-        json!({
+        let mut v = json!({
             "schema_version": 1,
             "agentdog_version": env!("CARGO_PKG_VERSION"),
             "collected_at": rfc3339(self.collected_at),
@@ -439,7 +448,11 @@ impl Report {
             "findings": self.findings,
             "gaps": s.gaps.iter().map(|g| json!({"path": g.path.to_string_lossy(),
                 "reason": g.reason.as_str()})).collect::<Vec<_>>(),
-        })
+        });
+        // #18: adapter gaps and the planned adapter order, beside `gaps`.
+        v["adapter_gaps"] = adapters::json(&self.adapter_gaps);
+        v["adapter_priority"] = json!(adapters::priority_names());
+        v
     }
 
     /// The JSON document followed by a newline.
@@ -498,6 +511,15 @@ impl Report {
                 g.reason.as_str(),
                 p(&g.path.to_string_lossy())
             );
+        }
+        // #18: name each adapter gap, so a run with no finding never reads as clean.
+        for g in &self.adapter_gaps {
+            let found: Vec<String> = g.found.iter().map(|f| p(&f.to_string_lossy())).collect();
+            let _ = writeln!(out, "GAP no_adapter {} ({})", g.text(), found.join(", "));
+        }
+        if !self.adapter_gaps.is_empty() {
+            let order = adapters::priority_names().join(", ");
+            let _ = writeln!(out, "adapter priority: {order}");
         }
         out
     }

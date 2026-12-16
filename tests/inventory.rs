@@ -898,3 +898,114 @@ fn unset_or_relative_home_refuses_to_run() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("HOME"));
     }
 }
+
+/// #18: the adapter gaps of a report, as `(harness, text, found paths)`.
+fn adapter_gaps(report: &Value) -> Vec<(String, String, Vec<String>)> {
+    report["adapter_gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            let found = g["found"].as_array().unwrap();
+            (
+                g["harness"].as_str().unwrap().to_string(),
+                g["text"].as_str().unwrap().to_string(),
+                found
+                    .iter()
+                    .map(|p| p.as_str().unwrap().to_string())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// #18 (gap 2 of the attack review): a Cursor launcher and a Gemini CLI package are
+/// installed and agentdog has no log adapter for either. Each is a named adapter gap with
+/// the path that found it; the scanner `gaps` stay empty; coverage is `degraded`; the
+/// adapter priority order is in the report.
+/// Expected verdict: two adapter gaps, coverage degraded, no finding.
+#[test]
+fn discovered_harness_without_adapter_degrades_coverage() {
+    let l = Layout::new("adapter");
+    let cursor = l.bin.join("cursor-agent");
+    std::fs::write(&cursor, "#!/bin/sh\nexit 0\n").unwrap();
+    make_executable(&cursor);
+    l.package("@google/gemini-cli", "9.9.9");
+    let (code, r) = l.scan();
+    assert_eq!(code, 0);
+    assert!(rules(&r).is_empty(), "{r}");
+    assert_eq!(r["gaps"], Value::Array(vec![]));
+    let gemini = l.npm.join("@google/gemini-cli");
+    let want = vec![
+        (
+            "cursor".to_string(),
+            "Cursor: installed, no adapter".to_string(),
+            vec![cursor.to_string_lossy().into_owned()],
+        ),
+        (
+            "gemini_cli".to_string(),
+            "Gemini CLI: installed, no adapter".to_string(),
+            vec![gemini.to_string_lossy().into_owned()],
+        ),
+    ];
+    assert_eq!(adapter_gaps(&r), want);
+    assert_eq!(r["adapter_gaps"][0]["reason"], "no_adapter");
+    assert_eq!(r["coverage"], "degraded");
+    assert_eq!(
+        r["adapter_priority"],
+        serde_json::json!(["Cursor", "Copilot", "Gemini CLI"])
+    );
+}
+
+/// #18: a skill and a package that ship no agent CLI give no adapter gap, and coverage
+/// stays `ok`.
+/// Expected verdict: no adapter gap, coverage ok.
+#[test]
+fn no_harness_gives_no_adapter_gap() {
+    let l = Layout::new("noadapter");
+    l.skill("one", "---\nname: one\n---\n");
+    l.package("mcp-remote", "0.1.15");
+    let (code, r) = l.scan();
+    assert_eq!(code, 0);
+    assert!(adapter_gaps(&r).is_empty(), "{r}");
+    assert_eq!(r["gaps"], Value::Array(vec![]));
+    assert_eq!(r["coverage"], "ok");
+}
+
+/// #18: with a discovered harness and no finding, the text report reads `degraded` and
+/// names the adapter gap and the priority order, so "no findings" never stands alone; the
+/// JSON report carries the same gap.
+/// Expected verdict: text names `Cursor: installed, no adapter`; JSON has the gap.
+#[test]
+fn text_report_names_adapter_gap_without_findings() {
+    let l = Layout::new("adaptertext");
+    let cursor = l.bin.join("cursor-agent");
+    std::fs::write(&cursor, "#!/bin/sh\nexit 0\n").unwrap();
+    make_executable(&cursor);
+    let out = Command::new(env!("CARGO_BIN_EXE_agentdog"))
+        .arg("inventory")
+        .arg("--text")
+        .arg("--bin-root")
+        .arg(&l.bin)
+        .env_clear()
+        .env("HOME", &l.t.0)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text.contains("coverage: degraded\n"), "{text}");
+    assert!(text.contains("findings: 0"), "{text}");
+    let line = format!(
+        "GAP no_adapter Cursor: installed, no adapter ({})\n",
+        cursor.display()
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(
+        text.contains("adapter priority: Cursor, Copilot, Gemini CLI\n"),
+        "{text}"
+    );
+    assert!(!text.contains("no findings"), "{text}");
+    let (_, r) = inventory(&l.t.0, &[&l.bin], &["--bin-root"]);
+    assert_eq!(r["coverage"], "degraded");
+    assert_eq!(adapter_gaps(&r)[0].1, "Cursor: installed, no adapter");
+}

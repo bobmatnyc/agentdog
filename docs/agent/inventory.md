@@ -65,7 +65,10 @@ Fixed per run: 2,000 files hashed, 256 MiB hashed, 64 MiB per file, 1 MiB per `p
 - `items`: one per canonical target. `aliases` lists every directory entry that reached it, with `linked` and `hops`.
 - `findings`: `package.advisory_match`, `skill.unknown_provenance`, `skill.changed_since_baseline`.
 - `gaps`: path and reason. Reasons: `dangling`, `cycle`, `outside_roots`, `sensitive_path`, `linked_manifest`, `permission_denied`, `too_deep`, `not_regular_file`, `not_directory`, `changed_during_scan`, `io_error`, `file_budget`, `byte_budget`, `time_budget`, `dir_entry_cap`, `root_cap`, `over_size_cap`, `invalid_manifest`, `identity_mismatch`, `missing_manifest`, `unset_env`, `hard_linked`.
+- `adapter_gaps`: one entry per discovered agent harness (launcher or npm package) that agentdog has no log adapter for, with `harness`, `name`, `reason` (`no_adapter`), `text` (for example `Cursor: installed, no adapter`) and `found`, the entry paths that found it. No harness has an adapter yet, so every discovered harness is listed. The adapter marker is per entry in `src/inventory/catalog.rs` (issue 18).
+- `adapter_priority`: the planned adapter order, `Cursor`, `Copilot`, `Gemini CLI`.
 - `links`: count of link entries, how many resolved, and unresolved counts by reason.
+- `coverage`: `ok` only when there is no gap and no adapter gap; otherwise `degraded`. `--text` prints each adapter gap as `GAP no_adapter <text> (<paths>)`, followed by the adapter priority line.
 - `roots`: every scan root with `scanned`, `absent` or `gap`, and every allow and deny root.
 - `baseline.status`: `not_configured`, `first_run`, `loaded` or `unreadable`.
 

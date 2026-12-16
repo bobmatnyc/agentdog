@@ -6,6 +6,7 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- `inventory` records each discovered agent harness that agentdog has no log adapter for as a named coverage gap (for example `Cursor: installed, no adapter`), which makes coverage `degraded`, and lists the adapter priority Cursor, Copilot, Gemini CLI. ([#18](https://github.com/bobmatnyc/agentdog/issues/18))
 - A Claude Code plugin refusal in the `explain` receipt names each plugin's name, source and path from the init event, with home paths withheld. ([#15](https://github.com/bobmatnyc/agentdog/issues/15))
 
 ### Fixed
