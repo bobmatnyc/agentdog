@@ -8,17 +8,24 @@
 
 #[cfg(feature = "cloud-account")]
 mod account;
+// #8: the Claude Code pilot, the event store and the sampler.
+mod claude_log;
 mod collect;
+mod event;
 mod explain;
 // #38: detection, consent and the decline path.
 mod first_run;
+mod fnv;
 mod health;
 mod inventory;
 mod json;
 mod models;
 mod parse;
 mod redact;
+mod sampler;
 mod sha256;
+mod state;
+mod store;
 mod time;
 
 use std::io::Write;
@@ -45,6 +52,14 @@ Commands:
                             Detect Claude Code and Codex from local files only,
                             then start on local rules (text on a terminal, JSON
                             otherwise); see docs/agent/first-run.md
+  run [--once] [--interval SECS] [--config-interval SECS] [--state-dir DIR]
+      [--claude-config DIR] [--hook-log FILE]... [--repo-root DIR]...
+      [--mcp-tools FILE]...
+                            Sampler service: tail Claude Code transcripts and hook
+                            logs, check agent config, and keep events in a bounded
+                            store; see docs/agent/sampler.md
+  events [--state-dir DIR] [--since RFC3339] [--limit N]
+                            Print stored events as JSON lines, oldest first
 ";
 
 // #38 (d): the accept path exists only in the default build.
@@ -138,6 +153,8 @@ enum Command {
     Explain(explain::Options),
     Models(models::Options),
     FirstRun(first_run::Options),
+    Run(sampler::Options),
+    Events(sampler::EventsOptions),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -163,6 +180,9 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         ["explain", ..] => explain::parse(&args[1..]).map(Command::Explain),
         ["models", ..] => models::parse(&args[1..]).map(Command::Models),
         ["first-run", ..] => first_run::parse(&args[1..]).map(Command::FirstRun),
+        // #8: the sampler service and its store reader.
+        ["run", ..] => sampler::parse(&args[1..]).map(Command::Run),
+        ["events", ..] => sampler::parse_events(&args[1..]).map(Command::Events),
         _ => Err(()),
     }
 }
@@ -301,6 +321,21 @@ fn main() -> ExitCode {
                 Err((code, message)) => fail("first-run", &message, code),
             }
         }
+        // #8: exit 0 on a clean stop; 1 when the store cannot open (a second instance).
+        Ok(Command::Run(opts)) => {
+            let env = |k: &str| std::env::var_os(k);
+            match sampler::run(&opts, &env) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => fail("run", &message, code),
+            }
+        }
+        Ok(Command::Events(opts)) => match sampler::events(&opts) {
+            Ok(lines) => {
+                emit(&lines);
+                ExitCode::SUCCESS
+            }
+            Err(message) => fail("events", &message, 1),
+        },
         Err(()) => {
             eprint!("{}", usage());
             ExitCode::from(2)

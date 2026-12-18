@@ -22,10 +22,15 @@ mod catalog;
 mod config;
 mod fsx;
 mod manifest;
-mod mcp;
+pub mod mcp;
+// #8: project settings of a newly discovered repository (research gap 8).
+pub mod project;
 mod roots;
 mod scan;
 
+/// #8: the sampler shares the state directory and must not reuse this name.
+#[cfg(test)]
+pub use baseline::FILE_NAME as BASELINE_FILE_NAME;
 pub(crate) use manifest::printable;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -278,6 +283,71 @@ pub fn run(
         collected_at,
         limits,
     })
+}
+
+/// #8: the sampler's config-integrity check (research gap 1) and MCP drift (gap 3).
+///
+/// Why: the sampler must re-run the inventory's config checks on a timer without a second
+/// implementation of them, and without writing a baseline that would mislead a later
+/// `agentdog inventory` run against the same state directory.
+/// What: when `inventory-baseline.json` is absent, runs the full `run` once over the
+/// default roots plus `repos`, which records skills and config together. Then scans the
+/// home directory and `repos` as config roots with `config::scan`, compares them with
+/// the baseline's config section (`config::findings`), adds `mcp::findings`, and adds
+/// `mcp::drift::check` over the same servers, the enrolled lockfiles and `tool_files`.
+/// Returns finding objects with names, paths and rule ids only, and the pending MCP
+/// baseline update. `Err` when `HOME` is
+/// unset, as `run` does.
+/// Test: `config_drift_reaches_the_event_store` in `tests/sampler.rs`.
+pub fn config_check(
+    state_dir: &Path,
+    repos: &[PathBuf],
+    tool_files: &[PathBuf],
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<(Vec<Value>, Option<mcp::drift::Pending>), String> {
+    let home = env("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("HOME is unset or not an absolute path")?;
+    if !state_dir.join(baseline::FILE_NAME).exists() {
+        let mut roots = default_roots(env, &[Kind::Skills, Kind::Npm, Kind::Bin, Kind::Allow]);
+        roots.push((Kind::Config, home.clone()));
+        roots.extend(repos.iter().map(|r| (Kind::Config, r.clone())));
+        let opts = Options {
+            text: false,
+            roots,
+            state_dir: Some(state_dir.to_path_buf()),
+        };
+        run(&opts, Limits::default(), env)?;
+    }
+    let config_roots: Vec<Root> = std::iter::once(home)
+        .chain(repos.iter().cloned())
+        .map(|path| Root {
+            kind: Kind::Config,
+            class: "sampler_config",
+            path,
+        })
+        .collect();
+    let allowed = config_roots
+        .iter()
+        .filter_map(|r| fsx::resolve(&r.path).ok().map(|x| x.canonical))
+        .collect();
+    let policy = fsx::Policy::new(allowed, project::deny_paths(env));
+    let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
+    let scan = config::scan(&mut scanner, config_roots, &policy, true);
+    let state = match baseline::load(state_dir) {
+        baseline::Loaded::Present(baseline::Stored {
+            config: Some(c), ..
+        }) => BaselineState::Present(c),
+        baseline::Loaded::Unreadable(r) => BaselineState::Unreadable(r),
+        _ => BaselineState::NotConfigured,
+    };
+    let mut out = config::findings(&scan, &state, &scanner.gaps);
+    out.extend(mcp::findings(&scan.mcp));
+    // #8: the MCP baseline update is committed by the caller after a durable append.
+    let drift = mcp::drift::check(state_dir, &scan.mcp, repos, tool_files, env);
+    out.extend(drift.findings);
+    Ok((out, drift.pending))
 }
 
 /// The JSON status of a baseline section; `count` names the entry count when loaded.

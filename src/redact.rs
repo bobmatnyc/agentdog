@@ -1,9 +1,18 @@
-//! Hand-written credential matchers: a match is replaced by `[REDACTED:<rule-id>]`.
+//! Hand-written credential matchers: a match is replaced by `[REDACTED:<rule-id>]`, and
+//! the only constructor of stored excerpts.
 //!
 //! Why: incident evidence passes through here before it enters any explanation prompt,
-//! receipt or error detail, so a credential-shaped string never leaves the host.
-// ported from feat/8-phase-a (5407990); the stored-excerpt constructor stays there.
+//! receipt or error detail, so a credential-shaped string never leaves the host. The
+//! event store (#8) keeps pointers and hashes, not content; where a short excerpt is
+//! unavoidable (a gap reason) it is redacted and truncated here first.
+//! Test: `redact_replaces_each_rule_family`, `excerpt_truncates_after_redaction`.
 // See #3
+// #8: one redaction module; the stored-excerpt constructor merged in from 5407990.
+
+use crate::event::Excerpt;
+
+/// Longest stored excerpt, in bytes.
+pub const EXCERPT_MAX: usize = 120;
 
 /// One matcher: returns the byte length of a credential starting at `i`, if any.
 type Matcher = fn(&[u8], usize) -> Option<usize>;
@@ -250,6 +259,25 @@ pub fn redact(text: &str) -> (String, Vec<&'static str>) {
     (String::from_utf8_lossy(&out).into_owned(), hits)
 }
 
+/// Rule ids that match anywhere in `text`.
+pub fn rules_matching(text: &str) -> Vec<&'static str> {
+    redact(text).1
+}
+
+/// Builds a stored excerpt: redacted, then truncated to `EXCERPT_MAX` bytes on a char
+/// boundary.
+pub fn excerpt(text: &str) -> (Excerpt, Vec<&'static str>) {
+    let (mut clean, rules) = redact(text);
+    if clean.len() > EXCERPT_MAX {
+        let mut cut = EXCERPT_MAX;
+        while !clean.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        clean.truncate(cut);
+    }
+    (Excerpt(clean), rules)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -320,5 +348,16 @@ pub(crate) mod tests {
         let plain = "cargo test -p agentdog; skipped 2 tests; key: short; sk-short; fw_short; \
                      ABSKshort; bedrock-api-key-short; dfw_Q7xK2mP9vL4nR8sT1wY6zA; caf\u{e9}";
         assert_eq!(redact(plain), (plain.to_string(), vec![]));
+    }
+
+    #[test]
+    fn excerpt_truncates_after_redaction() {
+        let long = "\u{e9}".repeat(200);
+        let (e, rules) = excerpt(&long);
+        assert!(e.0.len() <= EXCERPT_MAX && rules.is_empty());
+        let secret = ["AK", "IA", "Z7Q2M4N6P8R0T1V3"].concat();
+        let (e, rules) = excerpt(&format!("{}{secret}", "x ".repeat(80)));
+        assert_eq!(rules, vec!["aws_access_key"]);
+        assert!(!e.0.contains("Z7Q2"), "{}", e.0);
     }
 }
