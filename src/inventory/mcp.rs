@@ -12,10 +12,17 @@
 //! the runner table does not know reports no package, pin `unresolved`. `findings` raises
 //! `mcp.unpinned_launch` for a runner launch with no exact version, and
 //! `package.advisory_match` for an npm-runner package whose exact version is in
-//! `catalog::ADVISORIES`. Tool-definition drift is not covered.
+//! `catalog::ADVISORIES`. Each server also carries `launch`, a SHA-256 of its program and
+//! arguments (or URL), which is never rendered.
+//! Drift (#8, research gap 3) lives in `drift`: the launch hash, a hash per tool
+//! definition from an MCP `tools/list` result, and the version, digest and registry of
+//! MCP-server lockfile entries, each compared with `mcp-baseline.json`.
 //! Test: `package_specs_classify_pins`, `runner_flags_find_the_package`,
-//! `servers_keep_names_and_drop_values`, and the `mcp_*` fixtures in `tests/inventory.rs`.
+//! `servers_keep_names_and_drop_values`, `launch_hash_tracks_command_and_args`, and the
+//! `mcp_*` fixtures in `tests/inventory.rs`.
 // See #19
+
+pub mod drift;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -206,6 +213,8 @@ pub struct Server {
     pub version: Option<String>,
     pub pin: Pin,
     ecosystem: Option<Ecosystem>,
+    /// #8: `sha256:<hex>` of the launch (program and arguments, or URL); baseline only.
+    pub launch: Option<String>,
 }
 
 /// The harness of a config-table path whose servers are listed, if any.
@@ -242,6 +251,8 @@ fn server(harness: &'static str, path: &Path, name: &str, def: &Value) -> Server
     if let Some(args) = def.get("args").and_then(Value::as_array) {
         words.extend(args.iter().filter_map(Value::as_str));
     }
+    // #8: the whole launch is hashed for drift; no part of it is kept.
+    let launch_hash = launch_hash(command, &words, def.get("url").and_then(Value::as_str));
     let launch = program.as_deref().and_then(|p| runner(p, &words));
     let (package, version, pin, ecosystem) = match launch {
         None => (None, None, Pin::NotRunner, None),
@@ -259,7 +270,19 @@ fn server(harness: &'static str, path: &Path, name: &str, def: &Value) -> Server
         version,
         pin,
         ecosystem,
+        launch: launch_hash,
     }
+}
+
+/// SHA-256 of a launch: the command line words, or the URL of a remote server, joined by
+/// NUL. `None` for an entry with neither.
+fn launch_hash(command: &str, args: &[&str], url: Option<&str>) -> Option<String> {
+    let mut parts: Vec<&str> = command.split_whitespace().take(1).collect();
+    parts.extend(args);
+    if parts.is_empty() {
+        parts.extend(url);
+    }
+    (!parts.is_empty()).then(|| crate::event::sha256_hex(parts.join("\0").as_bytes()))
 }
 
 /// The last path component of a command token, when it is a plain program name.
@@ -633,7 +656,18 @@ mod tests {
             !dump.contains("fake-token") && !dump.contains("h.invalid"),
             "{dump}"
         );
+        assert!(got.iter().all(|s| s.launch.is_some()));
         assert!(servers("x", path, b"[1]").is_none());
         assert!(servers("x", path, b"{").is_none());
+    }
+
+    #[test]
+    fn launch_hash_tracks_command_and_args() {
+        let a = launch_hash("npx", &["-y", "pkg@1.0.0"], None);
+        assert_eq!(a, launch_hash("npx", &["-y", "pkg@1.0.0"], None));
+        assert_ne!(a, launch_hash("npx", &["-y", "pkg@1.0.1"], None));
+        assert_ne!(a, launch_hash("bunx", &["-y", "pkg@1.0.0"], None));
+        assert!(launch_hash("", &[], Some("https://h.invalid")).is_some());
+        assert_eq!(launch_hash("", &[], None), None);
     }
 }
