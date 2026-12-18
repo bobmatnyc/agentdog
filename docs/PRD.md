@@ -35,6 +35,8 @@ Rules for V1:
 
 Agentdog helps you investigate prompt injection and credential exposure. A suspicious instruction, an agent action and subsequent provider usage are separate observations. Preserve those distinctions when reporting what happened. [Threat guide](agent/ai-threats.md)
 
+Attacks on hosted services and CI runners are out of scope, because Agentdog sees only the machine it runs on. CamoLeak (row 18 of [agentic attacks](research/agentic-attacks.md)) is the example: a hidden pull request comment made a hosted assistant leak private repository content, and nothing happened on the host. For that class, "no findings" is not a safety claim.
+
 Provider account monitoring is optional and must use a dedicated credential with provider-enforced read-only grants. Use the narrowest available scope. Keep management credentials separate from inference credentials, prompts, incident files and website configuration. The first integration reads OpenRouter activity on demand. Additional providers require a documented read-only permission for the specific data collected.
 
 ## Privacy and control
