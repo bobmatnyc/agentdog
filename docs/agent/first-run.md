@@ -139,6 +139,11 @@ One list. Nothing here is in V1 unless approved.
 5. OS-authentication gate on settings writes: new platform code path (macOS authentication, a Linux equivalent) and the settings-protection model it implies.
 6. Rate table: a shipped or user-maintained price table to show a known price.
 7. Codex assistance: a Codex adapter that is provably tool-less. It does not exist; the current adapter is `unavailable`.
+   Issue 42 gate, checked 2026-12-17 against codex-cli 0.171.0: not met, so Codex stays `unavailable`. Method: `codex exec` run in a temp `CODEX_HOME` against a fake Responses server on `127.0.0.1` that returns forged tool calls; no real login or config was used. Findings:
+   - `--disable shell_tool --disable unified_exec` (and the other tool features in `codex features list`), `-c web_search="disabled"` and `--sandbox read-only` make Codex refuse forged `exec_command`, `shell`, `view_image` and `web_search` calls (`unsupported call: ...`).
+   - With the default model (`gpt-6.2-sol`), the request carries no `tools` field, but the instructions declare `apply_patch` and `exec` as code-mode tools. A forged `apply_patch` call is handled and stopped only by the sandbox (`patch rejected: writing is blocked by read-only sandbox`). No documented flag removes it: `--strict-config` rejects `include_apply_patch_tool`, `tools.apply_patch` and `apply_patch_tool_type`, and `apply_patch_freeform` is a removed feature.
+   - With `gpt-5.2`, `gpt-5-codex` or `gpt-5.1-codex-max`, every forged call is refused, but the request still declares `request_user_input`; no flag removes it.
+   - The offline check uses Codex's bundled model metadata. A signed-in run can load model metadata from the service, which may set a different tool mode, so an offline proof does not bind the real call.
 8. New `lstat` of the Claude and Codex config directories: read-only, no new store; listed because it widens detection beyond the inventory and `models` paths.
 
 ## 6. Contract with the website page
