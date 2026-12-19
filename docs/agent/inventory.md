@@ -1,6 +1,6 @@
 # `agentdog inventory`
 
-Lists installed agent skills, global npm packages and agent CLI launchers. Raises a finding for a package whose exact version matches a malicious-release advisory, and for a skill that is new or changed since the recorded baseline. Tracks agent and MCP config files by path and hash, and checks rules files for hidden characters (see [Config files](#config-files)). Lists the MCP servers those files configure and flags a launch with no exact version (see [MCP servers](#mcp-servers)).
+Lists installed agent skills, global npm packages and agent CLI launchers. Raises a finding for a package whose exact version matches a malicious-release advisory, and for a skill that is new or changed since the recorded baseline, naming each changed, added or removed file in its folder (see [Skill folders](#skill-folders)). Tracks agent and MCP config files by path and hash, and checks rules files for hidden characters (see [Config files](#config-files)). Lists the MCP servers those files configure and flags a launch with no exact version (see [MCP servers](#mcp-servers)).
 
 ## Usage
 
@@ -15,8 +15,9 @@ Exit codes: 0 when at least one root was scanned, including with gaps or finding
 
 ## What it reads
 
-- Directory listings of each root, one level deep (two for `@scope` npm directories).
+- Directory listings of each root, one level deep (two for `@scope` npm directories), and of each skill directory.
 - `SKILL.md` in each skill directory: only the front-matter `name` and `version` (top level, or `version` under `metadata:`) are kept. The rest of the file is streamed into a SHA-256 hash and dropped.
+- Every other file in each skill directory, at any depth up to 8: streamed into a SHA-256 hash and dropped (see [Skill folders](#skill-folders)).
 - `package.json` in each npm package: only `name`, `version` and the `bin` names are kept. The file is hashed.
 - Launchers in bin directories named in `src/inventory/catalog.rs`: file type, mode and a SHA-256 hash. No version, because a version would need the binary to run.
 - Agent and MCP config files at the fixed paths listed under [Config files](#config-files): streamed into a SHA-256 hash. Only rules files and MCP server files are kept in memory, for the hidden-character check and the server list, and then dropped.
@@ -29,11 +30,11 @@ Each link is resolved one hop at a time with `lstat` and `readlink`, at most 8 h
 1. **Deny list.** A target under a deny root is refused with `sensitive_path`. The built-in rows are `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.netrc` and `~/Library/Keychains`. Any `.config/<name>` whose name contains "token" is also denied; both names compare in any case. A deny root matches by path and by file identity: its `(st_dev, st_ino)` is recorded at startup, as given and resolved, and every ancestor of a target is `lstat`ed before an open. A case variant such as `~/.SSH` on a case-insensitive volume, or a firmlink spelling, still matches. `--deny-root` adds rows. A scan root inside a deny root is not listed.
 2. **Allowed roots.** Otherwise the target must sit under a scan root or an allow root, or it is refused with `outside_roots`. The default bin roots are `$NPM_CONFIG_PREFIX/bin` (when set), `~/.local/bin`, `~/.npm-global/bin`, `/usr/local/bin`, `/opt/homebrew/bin` and `/usr/bin`. The default allow rows are `~/.local`, `/usr/local` and `/opt/homebrew`, so a launcher in a default bin root that links into a native installer's `~/.local/share/<client>/versions/` or a Homebrew `Cellar` or `Caskroom` is found. The home directory as a whole is not allowed: a skill linked to a checkout elsewhere under home needs `--allow-root`.
 
-A manifest (`SKILL.md`, `package.json`) that is itself a link is never opened. It is reported as `sensitive_path` when its target is in a denied location, otherwise `linked_manifest`. A linked skill or package directory is fine; only the manifest file must be a regular file.
+A manifest (`SKILL.md`, `package.json`) that is itself a link is never opened. It is reported as `sensitive_path` when its target is in a denied location, otherwise `linked_manifest`. A linked skill or package directory is fine; only the manifest file must be a regular file. Links inside a skill folder have their own rule (see [Skill folders](#skill-folders)).
 
 The file is opened from `/` with `O_NOFOLLOW` on every component, so a link swapped in after the check fails the open with `changed_during_scan`.
 
-A path check cannot see a hard link: a manifest or launcher hard-linked to a file in a denied location has a clean path. So after the open, the link count of the open file is read with `fstat`. A manifest or launcher with more than one link is not read or hashed and is reported as `hard_linked` (issue 13). Like every gap other than an oversize launcher, it makes first-run coverage `degraded`.
+A path check cannot see a hard link: a manifest or launcher hard-linked to a file in a denied location has a clean path. So after the open, the link count of the open file is read with `fstat`. A manifest, launcher, config file or skill file with more than one link is not read or hashed and is reported as `hard_linked` (issue 13). Like every gap other than an oversize launcher, it makes first-run coverage `degraded`.
 
 ## What it never does
 
@@ -65,22 +66,61 @@ Fixed per run: 2,000 files hashed, 256 MiB hashed, 64 MiB per file, 1 MiB per `p
 ## Output
 
 - `items`: one per canonical target. `aliases` lists every directory entry that reached it, with `linked` and `hops`.
-- `findings`: `package.advisory_match`, `skill.unknown_provenance`, `skill.changed_since_baseline`, the config rules `config.added`, `config.changed`, `config.removed` and `config.hidden_character` (see [Config files](#config-files)), and `mcp.unpinned_launch` (see [MCP servers](#mcp-servers)).
+- `findings`: `package.advisory_match`, `skill.unknown_provenance`, `skill.changed_since_baseline` (its `SKILL.md`), `skill.file_changed`, `skill.file_added` and `skill.file_removed` (see [Skill folders](#skill-folders)), the config rules `config.added`, `config.changed`, `config.removed` and `config.hidden_character` (see [Config files](#config-files)), and `mcp.unpinned_launch` (see [MCP servers](#mcp-servers)).
 - `config`: `baseline` (`status` as for `baseline.status`, plus `files` when loaded) and `files`, each tracked config file's `path` and `class`. No hash is printed. `--text` prints `config files: <n>  config baseline: <status>`.
 - `mcp_servers`: one row per configured MCP server (see [MCP servers](#mcp-servers)). `--text` prints `mcp servers: <n>` and one `MCP` line per server.
-- `gaps`: path and reason. Reasons: `dangling`, `cycle`, `outside_roots`, `sensitive_path`, `linked_manifest`, `permission_denied`, `too_deep`, `not_regular_file`, `not_directory`, `changed_during_scan`, `io_error`, `file_budget`, `byte_budget`, `time_budget`, `dir_entry_cap`, `root_cap`, `over_size_cap`, `invalid_manifest`, `identity_mismatch`, `missing_manifest`, `unset_env`, `hard_linked`.
+- `gaps`: path and reason. Reasons: `dangling`, `cycle`, `outside_roots`, `sensitive_path`, `linked_manifest`, `permission_denied`, `too_deep`, `not_regular_file`, `not_directory`, `changed_during_scan`, `io_error`, `file_budget`, `byte_budget`, `time_budget`, `dir_entry_cap`, `root_cap`, `over_size_cap`, `invalid_manifest`, `identity_mismatch`, `missing_manifest`, `unset_env`, `hard_linked`, `not_in_baseline`.
 - `adapter_gaps`: one entry per discovered agent harness (launcher or npm package) that agentdog has no log adapter for, with `harness`, `name`, `reason` (`no_adapter`), `text` (for example `Cursor: installed, no adapter`) and `found`, the entry paths that found it. No harness has an adapter yet, so every discovered harness is listed. The adapter marker is per entry in `src/inventory/catalog.rs` (issue 18).
 - `adapter_priority`: the planned adapter order, `Cursor`, `Copilot`, `Gemini CLI`.
 - `links`: count of link entries, how many resolved, and unresolved counts by reason.
 - `coverage`: `ok` only when there is no gap and no adapter gap; otherwise `degraded`. `--text` prints each adapter gap as `GAP no_adapter <text> (<paths>)`, followed by the adapter priority line.
 - `roots`: every scan root with `scanned`, `absent` or `gap`, and every allow and deny root.
 - `baseline.status`: `not_configured`, `first_run`, `loaded` or `unreadable`.
+- `skill_files.baseline`: the same states for the skill folder section. `--text` prints `skill files: <n>  skill files baseline: <status>`.
+
+Paths and names come from untrusted directories. `--text` escapes control and invisible formatting characters as `\u{..}`; JSON escapes them as `\uXXXX`.
 
 ## Baseline
 
-The first run with `--state-dir` writes the canonical path and hash of every hashed skill and every config file, and reports `first_run` (`baseline.status` and `config.baseline.status`) with no provenance or config change findings. Later runs compare against it and never rewrite it. A baseline written before config tracking has no `config` section: the next run adds one, keeps the skill section as it was, and reports `config.baseline.status` `first_run`. To accept the current state, delete `inventory-baseline.json`.
+The first run with `--state-dir` writes the canonical path and hash of every hashed skill, every file in its folder and every config file, and reports `first_run` (`baseline.status`, `skill_files.baseline.status` and `config.baseline.status`) with no provenance or change findings. Later runs compare against it and never rewrite it. A baseline written before config tracking has no `config` section: the next run adds one, keeps the skill section as it was, and reports `config.baseline.status` `first_run`. A baseline written before skill folders were hashed (v0.8.1 and earlier) has no `skill_files` section and is treated the same way: the next run records the folders, reports `skill_files.baseline.status` `first_run`, and gives each skill whose `SKILL.md` matches the provenance `first_run`, not `baseline`. Changes made to other files before that run cannot be seen. To accept the current state, delete `inventory-baseline.json`.
 
-The hash covers `SKILL.md` only, not other files in the skill directory.
+A baseline file is at most 4 MiB. A skill folder whose file list does not fit is recorded as not read, with an `over_size_cap` gap on the folder; the smallest folders are kept. If the rest does not fit, nothing is written and the baseline file is the gap.
+
+## Skill folders
+
+Issue 70. `content_hash` covers a skill's `SKILL.md`. Every other file in the skill directory gets a hash of its own in the baseline. These hashes are not printed.
+
+**What is read.** No entry is skipped by name: dot-named files and directories, `.git` and `.DS_Store` included, are read like any other. Each entry is one of:
+
+- a regular file: hashed, unless it has more than one hard link (`hard_linked`);
+- a directory: entered, unless it is in a denied location (`sensitive_path`);
+- a link: resolved and checked by the rules in [Where links may lead](#where-links-may-lead). A link to a regular file is hashed under the link's own path. A link to a directory is never entered and is a `linked_manifest` gap, so a link cycle ends there;
+- anything else (FIFO, socket, device): a `not_regular_file` gap.
+
+Links inside a skill folder are not counted in `links`. Empty directories, file modes and link targets are not tracked. A skill whose `SKILL.md` is missing, linked or hard-linked is a gap and its folder is not read.
+
+**Bounds.** The limits and budgets are those of the whole run (see [Limits](#limits)). In a skill folder, every entry counts as a candidate, so a directory lists at most 256 of them. The 4,096 raw entries apply to a skill folder as a whole, and 65,536 to all skill folders together. Directories are entered to 8 levels below the skill folder; a deeper one is a `too_deep` gap.
+
+Skill folders are read last, after every root and the config scan, so they use only budget that nothing else needed. The folder needing the smallest share of the file or byte limit is read first, and linked files after all plain files, so a very large skill runs only itself out of budget. Each path not read is a gap with its reason.
+
+**Findings** (medium), one per file, with `name` (the skill's directory name), `skill_path`, `file` (relative to it) and `path`, never a hash:
+
+- `skill.file_changed`: the hash differs from the baseline.
+- `skill.file_added`: the file is not in the baseline.
+- `skill.file_removed`: a baseline file is gone.
+
+In `file`, `\` is written `\\` and a byte that is not UTF-8 `\xNN`.
+
+A path not read this run, or below a directory not fully listed, is never reported removed or changed. A path the baseline could not read is never reported added: it is a `not_in_baseline` gap on every run until the baseline is deleted and recorded again. When more than 64 paths of a skill were not read, the baseline records its whole folder that way. A new skill raises `skill.unknown_provenance`, not a finding per file.
+
+**Per item.** `files` holds `hashed` and `complete` (`false` when any path in the folder was not read). `provenance` covers the whole skill:
+
+- `baseline`: every file was read now and in the baseline, and all match.
+- `changed_since_baseline`: `SKILL.md` or another file differs.
+- `new_since_baseline`: the skill is not in the baseline.
+- `unknown`: no difference was found, but part of the skill could not be compared.
+- `first_run`: recorded this run.
+- `unrecorded`: no `--state-dir`.
 
 ## Config files
 

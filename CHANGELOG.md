@@ -6,6 +6,7 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- `inventory` hashes every file in a skill folder, not only `SKILL.md`, and names each file changed, added or removed since the baseline (`skill.file_changed`, `skill.file_added`, `skill.file_removed`). The existing limits are shared; every path not read is a gap, and a partly read skill has provenance `unknown`. An existing baseline gains the folder hashes on the next run, which reports `first_run` for them. ([#70](https://github.com/bobmatnyc/agentdog/issues/70))
 - `agentdog run`, the phase A sampler: tails Claude Code transcripts and an optional hook-event log by file identity and offset (rotation, truncation and partial lines handled), classifies each tool call as requested, denied, executed or unknown, and keeps events in a 100 MiB store with incident deduplication and a single-instance lock. `agentdog events` prints the store. No tool input, tool output, prompt or config value is stored. ([#8](https://github.com/bobmatnyc/agentdog/issues/8))
 - The sampler re-runs the inventory config check against `inventory-baseline.json` on a timer, evaluates a newly seen repository's Claude Code hook commands, MCP auto-approval and base-URL overrides before enrolling it, and reports MCP drift: a changed launch, changed tool definitions from a saved `tools/list` result, and a new digest or registry for an MCP-server lockfile entry. ([#8](https://github.com/bobmatnyc/agentdog/issues/8))
 - `scripts/sample-usage.sh` samples a running sampler's CPU and RSS and reports against the idle gate. ([#8](https://github.com/bobmatnyc/agentdog/issues/8))
@@ -16,6 +17,7 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 ### Fixed
 
+- `inventory --json` escapes invisible formatting characters, such as bidirectional overrides, in file names and paths; `--text` also escapes line separators and Unicode tag characters. ([#70](https://github.com/bobmatnyc/agentdog/issues/70))
 - The `explain` receipt withholds the home directory and the user name from `transport.path`, `transport.version`, `managed_policy` paths and `error.detail`, with the plugin-list path rule; the first-run assist report does the same for its `transport.path` and `detail`. ([#63](https://github.com/bobmatnyc/agentdog/issues/63))
 
 ## [0.8.1] - 2026-12-15

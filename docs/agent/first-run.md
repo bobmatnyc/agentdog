@@ -69,7 +69,7 @@ Zero model tokens, no network, no stored grant. Monitoring is whatever the rules
 | Need | Existing command or rule |
 | --- | --- |
 | Host pressure | `agentdog health` |
-| Agent-tool and skill changes | `agentdog inventory --state-dir DIR`: `package.advisory_match`, `skill.unknown_provenance`, `skill.changed_since_baseline` |
+| Agent-tool and skill changes | `agentdog inventory --state-dir DIR`: `package.advisory_match`, `skill.unknown_provenance`, `skill.changed_since_baseline`, `skill.file_changed`, `skill.file_added`, `skill.file_removed` |
 | Incident evidence, redacted | `agentdog explain --incident FILE` with provider `off` |
 | Model use on the machine | `agentdog models` |
 | Credential redaction | `src/redact.rs` rule families |
