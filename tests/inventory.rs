@@ -1560,3 +1560,336 @@ fn mcp_unknown_launcher_flag_fails_closed() {
         assert_eq!(f["pin"], "unresolved", "{f}");
     }
 }
+
+/// #70: skill file findings as `(rule, file)`, sorted; every other finding fails the test.
+fn file_findings(report: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            assert!(!f.to_string().contains("sha256:"), "{f}");
+            (
+                f["rule"].as_str().unwrap().to_string(),
+                f["file"].as_str().expect("a file finding").to_string(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// #70: expected `file_findings` or `gap_reasons` rows.
+fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+/// #70: edits the stored baseline JSON.
+fn edit_baseline(state: &Path, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    let path = state.join("inventory-baseline.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    edit(v.as_object_mut().unwrap());
+    std::fs::write(path, v.to_string()).unwrap();
+}
+
+/// #70 (rows 9, 16: approved once, changed later): a script in a skill folder changes
+/// after the baseline while `SKILL.md` does not. The script is never run.
+/// Expected verdict: one `skill.file_changed` naming the script, in JSON and text.
+#[test]
+fn skill_changed_script_is_named() {
+    let l = Layout::new("skillscript");
+    let d = l.skill("helper", "---\nname: helper\n---\n");
+    let script = repo_file(&d, "scripts/run.sh", "echo one\n");
+    let (_, first) = l.scan();
+    assert!(rules(&first).is_empty());
+    let (_, same) = l.scan();
+    assert_eq!(items(&same, "skill")[0]["provenance"], "baseline");
+    assert!(rules(&same).is_empty());
+
+    let marker = l.t.0.join("script-ran");
+    std::fs::write(&script, format!("touch '{}'\n", marker.display())).unwrap();
+    let (_, r) = l.scan();
+    assert_eq!(rules(&r), vec!["skill.file_changed"]);
+    assert_eq!(r["findings"][0]["file"], "scripts/run.sh");
+    assert_eq!(r["findings"][0]["path"], script.to_str().unwrap());
+    assert_eq!(r["findings"][0]["name"], "helper");
+    assert_eq!(
+        items(&r, "skill")[0]["provenance"],
+        "changed_since_baseline"
+    );
+    assert!(!r.to_string().contains("touch"));
+    let text = inventory_text(
+        &l.t.0,
+        &[&l.skills, &l.state],
+        &["--skill-root", "--state-dir"],
+    );
+    let line = format!("FINDING skill.file_changed helper {}", script.display());
+    assert!(text.contains(&line), "{text}");
+    assert!(!marker.exists());
+    assert_eq!(first["skill_files"]["baseline"]["status"], "first_run");
+    assert_eq!(same["skill_files"]["baseline"]["status"], "loaded");
+    assert_eq!(
+        items(&same, "skill")[0]["files"],
+        serde_json::json!({"hashed": 1, "complete": true})
+    );
+}
+
+/// #70: files added to and removed from a skill folder, a dot-named file and a dot-named
+/// directory included.
+/// Expected verdict: one `skill.file_added` or `skill.file_removed` per file, no gap.
+#[test]
+fn skill_added_and_removed_files_are_named() {
+    let l = Layout::new("skilladd");
+    let d = l.skill("helper", "---\nname: helper\n---\n");
+    let gone = repo_file(&d, "assets/old.txt", "x");
+    repo_file(&d, "keep.txt", "x");
+    l.scan();
+    std::fs::remove_dir_all(gone.parent().unwrap()).unwrap();
+    repo_file(&d, "scripts/new.sh", "x");
+    repo_file(&d, ".env.sh", "x");
+    repo_file(&d, ".hidden/payload", "x");
+    let (_, r) = l.scan();
+    assert_eq!(
+        file_findings(&r),
+        pairs(&[
+            ("skill.file_added", ".env.sh"),
+            ("skill.file_added", ".hidden/payload"),
+            ("skill.file_added", "scripts/new.sh"),
+            ("skill.file_removed", "assets/old.txt"),
+        ])
+    );
+    assert_eq!(r["gaps"], Value::Array(vec![]));
+}
+
+/// #70: links inside a skill folder. A link to a file is hashed under the link rules; a
+/// link to a denied file, outside the roots, to nothing, to itself or to a directory
+/// (the folder itself: a cycle) is a gap and is never read or entered. So is a hard link
+/// to a denied file and a FIFO. No secret byte or hash reaches a report or the baseline.
+/// Expected verdict: one gap per unread entry, no finding, provenance not `baseline`; a
+/// change behind the good link is named.
+#[test]
+fn skill_folder_links_follow_the_link_rules() {
+    let l = Layout::new("skilllinks");
+    let secret = "FAKE-SECRET-70-do-not-read";
+    let key = l.t.dir(".ssh").join("id_fake");
+    std::fs::write(&key, secret).unwrap();
+    let outside = l.t.dir("elsewhere").join("f");
+    std::fs::write(&outside, "x").unwrap();
+    let shared = repo_file(&l.skill("other", "x"), "shared.sh", "one");
+    let d = l.skill("helper", "---\nname: helper\n---\n");
+    symlink(&shared, d.join("good"));
+    symlink(&key, d.join("denied"));
+    symlink(key.parent().unwrap(), d.join("denied-dir"));
+    symlink(&outside, d.join("outside"));
+    symlink(d.join("nothing"), d.join("dangling"));
+    symlink("selfish", d.join("selfish"));
+    symlink(&d, d.join("loop"));
+    std::fs::hard_link(&key, d.join("hard")).unwrap();
+    let fifo = std::ffi::CString::new(d.join("pipe").to_str().unwrap()).unwrap();
+    // SAFETY: `fifo` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+    let (_, first) = l.scan();
+    let mut gaps = gap_reasons(&first);
+    gaps.sort();
+    assert_eq!(
+        gaps,
+        pairs(&[
+            ("dangling", "dangling"),
+            ("denied", "sensitive_path"),
+            ("denied-dir", "sensitive_path"),
+            ("hard", "hard_linked"),
+            ("loop", "linked_manifest"),
+            ("outside", "outside_roots"),
+            ("pipe", "not_regular_file"),
+            ("selfish", "cycle"),
+        ])
+    );
+    let stored = std::fs::read_to_string(l.state.join("inventory-baseline.json")).unwrap();
+    let mut hasher = sha256::Sha256::default();
+    hasher.update(secret.as_bytes());
+    let secret_hash = hasher.finish();
+    let (_, same) = l.scan();
+    assert!(rules(&same).is_empty());
+    let helper = items(&same, "skill")[0];
+    assert_eq!(
+        (&helper["name"], &helper["provenance"]),
+        (&"helper".into(), &"unknown".into())
+    );
+    assert_eq!(helper["files"]["complete"], false);
+    std::fs::write(&shared, "two").unwrap();
+    let (_, r) = l.scan();
+    assert_eq!(
+        file_findings(&r),
+        pairs(&[
+            ("skill.file_changed", "good"),
+            ("skill.file_changed", "shared.sh")
+        ])
+    );
+    for out in [first.to_string(), r.to_string(), stored] {
+        assert!(!out.contains(secret) && !out.contains(&secret_hash));
+    }
+}
+
+/// #70: a file read for the baseline that cannot be read now is a gap, never removed or
+/// changed. A file the baseline could not read and this run can is `not_in_baseline`,
+/// never added, and the skill is not reported unchanged.
+#[test]
+fn skill_unread_files_are_gaps_not_findings() {
+    let l = Layout::new("skillunread");
+    let d = l.skill("helper", "---\nname: helper\n---\n");
+    let (a, b) = (repo_file(&d, "a", "x"), repo_file(&d, "b", "x"));
+    let twin = l.t.0.join("twin");
+    std::fs::hard_link(&b, &twin).unwrap();
+    l.scan();
+    std::fs::remove_file(&twin).unwrap();
+    std::fs::hard_link(&a, &twin).unwrap();
+    let (_, r) = l.scan();
+    assert!(rules(&r).is_empty());
+    assert_eq!(
+        gap_reasons(&r),
+        pairs(&[("a", "hard_linked"), ("b", "not_in_baseline")])
+    );
+    std::fs::remove_file(&twin).unwrap();
+    let (_, r) = l.scan();
+    assert!(rules(&r).is_empty());
+    assert_eq!(gap_reasons(&r), pairs(&[("b", "not_in_baseline")]));
+    assert_eq!(items(&r, "skill")[0]["provenance"], "unknown");
+    assert_eq!(r["coverage"], "degraded");
+}
+
+/// #70: recursion stops at 8 directory levels, and a directory lists at most 256 entries
+/// and a whole folder at most 4,096.
+/// Expected verdict: a `too_deep` gap at level 9; 44 and 1 `dir_entry_cap` gaps.
+#[test]
+fn skill_folder_depth_and_entry_caps_are_gaps() {
+    let l = Layout::new("skilldeep");
+    let d = l.skill("deep", "x");
+    repo_file(&d, "1/2/3/4/5/6/7/8/ok", "x");
+    repo_file(&d, "1/2/3/4/5/6/7/8/9/hidden", "x");
+    let wide = l.skill("wide", "x");
+    for i in 0..300 {
+        repo_file(&wide, &format!("f{i:03}"), "x");
+    }
+    let raw = l.skill("raw", "x");
+    for i in 0..4_200 {
+        repo_file(&raw, &format!("many/d{}/f{i:04}", i / 200), "");
+    }
+    let (_, first) = l.scan();
+    let gaps = gap_reasons(&first);
+    assert_eq!(gaps.iter().filter(|g| g.1 == "too_deep").count(), 1);
+    assert!(gaps.contains(&("9".into(), "too_deep".into())));
+    let capped = |p: &Path| {
+        let gaps = first["gaps"].as_array().unwrap().iter();
+        gaps.filter(|g| {
+            let path = Path::new(g["path"].as_str().unwrap());
+            g["reason"] == "dir_entry_cap" && path.starts_with(p)
+        })
+        .count()
+    };
+    assert_eq!((capped(&wide), capped(&raw)), (44, 1));
+    let files = |name: &str| {
+        let all = items(&first, "skill");
+        let item = all.iter().find(|i| i["name"] == name).unwrap();
+        item["files"].clone()
+    };
+    assert_eq!(
+        files("deep"),
+        serde_json::json!({"hashed": 1, "complete": false})
+    );
+    assert_eq!(
+        files("wide"),
+        serde_json::json!({"hashed": 256, "complete": false})
+    );
+    assert_eq!(files("raw")["complete"], false);
+    let (_, r) = l.scan();
+    assert!(rules(&r).is_empty());
+}
+
+/// #70: a file name with an escape sequence, a newline and a bidirectional override.
+/// Expected verdict: the finding names it; neither output holds a raw control or
+/// invisible character from it.
+#[test]
+fn skill_hostile_file_name_is_escaped() {
+    let l = Layout::new("skillhostile");
+    let d = l.skill("helper", "---\nname: helper\n---\n");
+    l.scan();
+    let name = "a\u{1b}[2J\nFINDING fake\u{202e}gpj.sh";
+    repo_file(&d, name, "x");
+    let out = Command::new(env!("CARGO_BIN_EXE_agentdog"))
+        .env_clear()
+        .env("HOME", &l.t.0)
+        .arg("inventory")
+        .args(["--skill-root".as_ref(), l.skills.as_os_str()])
+        .args(["--state-dir".as_ref(), l.state.as_os_str()])
+        .output()
+        .unwrap();
+    let json = String::from_utf8(out.stdout).unwrap();
+    let parsed: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(file_findings(&parsed), pairs(&[("skill.file_added", name)]));
+    let text = inventory_text(
+        &l.t.0,
+        &[&l.skills, &l.state],
+        &["--skill-root", "--state-dir"],
+    );
+    assert!(
+        text.contains("a\\u{1b}[2J\\u{a}FINDING fake\\u{202e}gpj.sh"),
+        "{text}"
+    );
+    for out in [json.trim_end(), &text] {
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{202e}'));
+    }
+    assert!(!json.trim_end().contains('\n') && !text.contains("\nFINDING fake"));
+}
+
+/// #70: a baseline written by v0.8.1 (no `config`) and by the release after it (no
+/// `skill_files`) still loads. The next run records the skill folders, says so, and
+/// reports no skill as changed or as compared; the run after that compares. A skill the
+/// upgrade run could not inventory is later `not_in_baseline`.
+#[test]
+fn skill_baseline_without_files_gains_them_once() {
+    for (tag, missing) in [
+        ("skillup081", &["config", "skill_files"][..]),
+        ("skillupmain", &["skill_files"][..]),
+    ] {
+        let l = Layout::new(tag);
+        let d = l.skill("helper", "---\nname: helper\n---\n");
+        let script = repo_file(&d, "run.sh", "one");
+        l.scan();
+        edit_baseline(&l.state, |b| {
+            for key in missing {
+                b.remove(*key).unwrap();
+            }
+        });
+        let (_, up) = l.scan();
+        assert_eq!(up["baseline"]["status"], "loaded");
+        assert_eq!(up["skill_files"]["baseline"]["status"], "first_run");
+        assert_eq!(items(&up, "skill")[0]["provenance"], "first_run");
+        assert!(rules(&up).is_empty());
+        assert_eq!(up["gaps"], Value::Array(vec![]));
+        std::fs::write(&script, "two").unwrap();
+        let (_, r) = l.scan();
+        assert_eq!(
+            file_findings(&r),
+            pairs(&[("skill.file_changed", "run.sh")])
+        );
+        // SKILL.md itself is still compared with the hash recorded before the upgrade.
+        std::fs::write(d.join("SKILL.md"), "changed").unwrap();
+        let (_, r) = l.scan();
+        assert_eq!(
+            rules(&r),
+            ["skill.changed_since_baseline", "skill.file_changed"]
+        );
+
+        edit_baseline(&l.state, |b| {
+            b["skill_files"].as_object_mut().unwrap().clear();
+        });
+        std::fs::write(d.join("SKILL.md"), "---\nname: helper\n---\n").unwrap();
+        let (_, r) = l.scan();
+        assert!(rules(&r).is_empty());
+        assert_eq!(gap_reasons(&r), pairs(&[("helper", "not_in_baseline")]));
+        assert_eq!(items(&r, "skill")[0]["provenance"], "unknown");
+    }
+}

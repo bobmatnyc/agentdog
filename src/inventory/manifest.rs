@@ -4,9 +4,10 @@
 //! control or invisible formatting characters planted to mislead a reader.
 //! What: `field` validates one string; `front_matter` keeps only `name` and `version`;
 //! `bin_names` lists executable names. Every other key is ignored.
-//! `printable` escapes a string for text output.
+//! `printable` escapes a string for text output, `json_escaped` a JSON document.
 //! Test: `front_matter_reads_only_name_and_version`, `bin_names_handle_string_and_object`,
-//! `printable_escapes_controls_and_invisible_characters`.
+//! `printable_escapes_controls_and_invisible_characters`,
+//! `json_escaped_keeps_the_document_and_hides_nothing`.
 // See #12
 
 use serde_json::Value;
@@ -32,7 +33,27 @@ pub fn field(raw: &str) -> Option<String> {
 fn invisible(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' | '\u{feff}')
+            | '\u{2060}'..='\u{2069}' | '\u{feff}'
+            // #70: file names are reported too; line separators and tag characters.
+            | '\u{2028}' | '\u{2029}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Escapes every invisible formatting character in a JSON document as `\uXXXX`. These
+/// occur only inside JSON strings, so the parsed document is the same, and a planted
+/// file name cannot reorder or hide text in a terminal.
+// #70: serde_json escapes only U+0000 to U+001F.
+pub fn json_escaped(doc: &str) -> String {
+    let mut out = String::with_capacity(doc.len());
+    for c in doc.chars() {
+        if invisible(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Escapes a string for terminal text output: `\` doubles, and every control or
@@ -113,6 +134,14 @@ mod tests {
         let input = format!("a{esc}[2Jb\nc\u{202e}d\\e");
         assert_eq!(printable(&input), "a\\u{1b}[2Jb\\u{a}c\\u{202e}d\\\\e");
         assert_eq!(printable("plain/path"), "plain/path");
+    }
+
+    #[test]
+    fn json_escaped_keeps_the_document_and_hides_nothing() {
+        let v = Value::String("a\u{202e}b\u{7f}\n\u{e0041}\u{e9}".into());
+        let out = json_escaped(&v.to_string());
+        assert_eq!(out, "\"a\\u202eb\\u007f\\n\\udb40\\udc41\u{e9}\"");
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), v);
     }
 
     #[test]

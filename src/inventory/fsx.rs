@@ -34,6 +34,7 @@ pub enum Reason {
     /// The canonical target lies in a credential location on the deny list.
     SensitivePath,
     /// A manifest (`SKILL.md`, `package.json`) is itself a link; it is never opened.
+    /// Also a link to a directory inside a skill folder; it is never entered (#70).
     LinkedManifest,
     /// The process may not stat, list or open the path.
     PermissionDenied,
@@ -71,6 +72,10 @@ pub enum Reason {
     /// tell where its bytes live; it is not read or hashed.
     // #13: a hard link to a denied file passes every path-based deny check.
     HardLinked,
+    /// A skill file that was not read when the baseline was recorded, so there is
+    /// nothing to compare it with.
+    // #70: without this, an upgrade or an earlier limit would read as "unchanged".
+    NotInBaseline,
 }
 
 impl Reason {
@@ -99,6 +104,7 @@ impl Reason {
             Reason::MissingManifest => "missing_manifest",
             Reason::UnsetEnv => "unset_env",
             Reason::HardLinked => "hard_linked",
+            Reason::NotInBaseline => "not_in_baseline",
         }
     }
 
