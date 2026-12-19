@@ -1893,3 +1893,52 @@ fn skill_baseline_without_files_gains_them_once() {
         assert_eq!(items(&r, "skill")[0]["provenance"], "unknown");
     }
 }
+
+/// #70: a skill subdirectory and a config directory that were read for the baseline
+/// cannot be listed now (skipped as root, which bypasses directory permissions).
+/// Expected verdict: one `permission_denied` gap each; nothing reported removed, and the
+/// skill is not reported unchanged.
+#[test]
+fn unlistable_directories_are_gaps_not_removals() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let l = Layout::new("unlistable");
+    let repo = l.t.dir("repo");
+    let hook = repo_file(&repo, ".claude/hooks/pre.sh", "x");
+    let d = l.skill("helper", "---\nname: helper\n---\n");
+    let script = repo_file(&d, "scripts/run.sh", "x");
+    let scan = || {
+        let args: [&Path; 3] = [&l.skills, &repo, &l.state];
+        inventory(
+            &l.t.0,
+            &args,
+            &["--skill-root", "--repo-root", "--state-dir"],
+        )
+        .1
+    };
+    assert_eq!(scan()["gaps"], Value::Array(vec![]));
+    let dirs = [hook.parent().unwrap(), script.parent().unwrap()];
+    let set = |mode| {
+        for dir in dirs {
+            let mut p = std::fs::metadata(dir).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut p, mode);
+            std::fs::set_permissions(dir, p).unwrap();
+        }
+    };
+    set(0o000);
+    let r = scan();
+    set(0o755);
+    assert!(rules(&r).is_empty(), "{:?}", r["findings"]);
+    assert_eq!(
+        gap_reasons(&r),
+        pairs(&[
+            ("hooks", "permission_denied"),
+            ("scripts", "permission_denied")
+        ])
+    );
+    let helper = items(&r, "skill")[0];
+    assert_eq!(helper["provenance"], "unknown");
+    assert_eq!(helper["files"]["complete"], false);
+}

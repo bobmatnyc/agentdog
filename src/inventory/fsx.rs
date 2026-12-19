@@ -8,7 +8,7 @@
 //! then reopens that canonical path from `/` with `openat(O_NOFOLLOW)` per component, so
 //! a link swapped in after the check fails the open instead of being followed.
 //! Test: `resolve_reports_each_link_reason`, `open_canonical_refuses_a_swapped_link`,
-//! `list_dir_reports_entry_types`.
+//! `list_dir_reports_entry_types`, `list_dir_reports_a_read_error`.
 // See #12
 
 use std::collections::HashSet;
@@ -375,7 +375,8 @@ pub type Entry = (OsString, Result<EntryType, Reason>);
 
 /// Lists an open directory, reading at most `max_raw` entries; `.` and `..` are skipped.
 ///
-/// Returns the entries sorted by name and whether the listing stopped at `max_raw`.
+/// Returns the entries sorted by name and whether the listing stopped at `max_raw`. A
+/// read error at any point is an `Err`: a partial listing is never returned as a whole.
 pub fn list_dir(dir: &File, max_raw: usize) -> Result<(Vec<Entry>, bool), Reason> {
     // SAFETY: dup of an open fd; fdopendir takes ownership of the duplicate.
     let dup = unsafe { libc::dup(dir.as_raw_fd()) };
@@ -390,15 +391,32 @@ pub fn list_dir(dir: &File, max_raw: usize) -> Result<(Vec<Entry>, bool), Reason
         unsafe { libc::close(dup) };
         return Err(Reason::from_io(&e));
     }
+    read_entries(dir, stream, max_raw)
+}
+
+/// Reads and closes `stream`, which the caller opened on a duplicate of `dir`.
+fn read_entries(
+    dir: &File,
+    stream: *mut libc::DIR,
+    max_raw: usize,
+) -> Result<(Vec<Entry>, bool), Reason> {
     // The duplicate shares the file offset with `dir`; start from the first entry.
     // SAFETY: `stream` is a live DIR*.
     unsafe { libc::rewinddir(stream) };
     let mut out = Vec::new();
     let mut truncated = false;
+    let mut failed = None;
     loop {
+        // #70: null means the end or an error, told apart only by errno; `entry_type`
+        // may have set it, so it is cleared before every call.
+        clear_errno();
         // SAFETY: `stream` is a live DIR*; readdir returns null at end or on error.
         let ent = unsafe { libc::readdir(stream) };
         if ent.is_null() {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(0) {
+                failed = Some(Reason::from_io(&e));
+            }
             break;
         }
         // SAFETY: `ent` points at a dirent whose d_name is NUL-terminated.
@@ -416,8 +434,24 @@ pub fn list_dir(dir: &File, max_raw: usize) -> Result<(Vec<Entry>, bool), Reason
     }
     // SAFETY: closes the DIR* and the duplicated fd it owns.
     unsafe { libc::closedir(stream) };
+    if let Some(r) = failed {
+        return Err(r);
+    }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((out, truncated))
+}
+
+/// Sets this thread's errno to 0.
+fn clear_errno() {
+    // SAFETY: both calls return a valid pointer to this thread's errno.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        *libc::__error() = 0;
+    }
 }
 
 /// `fstatat` without following, relative to the open directory.
@@ -535,6 +569,29 @@ mod tests {
         assert!(token.sensitive(Path::new("/h/.config/My-Token-Store/x")));
         assert!(token.sensitive(Path::new("/h/.CONFIG/TOKENS/x")));
         assert!(!token.sensitive(Path::new("/h/.config/tools/x")));
+    }
+
+    /// #70: `readdir` returns null for an error as for the end of the directory. The
+    /// stream's descriptor is replaced by `/dev/null`, so its first read fails; that must
+    /// be an error, not an empty listing.
+    #[test]
+    fn list_dir_reports_a_read_error() {
+        let t = Tmp::new("readerr");
+        std::fs::write(t.0.join("file"), b"").unwrap();
+        let dir = open_canonical(&t.0, true).unwrap();
+        let null = File::open("/dev/null").unwrap();
+        // SAFETY: the duplicate is handed to `fdopendir`, which owns it; `dup2` keeps
+        // that descriptor number open, and `read_entries` closes the stream.
+        let stream = unsafe {
+            let dup = libc::dup(dir.as_raw_fd());
+            let stream = libc::fdopendir(dup);
+            assert!(!stream.is_null());
+            assert_eq!(libc::dup2(null.as_raw_fd(), dup), dup);
+            stream
+        };
+        let failed = read_entries(&dir, stream, 10);
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(list_dir(&dir, 10).unwrap().0.len(), 1);
     }
 
     #[test]
