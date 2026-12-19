@@ -1942,3 +1942,29 @@ fn unlistable_directories_are_gaps_not_removals() {
     assert_eq!(helper["provenance"], "unknown");
     assert_eq!(helper["files"]["complete"], false);
 }
+
+/// #70: sibling skills named with the bytes 0xFE and 0xFF, which are not UTF-8 (macOS
+/// refuses such names). The same change is made in each.
+/// Expected verdict: each skill is compared on its own; two findings with two paths.
+#[cfg(target_os = "linux")]
+#[test]
+fn skills_with_undecodable_names_are_each_compared() {
+    use std::os::unix::ffi::OsStrExt;
+    let l = Layout::new("undecodable");
+    let dirs = [&b"\xfe"[..], b"\xff"].map(|n| l.skills.join(std::ffi::OsStr::from_bytes(n)));
+    for d in &dirs {
+        repo_file(d, "SKILL.md", "x");
+        repo_file(d, "run.sh", "one");
+    }
+    l.scan();
+    let (_, same) = l.scan();
+    assert_eq!(same["baseline"]["skills"], 2);
+    assert_eq!(same["skill_files"]["baseline"]["skills"], 2);
+    assert!(rules(&same).is_empty());
+    for d in &dirs {
+        repo_file(d, "run.sh", "two");
+    }
+    let (_, r) = l.scan();
+    assert_eq!(rules(&r), vec!["skill.file_changed"; 2]);
+    assert_ne!(r["findings"][0]["path"], r["findings"][1]["path"]);
+}

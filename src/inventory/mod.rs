@@ -426,12 +426,7 @@ fn skill_hashes(items: &BTreeMap<(ItemKind, PathBuf), Item>) -> baseline::Skills
     items
         .values()
         .filter(|i| i.kind == ItemKind::Skill)
-        .filter_map(|i| {
-            Some((
-                i.path.to_string_lossy().into_owned(),
-                i.content_hash.clone()?,
-            ))
-        })
+        .filter_map(|i| Some((skill_files::skill_key(&i.path), i.content_hash.clone()?)))
         .collect()
 }
 
@@ -444,7 +439,7 @@ fn provenance(item: &Item, baseline: &BaselineState) -> &'static str {
         BaselineState::Present(skills) => {
             match (
                 &item.content_hash,
-                skills.get(item.path.to_string_lossy().as_ref()),
+                skills.get(&skill_files::skill_key(&item.path)),
             ) {
                 (None, _) => "unknown",
                 (Some(_), None) => "new_since_baseline",
@@ -500,7 +495,7 @@ fn findings(scanner: &Scanner, baseline: &BaselineState) -> Vec<Value> {
                 out.push(json!({
                     "rule": rule, "severity": "medium", "name": item.name, "path": path,
                     "content_hash": item.content_hash,
-                    "baseline_hash": skills.get(path.as_ref()),
+                    "baseline_hash": skills.get(&skill_files::skill_key(&item.path)),
                 }));
             }
             ItemKind::CliLauncher => {}
@@ -595,10 +590,10 @@ impl Report {
         });
         match item.kind {
             ItemKind::Skill => {
-                let key = item.path.to_string_lossy();
-                let verdict = self.folders.get(&*key).copied();
+                let key = skill_files::skill_key(&item.path);
+                let verdict = self.folders.get(&key).copied();
                 v["provenance"] = json!(skill_provenance(item, &self.baseline, verdict));
-                if let Some(f) = self.skill_files.get(&*key) {
+                if let Some(f) = self.skill_files.get(&key) {
                     v["files"] = json!({"hashed": f.files.len(), "complete": f.unread.is_empty()});
                 }
             }

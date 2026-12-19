@@ -9,7 +9,7 @@
 //! plain files with the folder of the smallest demand first, then linked files. Nothing
 //! is skipped by name: an entry is hashed, entered, or a gap. `compare` names each file
 //! changed, added or removed, and turns what the baseline never read into gaps.
-//! Test: `shared_budget_serves_small_skills_first`, `keys_are_unique_and_printable`,
+//! Test: `skills_with_undecodable_names_stay_apart`, `shared_budget_serves_small_skills_first`, `keys_are_unique_and_printable`,
 //! `covered_matches_whole_components`, and the `skill_*` fixtures in `tests/inventory.rs`.
 // See #70
 
@@ -84,11 +84,7 @@ pub fn scan(scanner: &mut Scanner) -> SkillFiles {
             Err(r) => miss(scanner, root, &job.rel, r, folder),
         }
     }
-    roots
-        .iter()
-        .map(|r| r.to_string_lossy().into_owned())
-        .zip(folders)
-        .collect()
+    roots.iter().map(|r| skill_key(r)).zip(folders).collect()
 }
 
 /// Records a path that was not read: a gap in the report, and an unread entry that keeps
@@ -205,6 +201,15 @@ fn read(scanner: &mut Scanner, path: &Path, linked: bool) -> Result<Option<Strin
     }
     let file = fsx::open_canonical(&canonical, false).map_err(vanished)?;
     Ok(scanner.read_open(file, path, 0, false)?.0)
+}
+
+/// A canonical skill path as a unique baseline key. A UTF-8 path is its own key, as in
+/// every baseline so far. Any other path is its `key` behind a second `/`, which no
+/// canonical path starts with, so the two forms never meet.
+// #70: a lossy conversion gave `\xfe` and `\xff` one key and lost one skill's results.
+pub(super) fn skill_key(path: &Path) -> String {
+    path.to_str()
+        .map_or_else(|| format!("/{}", key(path)), str::to_string)
 }
 
 /// A relative path as a unique UTF-8 key: `\` doubles and a byte that is not UTF-8
@@ -346,6 +351,36 @@ mod tests {
         assert_eq!(k(b"a\xffb"), "a\\xffb");
         assert_eq!(k(b"a\\xffb"), "a\\\\xffb");
         assert_ne!(k(b"a\xff"), k(b"a\xfe"));
+    }
+
+    /// #70: sibling skills whose names are not UTF-8 keep a folder and a key each, apart
+    /// from a skill whose name spells the escape. The paths need not exist: macOS
+    /// refuses such names, and a folder that cannot be listed still has its own entry.
+    #[test]
+    fn skills_with_undecodable_names_stay_apart() {
+        use super::super::scan::Item;
+        let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
+        for name in [&b"\xfe"[..], b"\xff", b"\\xff", b"plain"] {
+            let path = Path::new("/nonexistent-agentdog").join(OsStr::from_bytes(name));
+            let item = Item {
+                kind: ItemKind::Skill,
+                name: "x".into(),
+                version: None,
+                location_class: "explicit_skills",
+                source: "skill_manifest",
+                harness: None,
+                path: path.clone(),
+                aliases: Vec::new(),
+                content_hash: Some("sha256:00".into()),
+                bins: Vec::new(),
+            };
+            scanner.items.insert((ItemKind::Skill, path), item);
+        }
+        let folders = scan(&mut scanner);
+        assert_eq!(folders.len(), 4, "{:?}", folders.keys());
+        assert!(folders.contains_key("/nonexistent-agentdog/plain"));
+        let hashes = super::super::skill_hashes(&scanner.items);
+        assert!(hashes.keys().eq(folders.keys()), "{:?}", hashes.keys());
     }
 
     #[test]
