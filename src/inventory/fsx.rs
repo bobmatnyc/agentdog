@@ -136,6 +136,18 @@ pub struct Resolved {
 /// Following a link a second time is a `Cycle`; more than `MAX_HOPS` links is `TooDeep`;
 /// a missing component is `Dangling`. The final component gets the same treatment.
 pub fn resolve(path: &Path) -> Result<Resolved, Reason> {
+    let mut unlimited = u64::MAX;
+    resolve_within(path, &mut unlimited).unwrap_or(Err(Reason::TooDeep))
+}
+
+/// `resolve` that takes the bytes of every path it looks up from `work`; `None` when
+/// that runs out first. The count is the same on every machine.
+// #76: one link can cost thousands of lookups, by long targets and by chains.
+pub fn resolve_within(path: &Path, work: &mut u64) -> Option<Result<Resolved, Reason>> {
+    resolve_counted(path, work).transpose()
+}
+
+fn resolve_counted(path: &Path, work: &mut u64) -> Result<Option<Resolved>, Reason> {
     if !path.is_absolute() {
         return Err(Reason::Dangling);
     }
@@ -151,6 +163,14 @@ pub fn resolve(path: &Path) -> Result<Resolved, Reason> {
             continue;
         }
         let candidate = current.join(&comp);
+        let cost = candidate.as_os_str().len() as u64;
+        if *work < cost {
+            *work = 0;
+            return Ok(None);
+        }
+        *work -= cost;
+        #[cfg(test)]
+        LOOKED_UP_IN_TEST.set(LOOKED_UP_IN_TEST.get() + cost);
         let meta = std::fs::symlink_metadata(&candidate).map_err(|e| Reason::from_io(&e))?;
         if meta.file_type().is_symlink() {
             if !seen.insert(candidate.clone()) {
@@ -171,10 +191,16 @@ pub fn resolve(path: &Path) -> Result<Resolved, Reason> {
             current = candidate;
         }
     }
-    Ok(Resolved {
+    Ok(Some(Resolved {
         canonical: current,
         hops,
-    })
+    }))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes of path that this thread looked up while resolving (#76).
+    pub static LOOKED_UP_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Pushes `path`'s components onto the stack so the first component pops first.
@@ -273,9 +299,13 @@ pub fn open_checked(
     want_dir: bool,
 ) -> Result<(File, Resolved), Reason> {
     let resolved = resolve(path)?;
-    policy.check(&resolved.canonical)?;
-    let file = open_canonical(&resolved.canonical, want_dir)?;
-    Ok((file, resolved))
+    Ok((open_resolved(&resolved, policy, want_dir)?, resolved))
+}
+
+/// The second half of `open_checked`: checks and opens what a path resolved to.
+pub fn open_resolved(r: &Resolved, policy: &Policy, want_dir: bool) -> Result<File, Reason> {
+    policy.check(&r.canonical)?;
+    open_canonical(&r.canonical, want_dir)
 }
 
 /// Opens the manifest `name` inside the canonical directory `dir`.

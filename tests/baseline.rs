@@ -61,8 +61,10 @@ impl Run {
 
     fn scan(&self) -> Value {
         let out = self.command().output().unwrap();
-        serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+        let r = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        assert_in_time(&r);
+        r
     }
 
     /// The first scan, which must write a baseline; its size.
@@ -81,6 +83,14 @@ impl Drop for Run {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// #76: fails a run the scan time limit cut short. It reads less than the test laid out,
+/// so a finding missing later would not show the cause.
+fn assert_in_time(r: &Value) {
+    let gaps = r["gaps"].as_array().unwrap().iter();
+    let cut = gaps.filter(|g| g["reason"] == "time_budget").count();
+    assert_eq!(cut, 0, "time_budget: the scan ran out of time, {cut} gaps");
 }
 
 /// Findings as `(rule, path)`, sorted.
@@ -337,8 +347,12 @@ fn peak_memory(t: &Run, mut cmd: Command) -> (u64, Value) {
     let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
     // SAFETY: both pointers are live, and nothing else waits for this child.
     let pid = unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) };
+    let json: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap_or_default();
+    // Before the status: a run with no time for any root exits 1. The sampler has no JSON.
+    if !json.is_null() {
+        assert_in_time(&json);
+    }
     assert_eq!((pid, status), (child.id() as i32, 0));
-    let json = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap_or_default();
     // Linux counts in KB, macOS in bytes.
     let unit = if cfg!(target_os = "linux") {
         1 << 10
@@ -370,9 +384,19 @@ fn many_unread_names_stay_small_in_memory() {
     cmd.args(["run", "--once", "--state-dir"]);
     cmd.arg(t.dir.join("state")).args(&t.args);
     let mb = peak_memory(&t, cmd).0;
+    // #76: the sampler reports the gaps of its config check only, not those of the scan
+    // before it that records the baseline. A cut there shows as a small baseline.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentdog"));
+    cmd.env_clear().env("HOME", t.dir.join("home"));
+    cmd.args(["events", "--limit", "100000", "--state-dir"]);
+    let events = cmd.arg(t.dir.join("state")).output().unwrap();
+    assert!(events.status.success());
+    let cut = String::from_utf8_lossy(&events.stdout).contains("time_budget");
+    assert!(!cut, "time_budget: the scan ran out of time");
     let size = std::fs::metadata(t.baseline()).unwrap().len();
     let names = 5 * 3 * 4_000;
-    assert!((names * 35..names * 36).contains(&size), "{size}");
+    assert!(size >= names * 35, "{size}: names missing, time_budget?");
+    assert!(size < names * 36, "{size}");
     println!("first run: {mb} MB");
     assert!(mb <= 200, "{mb} MB");
 }
@@ -448,8 +472,9 @@ fn concurrent_runs_leave_one_complete_baseline() {
         let runs: Vec<_> = (0..8).map(|_| start()).collect();
         for run in runs {
             let out = run.wait_with_output().unwrap();
-            assert!(out.status.success());
             let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_in_time(&r);
+            assert!(out.status.success());
             assert_eq!(findings(&r), [], "{r}");
             assert_eq!(r["gaps"], serde_json::json!([]));
         }
@@ -737,6 +762,70 @@ fn a_root_also_past_the_cap_is_not_unread() {
             assert_eq!(lost(&r), [], "{again}");
         }
     }
+}
+
+/// #76: 64 empty skill roots, then four past the root cap: one that does not exist, a link
+/// to nothing, an empty directory and a link behind a directory that cannot be entered.
+/// Expected verdict: a skill planted later in one of the first two is
+/// `skill.unknown_provenance`. In the others it is a `not_in_baseline` gap with its root.
+#[test]
+fn an_absent_root_past_the_cap_is_not_unread() {
+    let mut t = Run::new("t23");
+    for i in 0..64 {
+        let root = t.root("--skill-root", &format!("r{i}"));
+        std::fs::create_dir(root).unwrap();
+    }
+    for (link, target) in [("broken", "target"), ("behind", "shut/s")] {
+        std::os::unix::fs::symlink(target, t.dir.join(link)).unwrap();
+    }
+    for dir in ["there", "shut/s"] {
+        std::fs::create_dir_all(t.dir.join(dir)).unwrap();
+    }
+    for late in ["late", "broken", "there", "behind"] {
+        t.root("--skill-root", late);
+    }
+    chmod(&t.dir.join("shut"), 0o000);
+    let first = t.scan();
+    chmod(&t.dir.join("shut"), 0o755);
+    assert_eq!(first["baseline"]["written"], true);
+    for (late, real, absent) in [
+        ("late", "late", true),
+        ("broken", "target", true),
+        ("there", "there", false),
+        ("behind", "shut/s", false),
+    ] {
+        t.file(format!("{real}/evil/SKILL.md"), "x");
+        t.args.clear();
+        t.root("--skill-root", late);
+        let r = t.scan();
+        let (root, evil) = (t.dir.join(real), t.dir.join(real).join("evil"));
+        let (found, gaps) = if absent {
+            (rows(&[("skill.unknown_provenance", &evil)]), vec![])
+        } else {
+            (vec![], vec![(root, None), (evil, None)])
+        };
+        assert_eq!(findings(&r), found, "{late}");
+        assert_eq!(lost(&r), gaps, "{late}");
+    }
+}
+
+/// #76: a link to a folder without a `SKILL.md`, which gains one after the baseline.
+/// Expected verdict: the folder was no skill then, so it is `skill.unknown_provenance`,
+/// not a `not_in_baseline` gap.
+#[test]
+fn a_linked_folder_without_a_skill_file_is_not_unread() {
+    let mut t = Run::new("t24");
+    let skills = t.root("--skill-root", "skills");
+    t.root("--allow-root", "dev");
+    t.file("dev/t/note", "x");
+    std::fs::create_dir(&skills).unwrap();
+    std::os::unix::fs::symlink("../dev/t", skills.join("t")).unwrap();
+    t.record();
+    t.file("dev/t/SKILL.md", "x");
+    let r = t.scan();
+    let want = rows(&[("skill.unknown_provenance", &t.dir.join("dev/t"))]);
+    assert_eq!(findings(&r), want);
+    assert_eq!(lost(&r), []);
 }
 
 /// T15: one skill linked from two roots, its `SKILL.md` too large or not permitted to

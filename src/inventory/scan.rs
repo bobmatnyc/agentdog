@@ -21,9 +21,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::budget::Purse;
 use super::catalog;
 use super::fsx::{self, EntryType, Policy, Reason};
-use super::manifest::{bin_names, field, front_matter};
+use super::known::Known;
+use super::manifest::{bin_names, field};
 use super::roots::{Kind, Root};
 use crate::sha256::Sha256;
 
@@ -51,7 +53,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_files: 2_000,
+            // #76: 250 skills of 8 files beside one of 41 need 2,041. The baseline size test
+            // bounds it from above.
+            max_files: 2_560,
             max_bytes: 256 * 1024 * 1024,
             max_file_bytes: 64 * 1024 * 1024,
             max_manifest_bytes: 1024 * 1024,
@@ -63,8 +67,11 @@ impl Default for Limits {
     }
 }
 
-/// Bytes of `SKILL.md` kept for front-matter parsing; the rest is hashed and dropped.
-const FRONT_MATTER_BYTES: usize = 8 * 1024;
+/// Bytes of path looked up, over the run, to see which links lead to a known skill before
+/// the known skills are read.
+// #76: an ordinary link takes under 1,000, so this is enough for more than 4,000 links.
+// At 20 bytes or more a path, all of it is at most some 200,000 `lstat` calls.
+pub(super) const LINK_WORK: u64 = 4 * 1024 * 1024;
 
 /// What an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,6 +158,10 @@ pub struct Scanner {
     start: Instant,
     pub files: usize,
     pub bytes: u64,
+    /// #76: what the owner being read may still use. Nobody's at first: all of it.
+    purse: Purse,
+    /// #76: what is left of `LINK_WORK`.
+    pub(super) link_work: u64,
     policy: Policy,
     pub items: BTreeMap<(ItemKind, PathBuf), Item>,
     pub gaps: Vec<Gap>,
@@ -159,6 +170,8 @@ pub struct Scanner {
     pub oversize: BTreeMap<PathBuf, u64>,
     pub links: LinkTally,
     pub roots: Vec<RootStatus>,
+    /// The place of each of `roots` among the roots of the run.
+    placed: Vec<usize>,
     /// #75: entries of a skill root that were not read and gave no skill or no hash, the
     /// `SKILL.md` each such link led to, and
     /// skill roots listed only in part; each is also a gap. An entry that led nowhere, or
@@ -171,6 +184,8 @@ impl Scanner {
     pub fn new(limits: Limits, policy: Policy) -> Scanner {
         Scanner {
             limits,
+            purse: Purse::whole(&limits),
+            link_work: LINK_WORK,
             start: Instant::now(),
             files: 0,
             bytes: 0,
@@ -180,6 +195,7 @@ impl Scanner {
             oversize: BTreeMap::new(),
             links: LinkTally::default(),
             roots: Vec::new(),
+            placed: Vec::new(),
             skill_unread: BTreeSet::new(),
         }
     }
@@ -198,6 +214,30 @@ impl Scanner {
         self.start.elapsed() >= self.limits.max_time
     }
 
+    /// #76: runs `read` with `purse` as the only budget, and leaves what was not used.
+    pub(super) fn paid_by<T>(
+        &mut self,
+        purse: &mut Purse,
+        read: impl FnOnce(&mut Scanner) -> T,
+    ) -> T {
+        std::mem::swap(&mut self.purse, purse);
+        let out = read(self);
+        std::mem::swap(&mut self.purse, purse);
+        out
+    }
+
+    /// What reading the plain file `path` takes from a purse: its size, 0 when it is over
+    /// the per-file cap, and `None` when it will be refused before it is counted.
+    pub(super) fn price(&self, path: &Path) -> Option<u64> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        let size = if m.len() > self.limits.max_file_bytes {
+            0
+        } else {
+            m.len()
+        };
+        (m.is_file() && m.nlink() == 1).then_some(size)
+    }
+
     /// The limits this scan runs under.
     pub(super) fn limits(&self) -> Limits {
         self.limits
@@ -208,17 +248,35 @@ impl Scanner {
         &self.policy
     }
 
-    /// Scans one root. `canonical` is the root's resolved path; `missing_ok` turns a
-    /// missing root into "absent" instead of a gap (default roots).
-    pub fn scan_root(&mut self, root: Root, missing_ok: bool) {
+    /// Scans one npm or bin root, the `at`th root of the run, from the current purse.
+    /// `missing_ok` turns a missing root into "absent" instead of a gap (default roots).
+    pub fn scan_root(&mut self, at: usize, root: Root, missing_ok: bool) {
         let outcome = self.scan_root_inner(&root, missing_ok);
+        self.root_done(at, root, outcome);
+    }
+
+    /// Records how the `at`th root of the run went.
+    // #76: known owners are read first, so roots end in another order than given.
+    pub(super) fn root_done(&mut self, at: usize, root: Root, outcome: Result<bool, Reason>) {
         if let Err(r) = outcome {
             self.gap(root.path.clone(), r);
         }
-        self.roots.push(RootStatus { root, outcome });
+        self.place_root(at, root, outcome);
     }
 
-    fn scan_root_inner(&mut self, root: &Root, missing_ok: bool) -> Result<bool, Reason> {
+    /// Keeps `roots` in the order the roots were given in.
+    pub(super) fn place_root(&mut self, at: usize, root: Root, outcome: Result<bool, Reason>) {
+        let i = self.placed.partition_point(|p| *p <= at);
+        self.placed.insert(i, at);
+        self.roots.insert(i, RootStatus { root, outcome });
+    }
+
+    /// Opens a root to list it, with its canonical path; `None` when it is absent.
+    pub(super) fn open_root(
+        &self,
+        root: &Root,
+        missing_ok: bool,
+    ) -> Result<Option<(File, PathBuf)>, Reason> {
         if self.out_of_time() {
             return Err(Reason::TimeBudget);
         }
@@ -228,52 +286,41 @@ impl Scanner {
             Ok(r) => fsx::open_canonical(&r.canonical, true).map(|f| (f, r.canonical)),
             Err(e) => Err(e),
         };
-        let (dir, canonical) = match dir {
-            Ok(d) => d,
-            Err(Reason::Dangling) if missing_ok => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        let before = self.gaps.len();
-        let candidates = self.candidates(&dir, &canonical, root.kind)?;
-        if root.kind == Kind::Skills {
-            let cut = self.gaps[before..].iter().map(|g| g.path.clone());
-            self.skill_unread.extend(cut);
+        match dir {
+            Ok(d) => Ok(Some(d)),
+            Err(Reason::Dangling) if missing_ok => Ok(None),
+            Err(e) => Err(e),
         }
-        for (path, is_link) in candidates {
-            let before = self.gaps.len();
+    }
+
+    fn scan_root_inner(&mut self, root: &Root, missing_ok: bool) -> Result<bool, Reason> {
+        let Some((dir, canonical)) = self.open_root(root, missing_ok)? else {
+            return Ok(false);
+        };
+        for (path, is_link) in self.candidates(&dir, &canonical, root.kind, None)? {
             if self.out_of_time() {
-                if root.kind == Kind::Skills {
-                    self.skill_unread.insert(path.clone());
-                }
                 self.gap(path, Reason::TimeBudget);
                 continue;
             }
             match root.kind {
-                Kind::Skills => {
-                    self.skill(&path, is_link, root.class);
-                    let read = [Reason::Dangling, Reason::MissingManifest];
-                    if self.gaps[before..]
-                        .iter()
-                        .any(|g| !read.contains(&g.reason))
-                    {
-                        self.skill_unread.insert(path);
-                    }
-                }
                 Kind::Npm => self.npm_entry(&path, is_link, root.class),
                 Kind::Bin => self.launcher(&path, is_link, root.class),
-                Kind::Allow | Kind::Deny | Kind::Config => {}
+                // Skill roots: `skill_scan`. Config roots: `config`.
+                Kind::Skills | Kind::Allow | Kind::Deny | Kind::Config => {}
             }
         }
         Ok(true)
     }
 
     /// Lists `dir` and returns its candidates (links first, then directories or files,
-    /// each by name) up to the cap; every candidate past the cap becomes a gap.
-    fn candidates(
+    /// each by name) up to the cap; every candidate past the cap becomes a gap. Over the
+    /// cap, the skills that `known` has go before new ones (#76), as far as `link_work` tells.
+    pub(super) fn candidates(
         &mut self,
         dir: &File,
         canonical: &Path,
         kind: Kind,
+        known: Option<&Known>,
     ) -> Result<Vec<(PathBuf, bool)>, Reason> {
         let (entries, truncated) = fsx::list_dir(dir, self.limits.max_dir_raw)?;
         if truncated {
@@ -297,6 +344,15 @@ impl Scanner {
         links.extend(others);
         let cap = self.limits.max_dir_candidates;
         if links.len() > cap {
+            if let Some(known) = known {
+                links.sort_by_cached_key(|(path, is_link)| {
+                    let mut target = || match fsx::resolve_within(path, &mut self.link_work) {
+                        Some(Ok(r)) => known.skill(&r.canonical),
+                        _ => false,
+                    };
+                    !(known.skill(path) || *is_link && target())
+                });
+            }
             for (path, _) in links.split_off(cap) {
                 self.gap(path, Reason::DirEntryCap);
             }
@@ -306,7 +362,27 @@ impl Scanner {
 
     /// Resolves a candidate under the allowed roots; tallies link outcomes.
     fn open_entry(&mut self, path: &Path, is_link: bool, want_dir: bool) -> Option<fsx::Resolved> {
-        let result = fsx::open_checked(path, &self.policy, want_dir);
+        let result = self.resolve_entry(path, want_dir);
+        self.entry(path, is_link, result)
+    }
+
+    /// Resolves a candidate and opens it once to check it; nothing stays open.
+    pub(super) fn resolve_entry(
+        &self,
+        path: &Path,
+        want_dir: bool,
+    ) -> Result<fsx::Resolved, Reason> {
+        fsx::open_checked(path, &self.policy, want_dir).map(|(_, resolved)| resolved)
+    }
+
+    /// Records how a candidate resolved: a gap when it did not, and the link tally. Once
+    /// per candidate, or its link counts twice.
+    pub(super) fn entry(
+        &mut self,
+        path: &Path,
+        is_link: bool,
+        result: Result<fsx::Resolved, Reason>,
+    ) -> Option<fsx::Resolved> {
         if is_link {
             self.links.entries += 1;
             match &result {
@@ -315,7 +391,7 @@ impl Scanner {
             }
         }
         match result {
-            Ok((_, resolved)) => Some(resolved),
+            Ok(resolved) => Some(resolved),
             Err(r) => {
                 self.gap(path.to_path_buf(), r);
                 None
@@ -324,7 +400,7 @@ impl Scanner {
     }
 
     /// Adds `alias` to an existing item for `key`; returns false if there is none yet.
-    fn add_alias(&mut self, key: &(ItemKind, PathBuf), alias: &Alias) -> bool {
+    pub(super) fn add_alias(&mut self, key: &(ItemKind, PathBuf), alias: &Alias) -> bool {
         match self.items.get_mut(key) {
             Some(item) => {
                 item.aliases.push(alias.clone());
@@ -332,57 +408,6 @@ impl Scanner {
             }
             None => false,
         }
-    }
-
-    fn skill(&mut self, path: &Path, is_link: bool, class: &'static str) {
-        let Some(resolved) = self.open_entry(path, is_link, true) else {
-            return;
-        };
-        let alias = Alias {
-            path: path.to_path_buf(),
-            hops: resolved.hops,
-        };
-        let key = (ItemKind::Skill, resolved.canonical.clone());
-        if self.add_alias(&key, &alias) {
-            return;
-        }
-        let manifest = resolved.canonical.join("SKILL.md");
-        let read = self.read_checked(&manifest, FRONT_MATTER_BYTES as u64, false, true);
-        // #75: another link can lead here later, so a linked skill is known by its file too.
-        let unread = !matches!(read, Ok((Some(_), _)) | Err(Reason::Dangling));
-        if unread && resolved.canonical != path {
-            self.skill_unread.insert(manifest.clone());
-        }
-        let (hash, prefix) = match read {
-            Ok(r) => r,
-            Err(Reason::Dangling) => return self.gap(manifest, Reason::MissingManifest),
-            Err(r) => return self.gap(manifest, r),
-        };
-        let (name, version) = front_matter(&prefix.unwrap_or_default());
-        let fallback = || {
-            field(
-                &resolved
-                    .canonical
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-            )
-        };
-        self.items.insert(
-            key,
-            Item {
-                kind: ItemKind::Skill,
-                name: name.or_else(fallback).unwrap_or_else(|| "?".into()),
-                version,
-                location_class: class,
-                source: "skill_manifest",
-                harness: None,
-                path: resolved.canonical,
-                aliases: vec![alias],
-                content_hash: hash,
-                bins: Vec::new(),
-            },
-        );
     }
 
     /// A child of a global `node_modules`: a package, or an `@scope` directory of them.
@@ -399,7 +424,7 @@ impl Scanner {
             return;
         };
         let listed = fsx::open_canonical(&resolved.canonical, true)
-            .and_then(|dir| self.candidates(&dir, &resolved.canonical, Kind::Npm));
+            .and_then(|dir| self.candidates(&dir, &resolved.canonical, Kind::Npm, None));
         let children = match listed {
             Ok(c) => c,
             Err(r) => return self.gap(path.to_path_buf(), r),
@@ -520,18 +545,15 @@ impl Scanner {
     /// `None` when the file is longer than `keep`. A per-file or byte-budget overrun
     /// before reading, or a time overrun while reading, yields `Ok((None, ..))` plus a
     /// gap, so the item is still reported without a hash. A file-budget overrun is an
-    /// `Err`: the file is not opened. A file with more than one hard link is an `Err`
+    /// `Err`: the file is not read. A file with more than one hard link is an `Err`
     /// (`HardLinked`): it is opened and `fstat`ed, never read.
-    fn read_checked(
+    pub(super) fn read_checked(
         &mut self,
         path: &Path,
         keep: u64,
         whole: bool,
         manifest: bool,
     ) -> Result<(Option<String>, Option<Vec<u8>>), Reason> {
-        if self.files >= self.limits.max_files {
-            return Err(Reason::FileBudget);
-        }
         let file = if manifest {
             let name = path.file_name().unwrap_or_default();
             let dir = path.parent().unwrap_or(Path::new("/"));
@@ -552,9 +574,6 @@ impl Scanner {
         policy: &Policy,
         keep: u64,
     ) -> Result<(Option<String>, Option<Vec<u8>>), Reason> {
-        if self.files >= self.limits.max_files {
-            return Err(Reason::FileBudget);
-        }
         let file = fsx::open_manifest(dir, name, policy)?;
         self.read_open(file, &dir.join(name), keep, true)
     }
@@ -575,11 +594,16 @@ impl Scanner {
         if meta.nlink() > 1 {
             return Err(Reason::HardLinked);
         }
+        // #76: checked here, so a path that costs nothing keeps its own reason.
+        if self.purse.files == 0 {
+            return Err(Reason::FileBudget);
+        }
+        self.purse.files -= 1;
         self.files += 1;
         let size = meta.len();
         let over = if size > self.limits.max_file_bytes {
             Some(Reason::OverSizeCap)
-        } else if size > self.limits.max_bytes.saturating_sub(self.bytes) {
+        } else if size > self.purse.bytes {
             Some(Reason::ByteBudget)
         } else {
             None
@@ -612,6 +636,7 @@ impl Scanner {
                 return Ok((None, None));
             }
             self.bytes += n as u64;
+            self.purse.bytes -= n as u64;
             hasher.update(&buf[..n]);
             let room = (keep as usize).saturating_sub(kept.len()).min(n);
             kept.extend_from_slice(&buf[..room]);
