@@ -48,7 +48,7 @@ await page('', 'Personal laptop monitor', `
 <section class="group field-guide"><h2>Investigate an AI threat</h2><div class="cards">
   <div><h3>Prompt injection</h3><p>Did a tool result ask for a secret? Compare what the agent read with what it actually did.</p><a href="/docs/ai-threats/">Read the threat guide →</a></div>
   <div><h3>Key theft</h3><p>Unexpected API usage can continue after your laptop sleeps. Check the provider’s figures alongside local evidence.</p><a href="/docs/ai-threats/#check-for-unexpected-key-usage">Check key usage →</a></div>
-  <div><h3>Changed skills</h3><p>Find new or modified skill manifests by comparing installed agent tools with a saved baseline.</p><a href="/docs/inventory/">Inspect installed tools →</a></div>
+  <div><h3>Changed skills</h3><p>Find new or modified skill files by comparing installed agent tools with a saved baseline.</p><a href="/docs/inventory/">Inspect installed tools →</a></div>
 </div></section>
 <section class="local"><div><h2>Start on your laptop</h2><p>Health, inventory, and incident evidence work locally, even without a cloud account.</p></div><pre><code>agentdog health --text
 agentdog inventory</code></pre></section>`);

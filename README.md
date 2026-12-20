@@ -36,7 +36,7 @@ The executable is `target/release/agentdog`. Run it:
 
 `health` only reads the host. It exits 0 when at least one measurement was read and 1 when none could be. A measurement it cannot read is listed under `unavailable` with a reason, and `coverage` becomes `degraded`.
 
-`inventory` lists installed agent skills, global npm packages and agent CLI launchers from manifests only; it never runs or sources anything it finds. See [docs/agent/inventory.md](docs/agent/inventory.md).
+`inventory` lists installed agent skills, global npm packages and agent CLI launchers from manifests and file hashes only, and with `--state-dir` names each skill file changed since the last recorded baseline; it never runs or sources anything it finds. See [docs/agent/inventory.md](docs/agent/inventory.md).
 
 `models` lists the models used on this machine with prompt, request and token counts from Claude Code and Codex session logs, and the models a local Ollama or llama-server holds. A count it cannot know is `unknown`, never 0. It keeps no prompt text and writes no file. See [docs/agent/models.md](docs/agent/models.md).
 

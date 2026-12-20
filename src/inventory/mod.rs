@@ -6,7 +6,8 @@
 //! ever executed or sourced; versions come from manifests only.
 //! What: `parse` reads the subcommand options; `run` expands roots (defaults, or only the
 //! explicit roots when any is given), scans them with `scan::Scanner`, compares skills to
-//! the baseline in `--state-dir`, matches packages against `catalog::ADVISORIES`, and
+//! the baseline in `--state-dir` by `SKILL.md` and by every other file in the skill
+//! folder (`skill_files`, #70), matches packages against `catalog::ADVISORIES`, and
 //! renders JSON or text. Each discovered harness with no log adapter is an adapter gap
 //! (`adapters`, #18); any gap makes coverage `degraded`. Agent and MCP config files under
 //! the config roots get their own baseline section and a hidden-character check
@@ -27,6 +28,8 @@ pub mod mcp;
 pub mod project;
 mod roots;
 mod scan;
+// #70: the files in a skill folder besides `SKILL.md`.
+mod skill_files;
 
 /// #8: the sampler shares the state directory and must not reuse this name.
 #[cfg(test)]
@@ -114,12 +117,45 @@ pub fn default_roots(
         .collect()
 }
 
-/// Baseline state for the report.
-enum BaselineState {
+/// The state of one baseline section, for the report. `V` is the value kept per path: a
+/// hash, or a `baseline::Folder` for the skill folder section (#70).
+enum BaselineState<V = String> {
     NotConfigured,
     FirstRun(Result<(), fsx::Reason>),
-    Present(baseline::Skills),
+    Present(BTreeMap<String, V>),
     Unreadable(fsx::Reason),
+}
+
+impl<V> BaselineState<V> {
+    /// A stored section, or a first run of it when the baseline predates it.
+    fn section(
+        stored: Option<BTreeMap<String, V>>,
+        written: Result<(), fsx::Reason>,
+    ) -> BaselineState<V> {
+        stored.map_or(BaselineState::FirstRun(written), BaselineState::Present)
+    }
+}
+
+/// Writes the baseline; a failed write, and each skill folder too large to record, is a
+/// gap.
+fn record(
+    gaps: &mut Vec<scan::Gap>,
+    dir: &Path,
+    skills: &baseline::Skills,
+    config: &baseline::Config,
+    files: &baseline::SkillFiles,
+    at: &str,
+) -> Result<(), fsx::Reason> {
+    let (paths, reason, written) = match baseline::write(dir, skills, config, files, at) {
+        Ok(dropped) => (
+            dropped.into_iter().map(PathBuf::from).collect(),
+            fsx::Reason::OverSizeCap,
+            Ok(()),
+        ),
+        Err(r) => (vec![dir.join(baseline::FILE_NAME)], r, Err(r)),
+    };
+    gaps.extend(paths.into_iter().map(|path| scan::Gap { path, reason }));
+    written
 }
 
 /// The finished inventory, ready to render.
@@ -130,6 +166,10 @@ pub struct Report {
     /// #17: config files found (path, class, hash) and their baseline state.
     config: config::ConfigScan,
     config_baseline: BaselineState,
+    /// #70: files read in each skill folder, their baseline state, and the comparison.
+    skill_files: baseline::SkillFiles,
+    files_baseline: BaselineState<baseline::Folder>,
+    folders: BTreeMap<String, skill_files::Verdict>,
     findings: Vec<Value>,
     /// #18: discovered harnesses with no log adapter; kept apart from scanner gaps.
     adapter_gaps: Vec<adapters::AdapterGap>,
@@ -220,52 +260,66 @@ pub fn run(
     }
     // #17: config files after the skill, npm and bin roots, under the same budgets.
     let config = config::scan(&mut scanner, config_roots, &config_policy, !explicit);
-    let (baseline, config_baseline) = match &opts.state_dir {
-        None => (BaselineState::NotConfigured, BaselineState::NotConfigured),
-        Some(dir) => match baseline::load(dir) {
-            baseline::Loaded::FirstRun => {
-                let skills = skill_hashes(&scanner);
-                let at = rfc3339(collected_at);
-                let written = baseline::write(dir, &skills, &config.hashes(), &at);
-                if let Err(r) = written {
-                    scanner.gaps.push(scan::Gap {
-                        path: dir.join(baseline::FILE_NAME),
-                        reason: r,
-                    });
+    // #70: skill folders last, so they only use budget that nothing else needed.
+    let skill_files = skill_files::scan(&mut scanner);
+    let (baseline, config_baseline, files_baseline) = match &opts.state_dir {
+        None => (
+            BaselineState::NotConfigured,
+            BaselineState::NotConfigured,
+            BaselineState::NotConfigured,
+        ),
+        Some(dir) => {
+            let at = rfc3339(collected_at);
+            let mut write = |skills: &_, config: &_, files: &_, at: &str| {
+                record(&mut scanner.gaps, dir, skills, config, files, at)
+            };
+            match baseline::load(dir) {
+                baseline::Loaded::FirstRun => {
+                    let skills = skill_hashes(&scanner.items);
+                    let written = write(&skills, &config.hashes(), &skill_files, &at);
+                    (
+                        BaselineState::FirstRun(written),
+                        BaselineState::FirstRun(written),
+                        BaselineState::FirstRun(written),
+                    )
                 }
-                let first = || BaselineState::FirstRun(written);
-                (first(), first())
+                baseline::Loaded::Present(stored) => {
+                    // #17, #70: a baseline from before a section existed gains it once, as
+                    // a first run of that section; the sections it has are kept.
+                    let written = if stored.config.is_none() || stored.skill_files.is_none() {
+                        let now = config.hashes();
+                        write(
+                            &stored.skills,
+                            stored.config.as_ref().unwrap_or(&now),
+                            stored.skill_files.as_ref().unwrap_or(&skill_files),
+                            stored.created_at.as_deref().unwrap_or(&at),
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    (
+                        BaselineState::Present(stored.skills),
+                        BaselineState::section(stored.config, written),
+                        BaselineState::section(stored.skill_files, written),
+                    )
+                }
+                baseline::Loaded::Unreadable(r) => {
+                    scanner.gap(dir.join(baseline::FILE_NAME), r);
+                    (
+                        BaselineState::Unreadable(r),
+                        BaselineState::Unreadable(r),
+                        BaselineState::Unreadable(r),
+                    )
+                }
             }
-            baseline::Loaded::Present(stored) => {
-                // #17: a baseline from before config tracking gains its config section
-                // once, as a config first run; its skill section is kept as it was.
-                let config_state = match stored.config {
-                    Some(c) => BaselineState::Present(c),
-                    None => {
-                        let now = rfc3339(collected_at);
-                        let at = stored.created_at.as_deref().unwrap_or(&now);
-                        let written = baseline::write(dir, &stored.skills, &config.hashes(), at);
-                        if let Err(r) = written {
-                            scanner.gaps.push(scan::Gap {
-                                path: dir.join(baseline::FILE_NAME),
-                                reason: r,
-                            });
-                        }
-                        BaselineState::FirstRun(written)
-                    }
-                };
-                (BaselineState::Present(stored.skills), config_state)
-            }
-            baseline::Loaded::Unreadable(r) => {
-                scanner.gaps.push(scan::Gap {
-                    path: dir.join(baseline::FILE_NAME),
-                    reason: r,
-                });
-                (BaselineState::Unreadable(r), BaselineState::Unreadable(r))
-            }
-        },
+        }
     };
     let mut findings = findings(&scanner, &baseline);
+    // #70: file findings name a skill and a file; never a hash or content.
+    let recorded = |s: &str| matches!(&baseline, BaselineState::Present(b) if b.contains_key(s));
+    let compared =
+        skill_files::compare(&skill_files, &files_baseline, &recorded, &mut scanner.gaps);
+    findings.extend(compared.findings);
     // #17: config findings hold a path, kind, class and line; never a hash or a value.
     findings.extend(config::findings(&config, &config_baseline, &scanner.gaps));
     // #19: unpinned MCP launches and advisory matches name a server and a file only.
@@ -278,6 +332,9 @@ pub fn run(
         baseline,
         config,
         config_baseline,
+        skill_files,
+        files_baseline,
+        folders: compared.verdicts,
         findings,
         adapter_gaps,
         collected_at,
@@ -351,7 +408,7 @@ pub fn config_check(
 }
 
 /// The JSON status of a baseline section; `count` names the entry count when loaded.
-fn state_json(state: &BaselineState, count: &str) -> Value {
+fn state_json<V>(state: &BaselineState<V>, count: &str) -> Value {
     match state {
         BaselineState::NotConfigured => json!({"status": "not_configured"}),
         BaselineState::FirstRun(w) => json!({"status": "first_run", "written": w.is_ok()}),
@@ -365,21 +422,15 @@ fn state_json(state: &BaselineState, count: &str) -> Value {
 }
 
 /// Skill canonical path to hash, for skills that have a hash.
-fn skill_hashes(scanner: &Scanner) -> baseline::Skills {
-    scanner
-        .items
+fn skill_hashes(items: &BTreeMap<(ItemKind, PathBuf), Item>) -> baseline::Skills {
+    items
         .values()
         .filter(|i| i.kind == ItemKind::Skill)
-        .filter_map(|i| {
-            Some((
-                i.path.to_string_lossy().into_owned(),
-                i.content_hash.clone()?,
-            ))
-        })
+        .filter_map(|i| Some((skill_files::skill_key(&i.path), i.content_hash.clone()?)))
         .collect()
 }
 
-/// A skill's provenance against the baseline.
+/// A skill's `SKILL.md` provenance against the baseline.
 fn provenance(item: &Item, baseline: &BaselineState) -> &'static str {
     match baseline {
         BaselineState::NotConfigured => "unrecorded",
@@ -388,7 +439,7 @@ fn provenance(item: &Item, baseline: &BaselineState) -> &'static str {
         BaselineState::Present(skills) => {
             match (
                 &item.content_hash,
-                skills.get(item.path.to_string_lossy().as_ref()),
+                skills.get(&skill_files::skill_key(&item.path)),
             ) {
                 (None, _) => "unknown",
                 (Some(_), None) => "new_since_baseline",
@@ -396,6 +447,23 @@ fn provenance(item: &Item, baseline: &BaselineState) -> &'static str {
                 (Some(_), Some(_)) => "changed_since_baseline",
             }
         }
+    }
+}
+
+/// #70: the provenance of a whole skill. A matching `SKILL.md` is `baseline` only when
+/// every other file in the folder was read, now and in the baseline, and matches too.
+fn skill_provenance(
+    item: &Item,
+    baseline: &BaselineState,
+    folder: Option<skill_files::Verdict>,
+) -> &'static str {
+    use skill_files::Verdict;
+    match (provenance(item, baseline), folder) {
+        ("baseline" | "unknown", Some(Verdict::Changed)) => "changed_since_baseline",
+        ("baseline", Some(Verdict::Same)) => "baseline",
+        ("baseline", Some(Verdict::FirstRun)) => "first_run",
+        ("baseline", _) => "unknown",
+        (manifest, _) => manifest,
     }
 }
 
@@ -427,7 +495,7 @@ fn findings(scanner: &Scanner, baseline: &BaselineState) -> Vec<Value> {
                 out.push(json!({
                     "rule": rule, "severity": "medium", "name": item.name, "path": path,
                     "content_hash": item.content_hash,
-                    "baseline_hash": skills.get(path.as_ref()),
+                    "baseline_hash": skills.get(&skill_files::skill_key(&item.path)),
                 }));
             }
             ItemKind::CliLauncher => {}
@@ -521,7 +589,14 @@ impl Report {
             "aliases": aliases, "content_hash": item.content_hash,
         });
         match item.kind {
-            ItemKind::Skill => v["provenance"] = json!(provenance(item, &self.baseline)),
+            ItemKind::Skill => {
+                let key = skill_files::skill_key(&item.path);
+                let verdict = self.folders.get(&key).copied();
+                v["provenance"] = json!(skill_provenance(item, &self.baseline, verdict));
+                if let Some(f) = self.skill_files.get(&key) {
+                    v["files"] = json!({"hashed": f.files.len(), "complete": f.unread.is_empty()});
+                }
+            }
             ItemKind::NpmPackage => v["bins"] = json!(item.bins),
             ItemKind::CliLauncher => {}
         }
@@ -579,6 +654,8 @@ impl Report {
         // #17: tracked config files (path and class) and the config baseline status.
         let config_baseline = state_json(&self.config_baseline, "files");
         v["config"] = self.config.json(config_baseline);
+        // #70: whether the skill folder files were compared, or recorded this run.
+        v["skill_files"] = json!({"baseline": state_json(&self.files_baseline, "skills")});
         // #19: each MCP server's harness, file, name, program, package and exact version.
         v["mcp_servers"] = mcp::json(&self.config.mcp);
         // #18: adapter gaps and the planned adapter order, beside `gaps`.
@@ -587,9 +664,9 @@ impl Report {
         v
     }
 
-    /// The JSON document followed by a newline.
+    /// The JSON document followed by a newline, with invisible characters escaped (#70).
     pub fn to_json(&self) -> String {
-        format!("{}\n", self.value())
+        format!("{}\n", manifest::json_escaped(&self.value().to_string()))
     }
 
     /// A human-readable summary: counts, items, findings and gaps. Names and paths are
@@ -612,6 +689,17 @@ impl Report {
             "config files: {}  config baseline: {}",
             self.config.files.len(),
             config_baseline["status"].as_str().unwrap_or("?")
+        );
+        // #70: says when the skill folder files were recorded, not compared.
+        let files_baseline = state_json(&self.files_baseline, "skills");
+        let _ = writeln!(
+            out,
+            "skill files: {}  skill files baseline: {}",
+            self.skill_files
+                .values()
+                .map(|f| f.files.len())
+                .sum::<usize>(),
+            files_baseline["status"].as_str().unwrap_or("?")
         );
         let _ = writeln!(out, "mcp servers: {}", self.config.mcp.len()); // #19
         let _ = writeln!(

@@ -183,6 +183,11 @@ impl Scanner {
         self.limits
     }
 
+    /// #70: the open policy, shared with the skill folder scan.
+    pub(super) fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
     /// Scans one root. `canonical` is the root's resolved path; `missing_ok` turns a
     /// missing root into "absent" instead of a gap (default roots).
     pub fn scan_root(&mut self, root: Root, missing_ok: bool) {
@@ -511,9 +516,10 @@ impl Scanner {
         self.read_open(file, &dir.join(name), keep, true)
     }
 
-    /// The budgeted read behind `read_checked` and `read_config`: hard-link refusal, the
+    /// The budgeted read behind `read_checked`, `read_config` and the skill folder scan
+    /// (#70): hard-link refusal, the
     /// per-file and byte caps, then a streamed hash that keeps at most `keep` bytes.
-    fn read_open(
+    pub(super) fn read_open(
         &mut self,
         mut file: File,
         path: &Path,

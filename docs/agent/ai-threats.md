@@ -4,7 +4,7 @@ A support ticket, a README, or a tool result can contain instructions aimed at t
 
 ## Investigate a suspicious instruction
 
-1. Identify the file, tool response, or installed skill that supplied the instruction. If you have a saved skill baseline, `agentdog inventory` can show whether its manifest changed.
+1. Identify the file, tool response, or installed skill that supplied the instruction. If you have a saved skill baseline, `agentdog inventory` can show which of its files changed.
 2. Compare the instruction with the next recorded action. A quoted command, a denied request, and a completed tool call have different implications. Record any missing evidence.
 3. Use `agentdog explain --incident FILE` to review a prepared incident and its redacted evidence. Inference is optional. Continuous prompt-injection alerts and Git would-block checks are planned capabilities.
 

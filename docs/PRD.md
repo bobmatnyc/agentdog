@@ -41,7 +41,7 @@ Provider account monitoring is optional and must use a dedicated credential with
 
 ## Privacy and control
 
-Health checks and inventory run locally. Inventory reads manifests and hashes files without executing the tools it finds. To track skill changes, set a state directory so later scans can compare each skill manifest with its baseline. The report distinguishes a change from a match against a known malicious package release. [Inventory reference](agent/inventory.md)
+Health checks and inventory run locally. Inventory reads manifests and hashes files without executing the tools it finds. To track skill changes, set a state directory so later scans can compare the files in each skill folder with their baseline. The report distinguishes a change from a match against a known malicious package release. [Inventory reference](agent/inventory.md)
 
 Incident explanations are optional. With inference off, Agentdog prints the redacted evidence locally. When you configure a provider and request an explanation, that provider receives the redacted incident. The receipt identifies the provider and reports missing credentials, timeouts and unsupported configurations. [Explanation settings](agent/explain-config.md)
 

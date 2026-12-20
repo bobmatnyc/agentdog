@@ -198,8 +198,12 @@ pub fn evaluate(repo: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<Valu
         }
     }
     let hooks = dir.join("hooks");
-    let listed = fsx::open_canonical(&hooks, true).and_then(|f| fsx::list_dir(&f, 4096));
-    if let Ok((entries, _)) = listed {
+    let listed = fsx::open_canonical(&hooks, true).map(|f| fsx::list_dir(&f, 4096));
+    // #70: a listing that fails partway is a gap, not a shorter list of scripts.
+    if let Ok(Err(r)) = listed {
+        out.push(gap(&hooks, r));
+    }
+    if let Ok(Ok((entries, _))) = listed {
         let names = entries
             .into_iter()
             .filter(|(n, t)| !n.to_string_lossy().starts_with('.') && *t != Ok(EntryType::Dir))
