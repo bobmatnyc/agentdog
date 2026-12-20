@@ -96,7 +96,8 @@ impl Scanner {
     /// plain folder, with no link on the way, under the policy. `None` is no verdict: the
     /// link must then be followed.
     ///
-    /// It takes one `readlink` per link, and one open per known skill.
+    /// Beside `link_work` it takes one `readlink` per link, and one check per known skill
+    /// that a link names: an open and a look at the deny list, for at most 33 path parts.
     // #80: crafted links can use up `link_work`, and a known skill behind a link then
     // counted as new. The open refuses every link in the path, so a known path that now
     // leads elsewhere gives its place to nobody.
@@ -327,6 +328,69 @@ mod tests {
             assert_eq!(got, told.then(|| (absolute.clone(), 1)), "{name}");
             assert_eq!(s.leads_to_known(&link, &known), told, "{name}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #80: 20 links, each to another folder, with no work left to follow a link. The
+    /// cases are: no known owner, folders that are known, and known ones over 32 deep.
+    /// Expected verdict: without a known owner, and for deep folders, no link is checked
+    /// or found, so the listing costs what it does without links. A known folder is
+    /// checked once, also when a second link names it.
+    #[test]
+    fn links_that_take_no_work_have_a_fixed_cost() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("agentdog-fixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for root in ["none", "links", "deep", "shut"] {
+            std::fs::create_dir_all(dir.join(root)).unwrap();
+        }
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let deep = format!("{}t", "a/".repeat(32));
+        let mut skills = std::collections::BTreeMap::new();
+        for i in 0..20 {
+            for (root, folder) in [("links", format!("t{i}")), ("deep", format!("{deep}{i}"))] {
+                let folder = dir.join(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                symlink(&folder, dir.join(root).join(format!("l{i}"))).unwrap();
+                let key = super::super::skill_files::skill_key(&folder);
+                skills.insert(key, Default::default());
+            }
+        }
+        let stored = super::super::baseline::Stored {
+            skills,
+            ..Default::default()
+        };
+        // The path parts checked and the links found while `root` is listed.
+        let list = |root: &str, known: &Known| {
+            let policy = Policy::new(vec![dir.clone()], vec![dir.join("shut")]);
+            let mut s = Scanner::new(Limits::default(), policy);
+            s.link_work = 0;
+            let root = Root {
+                kind: Kind::Skills,
+                class: "test",
+                path: dir.join(root),
+            };
+            let before = fsx::CHECKED_IN_TEST.get();
+            let entries = s.list_skills(vec![(0, root)], true, known);
+            let found = entries.iter().filter(|e| e.resolved()).count();
+            (fsx::CHECKED_IN_TEST.get() - before, found)
+        };
+        let nobody = Known::new(None);
+        let known = Known::new(Some(&stored));
+        let (bare, _) = list("none", &nobody);
+        // Root names of other lengths cost the same: parts are counted, not bytes.
+        assert_eq!(list("links", &nobody), (bare, 0));
+        assert_eq!(list("deep", &nobody), (bare, 0));
+        assert_eq!(list("deep", &known), (bare, 0));
+        let (once, found) = list("links", &known);
+        assert_eq!(found, 20);
+        let parts = dir.components().count() as u64 + 1;
+        assert!(once > bare && once - bare <= 20 * 2 * parts, "{once}");
+        for i in 0..20 {
+            let again = dir.join(format!("links/m{i}"));
+            symlink(dir.join(format!("t{i}")), again).unwrap();
+        }
+        assert_eq!(list("links", &known), (once, 40));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -212,6 +212,9 @@ fn spend(work: &mut u64, path: &Path) -> bool {
 thread_local! {
     /// Bytes that this thread took from a limit on work while resolving (#76).
     pub static LOOKED_UP_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Path parts that this thread opened, or looked up for the deny list. No limit on
+    /// work pays for these (#80).
+    pub static CHECKED_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Pushes `path`'s components onto the stack so the first component pops first.
@@ -295,6 +298,8 @@ impl Policy {
 /// `(st_dev, st_ino)` from `lstat`; `None` if the path cannot be stat'ed.
 fn identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    CHECKED_IN_TEST.set(CHECKED_IN_TEST.get() + 1);
     std::fs::symlink_metadata(path)
         .ok()
         .map(|m| (m.dev(), m.ino()))
@@ -390,6 +395,8 @@ pub fn open_canonical(canonical: &Path, want_dir: bool) -> Result<File, Reason> 
 
 /// `openat(dir, name, flags)`, or `open(name)` when `dir` is `None`.
 fn open_raw(dir: Option<&OwnedFd>, name: &OsStr, flags: i32) -> Result<OwnedFd, Reason> {
+    #[cfg(test)]
+    CHECKED_IN_TEST.set(CHECKED_IN_TEST.get() + 1);
     let c = CString::new(name.as_bytes()).map_err(|_| Reason::IoError)?;
     // SAFETY: `c` is a valid NUL-terminated string; the dir fd, if any, is open.
     let fd = unsafe {
