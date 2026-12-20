@@ -678,3 +678,206 @@ fn skill_roots_past_the_cap_are_gaps_not_new() {
     got.sort();
     assert_eq!(got, want);
 }
+
+/// T12: 6,000 skill roots past the root cap, then 6,000 repositories. The baseline names
+/// 4,096 of them in the order of their digests, so about a third of any sample is
+/// covered by `rest` alone. A later run scans 60 of them.
+/// Expected verdict: every root and every file in one is a gap, and none a finding.
+#[test]
+fn roots_the_baseline_cannot_name_are_gaps_not_new() {
+    for (flag, file) in [("--skill-root", "s/SKILL.md"), ("--repo-root", "CLAUDE.md")] {
+        let mut t = Run::new("t12r");
+        for i in 0..6_064 {
+            let root = t.root(flag, &format!("r{i}"));
+            std::fs::create_dir(root).unwrap();
+        }
+        t.record();
+        t.args.clear();
+        for i in 64..124 {
+            t.root(flag, &format!("r{i}"));
+            t.file(format!("r{i}/{file}"), "x");
+        }
+        let r = t.scan();
+        assert_eq!(findings(&r), [], "{flag}");
+        assert_eq!(lost(&r).len(), 120, "{flag}");
+    }
+}
+
+/// A `SKILL.md` over the 64 MiB cap: found, never read. No data is written.
+fn oversize(t: &Run, skill: &str) -> PathBuf {
+    let path = t.file(format!("{skill}/SKILL.md"), "");
+    let file = std::fs::OpenOptions::new().write(true).open(&path);
+    file.unwrap().set_len((64 << 20) + 1).unwrap();
+    path
+}
+
+/// Criterion 8: 64 empty skill roots, and one of them again past the root cap: the same
+/// path, another spelling, or a link to it. A skill is planted later.
+/// Expected verdict: the root was read, so the skill is `skill.unknown_provenance`, as it
+/// is on 60de2e9.
+#[test]
+fn a_root_also_past_the_cap_is_not_unread() {
+    for again in ["r0", "r1/.././r0/", "link"] {
+        let mut t = Run::new("t17");
+        for i in 0..64 {
+            let root = t.root("--skill-root", &format!("r{i}"));
+            std::fs::create_dir(root).unwrap();
+        }
+        std::os::unix::fs::symlink("r0", t.dir.join("link")).unwrap();
+        t.root("--skill-root", again);
+        t.record();
+        t.file("r0/evil/SKILL.md", "x");
+        for later in ["r0", again] {
+            t.args.clear();
+            t.root("--skill-root", later);
+            let r = t.scan();
+            let evil = t.dir.join("r0/evil");
+            let want = rows(&[("skill.unknown_provenance", &evil)]);
+            assert_eq!(findings(&r), want, "{again}");
+            assert_eq!(lost(&r), [], "{again}");
+        }
+    }
+}
+
+/// T15: one skill linked from two roots, its `SKILL.md` too large or not permitted to
+/// read. It becomes readable; then only the second root is scanned, or one link is
+/// renamed and the other deleted.
+/// Expected verdict: a `not_in_baseline` gap on the skill, and one count for the links
+/// that are gone or not looked at. Never a new skill.
+#[test]
+fn linked_skills_unread_at_baseline_are_gaps_not_new() {
+    for (locked, renamed) in [(false, false), (false, true), (true, false), (true, true)] {
+        if locked && skip_as_root("linked_skills_unread_at_baseline_are_gaps_not_new") {
+            continue;
+        }
+        let mut t = Run::new("t18");
+        let claude = t.root("--skill-root", "claude");
+        let agents = t.root("--skill-root", "agents");
+        t.root("--allow-root", "dev");
+        let manifest = oversize(&t, "dev/t");
+        if locked {
+            t.file("dev/t/SKILL.md", "x");
+            chmod(&manifest, 0o000);
+        }
+        for root in [&claude, &agents] {
+            std::fs::create_dir(root).unwrap();
+            std::os::unix::fs::symlink("../dev/t", root.join("t")).unwrap();
+        }
+        t.record();
+        assert_eq!(findings(&t.scan()), []);
+        chmod(&manifest, 0o644);
+        std::fs::write(&manifest, "y").unwrap();
+        if renamed {
+            std::fs::rename(claude.join("t"), claude.join("u")).unwrap();
+            std::fs::remove_file(agents.join("t")).unwrap();
+        } else {
+            t.args.drain(..2);
+        }
+        let r = t.scan();
+        assert_eq!(findings(&r), [], "{locked} {renamed}");
+        // The second link is not read again when the first one led to the skill.
+        let links = if locked && renamed { 2 } else { 1 };
+        let mut got = lost(&r);
+        got.sort();
+        let want = [(t.dir.join("dev/t"), None), (t.baseline(), Some(links))];
+        assert_eq!(got, want, "{locked} {renamed}");
+    }
+}
+
+/// T15: a skill in one root with a `SKILL.md` too large to read, and a link to it in
+/// another. It becomes readable and only the root of the link is scanned.
+/// Expected verdict: one `not_in_baseline` gap on the skill, not a new skill.
+#[test]
+fn a_link_to_a_skill_unread_at_baseline_is_a_gap_not_new() {
+    let mut t = Run::new("t22");
+    t.root("--skill-root", "claude");
+    let agents = t.root("--skill-root", "agents");
+    t.root("--allow-root", "claude");
+    let manifest = oversize(&t, "claude/t");
+    std::fs::create_dir(&agents).unwrap();
+    std::os::unix::fs::symlink("../claude/t", agents.join("t")).unwrap();
+    t.record();
+    std::fs::write(&manifest, "y").unwrap();
+    t.args.drain(..2);
+    let r = t.scan();
+    assert_eq!(findings(&r), []);
+    assert_eq!(lost(&r), [(t.dir.join("claude/t"), None)]);
+}
+
+/// T15: a skill root and a repository, each given through a link into a directory that
+/// cannot be entered, so neither resolves. Later it can be.
+/// Expected verdict: each root and what is in it are `not_in_baseline` gaps. A file added
+/// after that run is one too: the baseline cannot tell.
+#[test]
+fn roots_that_did_not_resolve_are_gaps_not_new() {
+    if skip_as_root("roots_that_did_not_resolve_are_gaps_not_new") {
+        return;
+    }
+    let mut t = Run::new("t19");
+    t.file("p/s/a/SKILL.md", "x");
+    t.file("p/r/CLAUDE.md", "x");
+    for (link, target) in [("ls", "p/s"), ("lr", "p/r")] {
+        std::os::unix::fs::symlink(target, t.dir.join(link)).unwrap();
+    }
+    t.root("--skill-root", "ls");
+    t.root("--repo-root", "lr");
+    chmod(&t.dir.join("p"), 0o000);
+    let first = t.scan();
+    chmod(&t.dir.join("p"), 0o755);
+    assert_eq!(first["baseline"]["written"], true);
+    let r = t.scan();
+    assert_eq!(findings(&r), []);
+    let mut got = lost(&r);
+    got.sort();
+    let want = ["p/r", "p/r/CLAUDE.md", "p/s", "p/s/a"].map(|p| (t.dir.join(p), None));
+    assert_eq!(got, want);
+}
+
+/// T12: a baseline that names no root for a skill with an unread file, as a root that
+/// vanished during the scan leaves it. The skill is deleted.
+/// Expected verdict: its gap stays.
+#[test]
+fn a_skill_recorded_without_a_root_keeps_its_gap() {
+    let mut t = Run::new("t20");
+    t.root("--skill-root", "s");
+    t.file("s/a/SKILL.md", "x");
+    t.unread("s/a/run.sh");
+    t.record();
+    let skill = t.dir.join("s/a");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(t.baseline()).unwrap()).unwrap();
+    let roots = &mut v["skills"][skill.to_str().unwrap()]["roots"];
+    assert_eq!(roots.as_array().unwrap().len(), 1);
+    *roots = serde_json::json!([]);
+    std::fs::write(t.baseline(), v.to_string()).unwrap();
+    std::fs::remove_dir_all(&skill).unwrap();
+    assert_eq!(lost(&t.scan()), [(skill, Some(1))]);
+}
+
+/// T15: skills whose `SKILL.md` was too large, with and without a file beside it, in a
+/// first run and in one that adds the folder section to a v0.8.1 file.
+/// Expected verdict: each is one `not_in_baseline` gap once readable, not a new skill.
+#[test]
+fn skills_recorded_without_a_hash_are_gaps_not_new() {
+    for old in [false, true] {
+        let mut t = Run::new("t21");
+        t.root("--skill-root", "s");
+        let manifests = ["s/a", "s/b"].map(|s| oversize(&t, s));
+        t.file("s/a/f", "x");
+        if old {
+            let text = r#"{"schema_version":1,"skills":{}}"#;
+            t.file("state/inventory-baseline.json", text);
+        }
+        t.scan();
+        for m in &manifests {
+            std::fs::write(m, "y").unwrap();
+        }
+        let r = t.scan();
+        assert_eq!(r["skill_files"]["baseline"]["status"], "loaded");
+        assert_eq!(findings(&r), [], "{old}");
+        let gaps = lost(&r);
+        for skill in ["s/a", "s/b"] {
+            let want = (t.dir.join(skill), None);
+            assert!(gaps.contains(&want), "{old} {gaps:?}");
+        }
+    }
+}

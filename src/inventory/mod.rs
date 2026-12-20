@@ -322,9 +322,7 @@ pub fn run(
     let dropped = all.split_off(all.len().min(limits.max_roots));
     // #73: the baseline records a config root past the cap as not read.
     let capped_skills = dropped.iter().filter(|r| r.kind == Kind::Skills);
-    let capped_skills: Vec<_> = capped_skills
-        .flat_map(|r| skill_roots::ids(&r.path))
-        .collect();
+    let capped_skills: Vec<PathBuf> = capped_skills.map(|r| r.path.clone()).collect();
     let capped = dropped.iter().filter(|r| r.kind == Kind::Config);
     let capped: Vec<PathBuf> = capped.map(|r| r.path.clone()).collect();
     // #17: config roots get a policy of their own; they never widen where a skill,
@@ -365,6 +363,7 @@ pub fn run(
     // #70: skill folders last, so they only use budget that nothing else needed.
     let skill_files = skill_files::scan(&mut scanner);
     let skill_roots = SkillRoots::new(&scanner);
+    let capped_skills = skill_roots.capped_ids(&capped_skills);
     let baseline = match &opts.state_dir {
         None => Baseline::all(Section::NotConfigured),
         Some(dir) => {
@@ -1046,6 +1045,43 @@ mod tests {
         for rule in ["skill.file_changed", "config.changed"] {
             assert!(rules.contains(&json!(rule)), "{rules:?}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #75: another process publishes just before this run does, on a first run and when
+    /// a section is added to an older file.
+    /// Expected verdict: a first run compares with the other baseline, so a difference is
+    /// a finding; a run that adds a section says that it was not written. The other
+    /// process's file stays in both.
+    #[test]
+    fn a_baseline_published_by_another_process_first_stays() {
+        let (d, opts, env) = small("overtaken");
+        run(&opts, Limits::default(), &env).unwrap();
+        let file = d.join("state").join(baseline::FILE_NAME);
+        let theirs = std::fs::read(&file).unwrap();
+        let publish = |file: PathBuf, text: Vec<u8>| {
+            let other = move || {
+                let _ = std::fs::remove_file(&file);
+                std::fs::write(&file, text).unwrap();
+            };
+            baseline::BEFORE_PUBLISH_IN_TEST.set(Some(Box::new(other)));
+        };
+        std::fs::write(d.join("repo/CLAUDE.md"), "changed").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        publish(file.clone(), theirs.clone());
+        let r = run(&opts, Limits::default(), &env).unwrap();
+        let sections = [r.baseline.skills, r.baseline.config, r.baseline.files];
+        assert_eq!(sections, [Section::Loaded; 3]);
+        let rules: Vec<_> = r.findings.iter().map(|f| f["rule"].clone()).collect();
+        assert_eq!(rules, [json!("config.changed")]);
+        assert_eq!(std::fs::read(&file).unwrap(), theirs);
+
+        std::fs::write(&file, r#"{"schema_version":1,"skills":{}}"#).unwrap();
+        publish(file.clone(), theirs.clone());
+        let r = run(&opts, Limits::default(), &env).unwrap();
+        let unwritten = Section::FirstRun(Err(fsx::Reason::ChangedDuringScan));
+        assert_eq!([r.baseline.config, r.baseline.files], [unwritten; 2]);
+        assert_eq!(std::fs::read(&file).unwrap(), theirs);
         let _ = std::fs::remove_dir_all(&d);
     }
 

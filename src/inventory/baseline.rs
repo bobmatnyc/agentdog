@@ -33,7 +33,7 @@ use serde_json::Value;
 use super::digest::Digest;
 use super::fsx::{self, Reason};
 #[cfg(test)]
-pub use writer::{DIR_SYNC_FAILS_IN_TEST, LIMIT_IN_TEST};
+pub use writer::{BEFORE_PUBLISH_IN_TEST, DIR_SYNC_FAILS_IN_TEST, LIMIT_IN_TEST};
 pub use writer::{Published, write};
 
 /// File name inside the state directory.

@@ -31,6 +31,9 @@ const STALE: Duration = Duration::from_secs(600);
 thread_local! {
     /// A size limit small enough to reach, for the tests of the refusal.
     pub static LIMIT_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// What another process does just before this one publishes.
+    pub static BEFORE_PUBLISH_IN_TEST: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     /// Makes the sync after publishing fail, which no file mode can cause on its own.
     pub static DIR_SYNC_FAILS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -98,6 +101,10 @@ pub(super) fn fill(file: File, stored: &Stored) -> Result<(), Reason> {
 }
 
 fn publish(tmp: &Path, state_dir: &Path, loaded: Option<Stamp>) -> Result<Published, Reason> {
+    #[cfg(test)]
+    if let Some(other_process) = BEFORE_PUBLISH_IN_TEST.take() {
+        other_process();
+    }
     let path = state_dir.join(FILE_NAME);
     let done = match loaded {
         None => std::fs::hard_link(tmp, &path),

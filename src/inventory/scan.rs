@@ -159,7 +159,8 @@ pub struct Scanner {
     pub oversize: BTreeMap<PathBuf, u64>,
     pub links: LinkTally,
     pub roots: Vec<RootStatus>,
-    /// #75: entries of a skill root that were not read and gave no skill or no hash, and
+    /// #75: entries of a skill root that were not read and gave no skill or no hash, the
+    /// `SKILL.md` each such link led to, and
     /// skill roots listed only in part; each is also a gap. An entry that led nowhere, or
     /// had no `SKILL.md`, was read.
     pub skill_unread: BTreeSet<PathBuf>,
@@ -346,12 +347,17 @@ impl Scanner {
             return;
         }
         let manifest = resolved.canonical.join("SKILL.md");
-        let (hash, prefix) =
-            match self.read_checked(&manifest, FRONT_MATTER_BYTES as u64, false, true) {
-                Ok(r) => r,
-                Err(Reason::Dangling) => return self.gap(manifest, Reason::MissingManifest),
-                Err(r) => return self.gap(manifest, r),
-            };
+        let read = self.read_checked(&manifest, FRONT_MATTER_BYTES as u64, false, true);
+        // #75: another link can lead here later, so a linked skill is known by its file too.
+        let unread = !matches!(read, Ok((Some(_), _)) | Err(Reason::Dangling));
+        if unread && resolved.canonical != path {
+            self.skill_unread.insert(manifest.clone());
+        }
+        let (hash, prefix) = match read {
+            Ok(r) => r,
+            Err(Reason::Dangling) => return self.gap(manifest, Reason::MissingManifest),
+            Err(r) => return self.gap(manifest, r),
+        };
         let (name, version) = front_matter(&prefix.unwrap_or_default());
         let fallback = || {
             field(

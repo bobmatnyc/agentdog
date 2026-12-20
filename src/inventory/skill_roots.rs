@@ -55,6 +55,7 @@ impl SkillRoots {
             looked: HashSet::new(),
             unread: BTreeSet::new(),
         };
+        let mut shut = Vec::new();
         for r in scanner.roots.iter().filter(|r| r.root.kind == Kind::Skills) {
             let ids = ids(&r.root.path);
             let canonical = fsx::resolve(&r.root.path).map(|x| x.canonical);
@@ -64,12 +65,18 @@ impl SkillRoots {
                     out.listed.entry(path).or_default().extend(ids);
                 }
                 (Ok(_) | Err(Reason::Dangling), _) => out.looked.extend(ids),
-                (Err(_), path) => {
-                    let path = path.unwrap_or_else(|_| given(&r.root.path));
-                    out.unread.insert(digest::of(Tag::Skill, &path));
+                (Err(_), Ok(path)) => shut.push(path),
+                // Known only by its path as given, which must not pass for an entry.
+                (Err(_), Err(_)) => {
+                    let path = given(&r.root.path);
+                    out.unread.insert(digest::of(Tag::SkillRoot, &path));
                 }
             }
         }
+        // A root read under another spelling is not unread.
+        shut.retain(|p| !out.listed.contains_key(p));
+        out.unread
+            .extend(shut.iter().map(|p| digest::of(Tag::Skill, p)));
         let entries = scanner.skill_unread.iter();
         // A directory cut off holds its entries.
         let entries = entries.filter(|p| {
@@ -79,6 +86,16 @@ impl SkillRoots {
         out.unread
             .extend(entries.map(|p| digest::of(Tag::Skill, p)));
         out
+    }
+
+    /// The identities of the roots `past_cap`, without each one listed under another
+    /// spelling: that one was read.
+    pub(super) fn capped_ids(&self, past_cap: &[PathBuf]) -> Vec<Digest> {
+        let unread = past_cap.iter().filter(|p| {
+            let canonical = fsx::resolve(p).map(|r| r.canonical);
+            !canonical.is_ok_and(|c| self.listed.contains_key(&c))
+        });
+        unread.flat_map(|p| ids(p)).collect()
     }
 
     /// The canonical roots that led to `item`, each by the parent of an entry.
@@ -118,19 +135,25 @@ impl SkillRoots {
     }
 
     /// The keys of the skills read now that the baseline lacks because it did not read
-    /// them: the entry that leads to one, its root, or the directory that holds it, which
-    /// is how schema 1 marked it.
+    /// them: the entry that leads to one, the skill itself under another entry, its root,
+    /// or the directory that holds it, which is how schema 1 marked it.
     pub(super) fn unread_before(&self, scanner: &Scanner, stored: &Stored) -> BTreeSet<String> {
         let whole: HashSet<&Path> = self.whole(stored).map(PathBuf::as_path).collect();
-        let has = |p: &Path| {
-            let d = digest::of(Tag::Skill, p);
-            stored.skill_unread.binary_search(&d).is_ok()
+        let stored_unread = |d: &Digest| stored.skill_unread.binary_search(d).is_ok();
+        let has = |p: &Path| stored_unread(&digest::of(Tag::Skill, p));
+        // Roots that did not resolve then, by a path given now.
+        let shut = |root: &Path| {
+            let ids = self.listed.get(root);
+            ids.is_some_and(|ids| ids.iter().any(stored_unread))
         };
         let items = scanner.items.values();
         let unread = items.filter(|i| i.kind == ItemKind::Skill).filter(|item| {
             let entries = item.aliases.iter().map(|a| a.path.as_path());
             let dirs = Self::of_item(item).chain(item.path.parent());
-            entries.chain(dirs).any(has) || Self::of_item(item).any(|r| whole.contains(r))
+            entries.chain(dirs).any(has)
+                || has(&item.path)
+                || has(&item.path.join("SKILL.md"))
+                || Self::of_item(item).any(|r| whole.contains(r) || shut(r))
         });
         unread
             .map(|i| skill_key(&i.path))
@@ -139,11 +162,12 @@ impl SkillRoots {
     }
 
     /// True when this run would have found `skill`. A schema 1 baseline does not say
-    /// which root led to a skill, so any run over a skill root looked for it.
+    /// which root led to a skill, so any run over a skill root looked for it. The same
+    /// holds for an empty list, from a root that vanished while it was recorded.
     pub(super) fn looked_for(&self, skill: &Skill) -> bool {
         match &skill.roots {
-            Some(roots) => roots.iter().any(|d| self.looked.contains(d)),
-            None => !self.looked.is_empty(),
+            Some(roots) if !roots.is_empty() => roots.iter().any(|d| self.looked.contains(d)),
+            _ => !self.looked.is_empty(),
         }
     }
 
@@ -155,9 +179,15 @@ impl SkillRoots {
         let mut gaps: BTreeSet<&Path> = self.whole(stored).map(PathBuf::as_path).collect();
         let items = scanner.items.values();
         let items = items.filter(|i| i.kind == ItemKind::Skill);
-        let entries = items.flat_map(|i| i.aliases.iter().map(|a| &a.path));
-        let read: HashSet<Digest> = entries.map(|p| digest::of(Tag::Skill, p)).collect();
-        let roots = self.listed.keys().map(|p| (digest::of(Tag::Skill, p), p));
+        let entries = items.flat_map(|i| {
+            let own = [i.path.clone(), i.path.join("SKILL.md")];
+            i.aliases.iter().map(|a| a.path.clone()).chain(own)
+        });
+        let read: HashSet<Digest> = entries.map(|p| digest::of(Tag::Skill, &p)).collect();
+        let roots = self.listed.iter().flat_map(|(p, ids)| {
+            let ids = ids.iter().copied().chain([digest::of(Tag::Skill, p)]);
+            ids.map(move |d| (d, p))
+        });
         let roots: BTreeMap<Digest, &PathBuf> = roots.collect();
         let mut gone = 0;
         for d in &stored.skill_unread {
@@ -178,5 +208,37 @@ impl SkillRoots {
             });
         }
         gaps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::roots::Root;
+    use super::super::scan::RootStatus;
+    use super::super::{Limits, fsx::Policy};
+    use super::*;
+
+    /// One root given twice, read once and out of time once, in either order.
+    /// Expected verdict: it was read, so nothing is recorded as not read.
+    #[test]
+    fn a_root_read_once_is_not_unread() {
+        let dir = std::env::temp_dir();
+        let mut outcomes = [Ok(true), Err(Reason::TimeBudget)];
+        for _ in 0..2 {
+            let mut scanner = Scanner::new(Limits::default(), Policy::default());
+            scanner.roots = outcomes
+                .map(|outcome| RootStatus {
+                    root: Root {
+                        kind: Kind::Skills,
+                        class: "test",
+                        path: dir.clone(),
+                    },
+                    outcome,
+                })
+                .into();
+            let roots = SkillRoots::new(&scanner);
+            assert_eq!((roots.listed.len(), roots.unread.len()), (1, 0));
+            outcomes.reverse();
+        }
     }
 }

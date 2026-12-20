@@ -213,6 +213,8 @@ fn the_scan_limits_cannot_reach_the_size_limit() {
     let names = files * (PATH_MAX * ESCAPE + HASH);
     // One digest per raw entry and per listing cut off; a skill root lists one directory.
     let listings = roots * (dirs * (raw + 1) + fixed);
+    // It adds a path per linked candidate: the `SKILL.md` that could not be read.
+    assert!(raw + 1 + l.max_dir_candidates as u64 <= dirs * (raw + 1));
     let folders = raw * skill_files::MAX_FULL_FOLDERS as u64 + files;
     // Two digests of identity per config root, and per skill and root that reached it.
     let entries = roots * (2 * DIGEST + 30) + files * (2 * roots * DIGEST + 100);
@@ -221,6 +223,26 @@ fn the_scan_limits_cannot_reach_the_size_limit() {
     assert!(total < MAX_BYTES, "{total}");
     // The converted part of a schema 1 file fits beside it.
     assert!(total + schema1::MAX_BYTES < MAX_BYTES, "{total}");
+}
+
+/// #75: a schema 1 mark that anything missing was not read is kept as `rest`.
+#[test]
+fn every_mark_for_the_rest_is_written() {
+    let d = Dir::new("rest");
+    let (mut config, mut skills, mut roots) = (small("a"), small("a"), small("a"));
+    config.config.as_mut().unwrap().all_unread = true;
+    skills.skills_unread = true;
+    roots.rest = true;
+    for (stored, rest) in [
+        (config, true),
+        (skills, true),
+        (roots, true),
+        (small("a"), false),
+    ] {
+        let _ = std::fs::remove_file(d.0.join(FILE_NAME));
+        assert_eq!(write(&d.0, &stored, None), Ok(Published::Written));
+        assert_eq!(loaded(&d.0).0.rest, rest);
+    }
 }
 
 fn small(hash: &str) -> Stored {

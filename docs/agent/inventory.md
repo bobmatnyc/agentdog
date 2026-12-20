@@ -89,9 +89,9 @@ The file has `schema_version` 2 (issue 75). What was read is stored by path and 
 
 - While an unread path still exists, a run finds its digest again and names the path in a `not_in_baseline` gap.
 - When it is gone, the gap has a `count` and the path of what held it: the config root, or the skill. An unread config file at a fixed path, and an unread config directory such as `.claude/hooks`, are still named.
-- An entry of a skill root that was not read as a skill, and is gone, is counted on `inventory-baseline.json` itself.
+- An entry of a skill root that was not read as a skill, and is gone, is counted on `inventory-baseline.json` itself. A link whose `SKILL.md` was not read is kept as two paths, the link and that file, so another link to the same skill is recognised; both count when they are gone.
 
-These gaps repeat on every run over those roots until the baseline is deleted and recorded again. A root matches when it is given with a trailing `/`, a `.` or a `..`, also after it is deleted.
+These gaps repeat on every run over those roots until the baseline is deleted and recorded again. A root past the root cap that was also read under another spelling is not an unread root. A root matches when it is given with a trailing `/`, a `.` or a `..`, also after it is deleted.
 
 The file is at most 96 MiB, which the scan limits cannot reach. If it ever would, nothing is written, an existing file stays as it is, and the baseline file is a `baseline_over_limit` gap.
 
