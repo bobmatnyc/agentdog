@@ -5,7 +5,8 @@
 //! read, or a flood of new skills uses the budget of the known ones.
 //! What: `list_skills` lists every skill root and resolves its entries, those that the
 //! baseline holds by their own path first, and links up to a fixed amount of work, so a
-//! flood cannot use the time they need. `resolve_late` does the rest after the known
+//! flood cannot use the time they need. A link that names a known skill directly needs
+//! none of that work (#80). `resolve_late` does the rest after the known
 //! skills are read. It keeps paths only, no open file. `read_skill` then records one entry, and reads its
 //! `SKILL.md` from the purse the caller chose.
 //! Test: `tests/owner_budget.rs`, `owner_tests.rs`, and the skill fixtures in
@@ -78,15 +79,46 @@ impl Scanner {
                 }
                 // #76: the known skills are not read yet, so links get a fixed amount of
                 // work. One past it counts as new.
-                e.found = if e.is_link {
+                e.found = if !e.is_link {
+                    Some(self.resolve_entry(&e.path, true))
+                } else if let Some(r) = self.known_link(&e.path, known) {
+                    Some(Ok(r))
+                } else {
                     let link = fsx::resolve_within(&e.path, &mut self.link_work);
                     link.map(|r| r.and_then(|r| self.check_entry(r)))
-                } else {
-                    Some(self.resolve_entry(&e.path, true))
                 };
             }
         }
         entries
+    }
+
+    /// Where the link `path` leads, when its text names a known skill and that path is a
+    /// plain folder, with no link on the way, under the policy. `None` is no verdict: the
+    /// link must then be followed.
+    ///
+    /// It takes one `readlink` per link, and one open per known skill.
+    // #80: crafted links can use up `link_work`, and a known skill behind a link then
+    // counted as new. The open refuses every link in the path, so a known path that now
+    // leads elsewhere gives its place to nobody.
+    fn known_link(&mut self, path: &Path, known: &Known) -> Option<Resolved> {
+        let canonical = known.named_by(path)?;
+        let named = Resolved { canonical, hops: 1 };
+        let plain = match self.named_folders.get(&named.canonical) {
+            Some(plain) => *plain,
+            None => {
+                let plain = fsx::open_resolved(&named, self.policy(), true).is_ok();
+                self.named_folders.insert(named.canonical.clone(), plain);
+                plain
+            }
+        };
+        plain.then_some(named)
+    }
+
+    /// True when the link `path` leads to a known skill, as far as `link_work` tells.
+    pub(super) fn leads_to_known(&mut self, path: &Path, known: &Known) -> bool {
+        self.known_link(path, known).is_some()
+            || matches!(fsx::resolve_within(path, &mut self.link_work),
+                Some(Ok(r)) if known.skill(&r.canonical))
     }
 
     /// Opens what a link led to once, to check it.
@@ -241,7 +273,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Bytes of path that resolving looked up on this thread while `f` ran.
+    /// #80: what the text of a link says is checked against the folders. `kept/good` and
+    /// `kept/moved` are in the baseline, and `kept/moved` is now a link to a new folder.
+    /// Expected verdict: only a link that names the plain folder `kept/good` gets its
+    /// place. The work left is 0, so each other link has no verdict here.
+    #[test]
+    fn only_a_plain_known_folder_is_told_from_the_text() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("agentdog-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["r", "kept/good", "new", "shut/denied"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let dir = std::fs::canonicalize(dir).unwrap();
+        symlink("../new", dir.join("kept/moved")).unwrap();
+        symlink("kept", dir.join("by")).unwrap();
+        let known = [
+            "kept/good",
+            "kept/moved",
+            "kept/gone",
+            "shut/denied",
+            "r/loop",
+        ];
+        let stored = super::super::baseline::Stored {
+            skills: known
+                .map(|p| super::super::skill_files::skill_key(&dir.join(p)))
+                .map(|k| (k, Default::default()))
+                .into(),
+            ..Default::default()
+        };
+        let known = Known::new(Some(&stored));
+        let policy = Policy::new(vec![dir.clone()], vec![dir.join("shut")]);
+        let mut s = Scanner::new(Limits::default(), policy);
+        s.link_work = 0;
+        let absolute = dir.join("kept/good");
+        let above = format!("{}{}", "../".repeat(100), &absolute.to_str().unwrap()[1..]);
+        for (name, target, told) in [
+            ("absolute", absolute.to_str().unwrap(), true),
+            ("relative", ".././../kept//good/", false),
+            ("plain", "../kept/./good/", true),
+            ("moved", "../kept/moved", false),
+            ("by", "../by/good", false),
+            ("back", "../by/../kept/good", false),
+            ("gone", "../kept/gone", false),
+            ("denied", "../shut/denied", false),
+            ("loop", "loop", false),
+            ("above", above.as_str(), false),
+            ("new", "../new", false),
+        ] {
+            let link = dir.join("r").join(name);
+            symlink(target, &link).unwrap();
+            let got = s.known_link(&link, &known).map(|r| (r.canonical, r.hops));
+            assert_eq!(got, told.then(|| (absolute.clone(), 1)), "{name}");
+            assert_eq!(s.leads_to_known(&link, &known), told, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bytes that resolving took from its work on this thread while `f` ran.
     fn looked_up<T>(f: impl FnOnce() -> T) -> (u64, T) {
         let before = fsx::LOOKED_UP_IN_TEST.get();
         let out = f();
@@ -251,8 +340,8 @@ mod tests {
     /// B3: three roots of 300 new links, each a chain of 7 with long targets, beside a
     /// known skill and a link to another one.
     /// Expected verdict: before the known skills are read, following links takes at most
-    /// `LINK_WORK`, for all roots together. The known skill in its root is found. A link
-    /// past that work, also the one to the other known skill, is followed later.
+    /// `LINK_WORK`, for all roots together. The known skill in its root is found, and so
+    /// is the one that a link names directly (#80). A link past that work is followed later.
     #[test]
     fn slow_links_take_a_fixed_amount_of_work() {
         use std::os::unix::fs::symlink;
@@ -309,6 +398,7 @@ mod tests {
         assert!(work <= limit, "{work} bytes looked up");
         let found: Vec<_> = entries.iter().filter_map(Entry::folder).collect();
         assert!(found.contains(&plain.as_path()));
+        assert!(found.contains(&linked.as_path()));
         assert_eq!(entries.len(), 2 + 3 * 256);
         assert!(found.len() < entries.len());
         s.resolve_late(&mut entries);

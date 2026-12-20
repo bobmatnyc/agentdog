@@ -11,7 +11,7 @@
 // See #76
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::baseline::Stored;
 use super::config::possible_roots;
@@ -53,6 +53,35 @@ impl<'a> Known<'a> {
     pub fn skill(&self, path: &Path) -> bool {
         self.stored
             .is_none_or(|s| s.skills.contains_key(&skill_key(path)))
+    }
+
+    /// The known skill that the text of the link `path` names, when the target is some
+    /// `..` and then plain names. The folder of `path` must be canonical.
+    ///
+    /// This is what the text says, not where the link leads: a part of the target can be
+    /// a link itself. `Scanner::known_link` checks that.
+    // #80: told from one `readlink`, so it needs none of the fixed work for links.
+    pub fn named_by(&self, path: &Path) -> Option<PathBuf> {
+        let target = std::fs::read_link(path).ok()?;
+        let mut at = path.parent()?.to_path_buf();
+        let mut down = false;
+        for c in target.components() {
+            match c {
+                Component::RootDir => at = PathBuf::from("/"),
+                // Above `/`, or back out of a name that can be a link: not told here.
+                Component::ParentDir => {
+                    if down || !at.pop() {
+                        return None;
+                    }
+                }
+                Component::Normal(n) => {
+                    down = true;
+                    at.push(n);
+                }
+                _ => {}
+            }
+        }
+        self.skill(&at).then_some(at)
     }
 
     /// True when the config root given as `path` claims its budget before new owners. It
