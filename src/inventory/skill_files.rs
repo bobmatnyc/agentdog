@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::baseline::{Hashes, Skill, Stored};
-use super::budget::Room;
+use super::budget::{Filled, Room};
 use super::digest::{self, Digest, Dirs, Tag};
 use super::fsx::{self, EntryType, Reason};
 use super::scan::{Gap, Item, ItemKind, Scanner};
@@ -67,17 +67,30 @@ impl Listed {
     }
 }
 
-/// Lists the skill folder `root`: plain files by depth and name, then linked files.
-pub fn list(scanner: &mut Scanner, root: &Path, room: &mut Room) -> Listed {
+/// Lists the skill folders `roots`, which share `room`.
+pub fn list(scanner: &mut Scanner, roots: &[&Path], room: &mut Room) -> Vec<Listed> {
+    room.fill(roots.len(), |i, allowed| {
+        list_one(scanner, roots[i], allowed)
+    })
+}
+
+/// Lists one skill folder, at most `allowed` entries of it: plain files by depth and
+/// name, then linked files.
+fn list_one(scanner: &mut Scanner, root: &Path, allowed: usize) -> Filled<Listed> {
     let before = scanner.gaps.len();
     let mut folder = Folder::default();
-    let mut jobs = walk(scanner, root, &mut folder, room);
+    let walked = walk(scanner, root, &mut folder, allowed);
+    let mut jobs = walked.out;
     jobs.sort_by(|a, b| (a.linked, a.depth, &a.rel).cmp(&(b.linked, b.depth, &b.rel)));
-    Listed {
-        root: root.to_path_buf(),
-        folder,
-        jobs,
-        gaps: scanner.gaps.split_off(before),
+    Filled {
+        out: Listed {
+            root: root.to_path_buf(),
+            folder,
+            jobs,
+            gaps: scanner.gaps.split_off(before),
+        },
+        used: walked.used,
+        cut: walked.cut,
     }
 }
 
@@ -150,11 +163,17 @@ fn miss(scanner: &mut Scanner, root: &Path, rel: &Path, reason: Reason, folder: 
     folder.unread.insert(key(rel));
 }
 
-/// Lists one skill folder breadth-first and returns its files and links. `room` is what
-/// the folders may still list. Links are returned, never entered.
-fn walk(scanner: &mut Scanner, root: &Path, folder: &mut Folder, room: &mut Room) -> Vec<Job> {
+/// Lists one skill folder breadth-first and returns its files and links. `allowed` is
+/// how many entries it may list. Links are returned, never entered.
+fn walk(
+    scanner: &mut Scanner,
+    root: &Path,
+    folder: &mut Folder,
+    allowed: usize,
+) -> Filled<Vec<Job>> {
     let limits = scanner.limits();
-    let mut own_room = room.next();
+    let mut own_room = allowed;
+    let mut cut = false;
     let mut found = Vec::new();
     let mut queue = VecDeque::from([(PathBuf::new(), 0usize)]);
     while let Some((rel, depth)) = queue.pop_front() {
@@ -176,7 +195,7 @@ fn walk(scanner: &mut Scanner, root: &Path, folder: &mut Folder, room: &mut Room
             }
         };
         own_room -= entries.len();
-        room.take(entries.len());
+        cut |= truncated;
         if truncated {
             miss(scanner, root, &rel, Reason::DirEntryCap, folder);
         }
@@ -214,7 +233,11 @@ fn walk(scanner: &mut Scanner, root: &Path, folder: &mut Folder, room: &mut Room
             miss(scanner, root, &path, reason, folder);
         }
     }
-    found
+    Filled {
+        out: found,
+        used: allowed - own_room,
+        cut,
+    }
 }
 
 /// An entry that was listed and is now missing changed during the scan.
@@ -554,12 +577,10 @@ mod tests {
             scanner.items.insert((ItemKind::Skill, path), item);
         }
         let mut room = Room::new(&Limits::default());
-        let folders: SkillFiles = paths
-            .iter()
-            .map(|p| {
-                let listed = list(&mut scanner, p, &mut room);
-                read_listed(&mut scanner, listed)
-            })
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let folders: SkillFiles = list(&mut scanner, &paths, &mut room)
+            .into_iter()
+            .map(|listed| read_listed(&mut scanner, listed))
             .collect();
         assert_eq!(folders.len(), 4, "{:?}", folders.keys());
         assert!(folders.contains_key("/nonexistent-agentdog/plain"));
@@ -706,10 +727,8 @@ mod tests {
         let mut scanner = Scanner::new(late, policy);
         let mut folder = Folder::default();
         let root = std::fs::canonicalize(&big).unwrap();
-        assert!({
-            let mut room = Room::new(&late);
-            walk(&mut scanner, &root, &mut folder, &mut room).is_empty()
-        });
+        let walked = walk(&mut scanner, &root, &mut folder, 99);
+        assert!(walked.out.is_empty());
         assert_eq!(scanner.gaps[0].reason, Reason::TimeBudget);
         assert!(covered(&folder.unread, "f00"));
         let late_read = read(&mut scanner, &root.join("f00"), false);

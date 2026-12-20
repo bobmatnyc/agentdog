@@ -741,3 +741,160 @@ fn full_repository(t: &Case, repo: &str, files: usize) {
         }
     }
 }
+
+/// B1: 101 files of one byte in one skill, beside two of 100 large bytes, where 107 files
+/// and 200 of 300 bytes are enough for all; then large files beside many small owners.
+/// Expected verdict: no gap, and a change in the last file of the large skill is named.
+#[test]
+fn files_fit_beside_bytes() {
+    let mut t = Case::new("mixed");
+    t.root(Kind::Skills, "skills");
+    let tool = t.skill("skills/tool", 100);
+    for name in ["b", "c"] {
+        t.skill(&format!("skills/{name}"), 0);
+        for i in 0..2 {
+            t.file(format!("skills/{name}/big{i}"), &"x".repeat(5_000));
+        }
+    }
+    let limits = Limits {
+        max_bytes: 25_600,
+        ..files(120)
+    };
+    assert_eq!(t.run(limits)["gaps"], json!([]));
+    let last = t.file("skills/tool/f0099", "two");
+    let v = t.run(limits);
+    assert_eq!(findings(&v), [found("skill.file_changed", &last)]);
+    assert_eq!(v["gaps"], json!([]));
+    assert!(last.starts_with(tool));
+}
+
+/// B2, the fixed limits: 256 skills, the first with 300 files.
+/// Expected verdict: no gap, and a change in its last file is named. New folders beside
+/// them take no entries from it.
+#[test]
+fn a_folder_over_the_floor_is_listed_whole() {
+    let mut t = Case::new("over-floor");
+    for root in ["s", "t", "new"] {
+        t.root(Kind::Skills, root);
+        std::fs::create_dir(t.dir.join(root)).unwrap();
+    }
+    t.file("s/a/SKILL.md", "x");
+    for i in 0..300 {
+        t.file(format!("s/a/d{}/f{i:03}", i / 200), "x");
+    }
+    for i in 0..255 {
+        let root = if i < 250 { "s" } else { "t" };
+        t.skill(&format!("{root}/k{i:03}"), 0);
+    }
+    assert_eq!(t.run(full())["gaps"], json!([]));
+    for i in 0..200 {
+        t.skill(&format!("new/n{i:03}"), 1);
+    }
+    let last = t.file("s/a/d1/f299", "two");
+    let v = t.run(full());
+    assert_eq!(named(&v, "skill.file_changed"), [last]);
+    assert_eq!(v["gaps"], json!([]));
+}
+
+/// A known skill with files that were counted and then refused, beside a new one.
+/// Expected verdict: what they did not use goes to the new skill, which is read whole.
+#[test]
+fn files_refused_after_all_are_not_spent() {
+    let mut t = Case::new("refused");
+    t.root(Kind::Skills, "skills");
+    t.skill("skills/a", 8);
+    for i in 0..8 {
+        t.root(Kind::Deny, &format!("skills/a/f{i:04}"));
+    }
+    let first = t.run(files(12));
+    assert_eq!(gaps(&first, "sensitive_path").len(), 8);
+    let new = t.skill("skills/b", 8);
+    let v = t.run(files(12));
+    assert_eq!(gaps(&v, "file_budget"), [] as [PathBuf; 0]);
+    assert_eq!(findings(&v), [found("skill.unknown_provenance", &new)]);
+}
+
+/// T: skills whose `SKILL.md` the file limit cut when the baseline was recorded, read in
+/// full later.
+/// Expected verdict: each is a `not_in_baseline` gap and none is a new skill.
+#[test]
+fn skills_cut_at_baseline_are_gaps_not_new() {
+    let mut t = Case::new("cut");
+    t.root(Kind::Skills, "skills");
+    for i in 0..30 {
+        t.skill(&format!("skills/s{i:02}"), 0);
+    }
+    let cut = gaps(&t.run(files(26)), "file_budget");
+    let cut: Vec<PathBuf> = cut.iter().map(|p| p.parent().unwrap().into()).collect();
+    assert_eq!(cut.len(), 5);
+    let v = t.run(full());
+    assert_eq!(findings(&v), []);
+    assert_eq!(gaps(&v, "not_in_baseline"), cut);
+    assert_eq!(v["gaps"].as_array().unwrap().len(), 5);
+}
+
+/// The same in a repository: config files that are refused after they were counted, and
+/// a new repository.
+/// Expected verdict: the new repository is read whole.
+#[test]
+fn config_files_refused_after_all_are_not_spent() {
+    let mut t = Case::new("refused-repo");
+    t.root(Kind::Config, "old");
+    for i in 0..8 {
+        t.file(format!("old/.claude/hooks/h{i}"), "x");
+        t.root(Kind::Deny, &format!("old/.claude/hooks/h{i}"));
+    }
+    assert_eq!(gaps(&t.run(files(10)), "sensitive_path").len(), 8);
+    t.root(Kind::Config, "new");
+    let new: Vec<PathBuf> = (0..8)
+        .map(|i| t.file(format!("new/.claude/hooks/h{i}"), "x"))
+        .collect();
+    let v = t.run(files(10));
+    assert_eq!(named(&v, "config.added"), new);
+    assert_eq!(gaps(&v, "file_budget"), [] as [PathBuf; 0]);
+}
+
+/// B3, a whole run: 250 new links, each a chain of 7 with long targets, to one new skill.
+/// Following them all takes more than the fixed amount of work.
+/// Expected verdict: the change in the known skill is named, the new skill is named once,
+/// and every link is listed as a way to it.
+#[test]
+fn links_past_the_fixed_work_are_still_followed() {
+    use std::os::unix::fs::symlink;
+    let mut t = Case::new("slow");
+    t.root(Kind::Skills, "links");
+    t.root(Kind::Skills, "skills");
+    t.root(Kind::Allow, "kept");
+    std::fs::create_dir_all(t.dir.join("links")).unwrap();
+    t.skill("skills/z", 2);
+    t.run(full());
+    let target = t.skill("kept/new", 0);
+    std::fs::create_dir(t.dir.join("kept/a")).unwrap();
+    for i in 0..7 {
+        let next = match i {
+            6 => "new".to_string(),
+            _ => format!("c{}", i + 1),
+        };
+        let path = t.dir.join(format!("kept/c{i}"));
+        symlink(format!("{}{next}", "a/../".repeat(150)), path).unwrap();
+    }
+    for i in 0..250 {
+        symlink("../kept/c0", t.dir.join(format!("links/l{i:03}"))).unwrap();
+    }
+    let script = t.file("skills/z/f0001", "two");
+    let v = t.run(full());
+    let want = [
+        found("skill.file_changed", &script),
+        found("skill.unknown_provenance", &target),
+    ];
+    assert_eq!(findings(&v), want);
+    assert_eq!(
+        (&v["gaps"], &v["links"]["resolved"]),
+        (&json!([]), &json!(250))
+    );
+    let items = v["items"].as_array().unwrap();
+    let new = items
+        .iter()
+        .find(|i| i["aliases"].as_array().unwrap().len() == 250);
+    assert_eq!(new.unwrap()["path"], target.to_str().unwrap());
+}

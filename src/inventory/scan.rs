@@ -67,6 +67,12 @@ impl Default for Limits {
     }
 }
 
+/// Bytes of path looked up, over the run, to see which links lead to a known skill before
+/// the known skills are read.
+// #76: an ordinary link takes under 1,000, so this is enough for more than 4,000 links.
+// At 20 bytes or more a path, all of it is at most some 200,000 `lstat` calls.
+pub(super) const LINK_WORK: u64 = 4 * 1024 * 1024;
+
 /// What an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ItemKind {
@@ -154,6 +160,8 @@ pub struct Scanner {
     pub bytes: u64,
     /// #76: what the owner being read may still use. Nobody's at first: all of it.
     purse: Purse,
+    /// #76: what is left of `LINK_WORK`.
+    pub(super) link_work: u64,
     policy: Policy,
     pub items: BTreeMap<(ItemKind, PathBuf), Item>,
     pub gaps: Vec<Gap>,
@@ -177,6 +185,7 @@ impl Scanner {
         Scanner {
             limits,
             purse: Purse::whole(&limits),
+            link_work: LINK_WORK,
             start: Instant::now(),
             files: 0,
             bytes: 0,
@@ -305,7 +314,7 @@ impl Scanner {
 
     /// Lists `dir` and returns its candidates (links first, then directories or files,
     /// each by name) up to the cap; every candidate past the cap becomes a gap. Over the
-    /// cap, the skills that `known` has go before new ones (#76).
+    /// cap, the skills that `known` has go before new ones (#76), as far as `link_work` tells.
     pub(super) fn candidates(
         &mut self,
         dir: &File,
@@ -337,7 +346,10 @@ impl Scanner {
         if links.len() > cap {
             if let Some(known) = known {
                 links.sort_by_cached_key(|(path, is_link)| {
-                    let target = || fsx::resolve(path).is_ok_and(|r| known.skill(&r.canonical));
+                    let mut target = || match fsx::resolve_within(path, &mut self.link_work) {
+                        Some(Ok(r)) => known.skill(&r.canonical),
+                        _ => false,
+                    };
                     !(known.skill(path) || *is_link && target())
                 });
             }

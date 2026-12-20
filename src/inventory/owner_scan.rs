@@ -12,7 +12,7 @@
 // See #76
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::budget::{Purse, Room, shares};
 use super::config::{self, ConfigScan};
@@ -49,7 +49,8 @@ pub fn run(
             _ => others.push((at, root)),
         }
     }
-    let mut entries = scanner.list_skills(skills, missing_ok, known);
+    let entries = scanner.list_skills(skills, missing_ok, known);
+    let (mut entries, mut late): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.resolved());
     let folders = entries.iter().filter_map(|e| e.folder());
     let folders: BTreeSet<PathBuf> = folders
         .filter(|f| known.skill(f))
@@ -74,6 +75,7 @@ pub fn run(
     });
     for (root, mut purse) in repos_listed.into_iter().zip(repo_purses) {
         scanner.paid_by(&mut purse, |s| config.read(s, root));
+        pool = pool.with(purse);
     }
     let before = scanner.gaps.len();
     let mut files = SkillFiles::new();
@@ -83,16 +85,20 @@ pub fn run(
             let read = scanner.paid_by(&mut claim.purse, |s| skill_files::read_listed(s, listed));
             files.extend([read]);
         }
+        // What was counted and not read, such as a file that was refused.
+        pool = pool.with(claim.purse);
+    }
+    // Links that take too long to follow are new, and wait for the known owners.
+    scanner.resolve_late(&mut late);
+    for entry in late {
+        scanner.paid_by(&mut pool, |s| s.read_skill(entry));
     }
     let new = scanner.items.keys().filter(|(kind, path)| {
         *kind == ItemKind::Skill && !files.contains_key(&skill_files::skill_key(path))
     });
     let new: Vec<PathBuf> = new.map(|(_, path)| path.clone()).collect();
-    room.split(new.len());
-    let new: Vec<Listed> = new
-        .iter()
-        .map(|root| skill_files::list(scanner, root, &mut room))
-        .collect();
+    let new: Vec<&Path> = new.iter().map(PathBuf::as_path).collect();
+    let new = skill_files::list(scanner, &new, &mut room);
     let repos = config.list(scanner, repos.1);
     let mut sizes: Vec<Vec<u64>> = new.iter().map(|l| l.sizes().collect()).collect();
     sizes.extend(repos.iter().map(config::Listed::sizes));
@@ -124,11 +130,13 @@ fn claim(
         .iter()
         .map(|f| scanner.price(&f.join("SKILL.md")))
         .collect();
-    room.split(manifests.iter().flatten().count());
+    let skills = folders.iter().zip(&manifests).filter(|(_, m)| m.is_some());
+    let skills: Vec<&Path> = skills.map(|(f, _)| f.as_path()).collect();
+    let mut listed = skill_files::list(scanner, &skills, room).into_iter();
     let mut claims = BTreeMap::new();
     let mut sizes: Vec<Vec<u64>> = Vec::new();
     for (root, manifest) in folders.into_iter().zip(manifests) {
-        let listed = manifest.map(|_| skill_files::list(scanner, &root, room));
+        let listed = manifest.and_then(|_| listed.next());
         let files = listed.iter().flat_map(Listed::sizes);
         sizes.push(manifest.into_iter().chain(files).collect());
         let purse = Purse::default();

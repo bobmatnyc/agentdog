@@ -4,8 +4,9 @@
 //! Why: issue #76. Which skills the baseline knows must be settled before a new one is
 //! read, or a flood of new skills uses the budget of the known ones.
 //! What: `list_skills` lists every skill root and resolves its entries, those that the
-//! baseline holds by their own path first, so a flood cannot use the time they need. It
-//! keeps paths only, no open file. `read_skill` then records one entry, and reads its
+//! baseline holds by their own path first, and links up to a fixed amount of work, so a
+//! flood cannot use the time they need. `resolve_late` does the rest after the known
+//! skills are read. It keeps paths only, no open file. `read_skill` then records one entry, and reads its
 //! `SKILL.md` from the purse the caller chose.
 //! Test: `tests/owner_budget.rs`, `owner_tests.rs`, and the skill fixtures in
 //! `tests/inventory.rs`.
@@ -13,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::fsx::{Reason, Resolved};
+use super::fsx::{self, Reason, Resolved};
 use super::known::Known;
 use super::manifest::{field, front_matter};
 use super::roots::{Kind, Root};
@@ -27,11 +28,16 @@ pub struct Entry {
     path: PathBuf,
     is_link: bool,
     class: &'static str,
-    /// Where it leads; `None` when the time ran out first.
+    /// Where it leads; `None` when the time or `LINK_WORK` ran out first.
     found: Option<Result<Resolved, Reason>>,
 }
 
 impl Entry {
+    /// True when it is known where the entry leads.
+    pub fn resolved(&self) -> bool {
+        self.found.is_some()
+    }
+
     /// The canonical folder it leads to.
     pub fn folder(&self) -> Option<&Path> {
         match &self.found {
@@ -67,12 +73,34 @@ impl Scanner {
         // By the path as given first: telling where a link leads takes time.
         for first in [true, false] {
             for e in entries.iter_mut().filter(|e| known.skill(&e.path) == first) {
-                if !self.out_of_time() {
-                    e.found = Some(self.resolve_entry(&e.path, true));
+                if self.out_of_time() {
+                    continue;
                 }
+                // #76: the known skills are not read yet, so links get a fixed amount of
+                // work. One past it counts as new.
+                e.found = if e.is_link {
+                    let link = fsx::resolve_within(&e.path, &mut self.link_work);
+                    link.map(|r| r.and_then(|r| self.check_entry(r)))
+                } else {
+                    Some(self.resolve_entry(&e.path, true))
+                };
             }
         }
         entries
+    }
+
+    /// Opens what a link led to once, to check it.
+    fn check_entry(&self, resolved: Resolved) -> Result<Resolved, Reason> {
+        fsx::open_resolved(&resolved, self.policy(), true).map(|_| resolved)
+    }
+
+    /// Resolves the entries that `list_skills` did not get to.
+    pub fn resolve_late(&self, entries: &mut [Entry]) {
+        for e in entries.iter_mut().filter(|e| e.found.is_none()) {
+            if !self.out_of_time() {
+                e.found = Some(self.resolve_entry(&e.path, true));
+            }
+        }
     }
 
     /// The candidates of one root; `None` when it is absent. What a cap cut off is unread.
@@ -210,6 +238,83 @@ mod tests {
             }
             assert_eq!(s.links.entries, 0);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bytes of path that resolving looked up on this thread while `f` ran.
+    fn looked_up<T>(f: impl FnOnce() -> T) -> (u64, T) {
+        let before = fsx::LOOKED_UP_IN_TEST.get();
+        let out = f();
+        (fsx::LOOKED_UP_IN_TEST.get() - before, out)
+    }
+
+    /// B3: three roots of 300 new links, each a chain of 7 with long targets, beside a
+    /// known skill and a link to another one.
+    /// Expected verdict: before the known skills are read, following links takes at most
+    /// `LINK_WORK`, for all roots together. The known skill in its root is found. A link
+    /// past that work, also the one to the other known skill, is followed later.
+    #[test]
+    fn slow_links_take_a_fixed_amount_of_work() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("agentdog-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("x/a")).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let (plain, linked) = (dir.join("z/plain"), dir.join("kept/linked"));
+        for folder in [&plain, &linked, &dir.join("target")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        symlink(&linked, dir.join("z/link")).unwrap();
+        for i in 0..7 {
+            let next = match i {
+                6 => "../target".to_string(),
+                _ => format!("c{}", i + 1),
+            };
+            let target = format!("{}{next}", "a/../".repeat(150));
+            symlink(target, dir.join(format!("x/c{i}"))).unwrap();
+        }
+        let mut roots = vec![dir.join("z")];
+        for r in 0..3 {
+            let root = dir.join(format!("r{r}"));
+            std::fs::create_dir(&root).unwrap();
+            for i in 0..300 {
+                symlink("../x/c0", root.join(format!("a{i:03}"))).unwrap();
+            }
+            roots.push(root);
+        }
+        let stored = super::super::baseline::Stored {
+            skills: [&plain, &linked]
+                .map(|p| (super::super::skill_files::skill_key(p), Default::default()))
+                .into(),
+            ..Default::default()
+        };
+        let known = Known::new(Some(&stored));
+        let limits = Limits {
+            max_time: std::time::Duration::from_secs(3_600),
+            ..Limits::default()
+        };
+        let mut s = Scanner::new(limits, Policy::new(vec![dir.clone()], vec![]));
+        let list = || {
+            let root = |path| Root {
+                kind: Kind::Skills,
+                class: "test",
+                path,
+            };
+            let roots = roots.into_iter().map(root).enumerate().collect();
+            s.list_skills(roots, true, &known)
+        };
+        let (work, mut entries) = looked_up(list);
+        // The roots themselves and the known folder cost a few hundred bytes.
+        let limit = 4 * 1024 * 1024 + 8 * 1024;
+        assert!(work <= limit, "{work} bytes looked up");
+        let found: Vec<_> = entries.iter().filter_map(Entry::folder).collect();
+        assert!(found.contains(&plain.as_path()));
+        assert_eq!(entries.len(), 2 + 3 * 256);
+        assert!(found.len() < entries.len());
+        s.resolve_late(&mut entries);
+        assert!(entries.iter().all(Entry::resolved));
+        assert!(entries.iter().any(|e| e.folder() == Some(&linked)));
+        assert_eq!(s.links.entries, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
