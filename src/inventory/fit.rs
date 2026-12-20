@@ -62,8 +62,9 @@ pub fn full(owners: &[Owner]) -> Vec<Put> {
     puts.cloned().collect()
 }
 
-/// For owners whose complete forms do not all fit: chooses a form per owner within `room` bytes. At most a quarter of the room goes to
-/// marks, and the coarse forms leave half of what is left for the complete ones.
+/// For owners whose complete forms do not all fit: chooses a form per owner within `room`
+/// bytes. At most a quarter of the room goes to marks, and the coarse forms leave half of
+/// what is left for the complete ones.
 pub fn fit(owners: &[Owner], room: usize, rest: Put) -> Fitted {
     let mut left = room.saturating_sub(cost(&rest));
     let mut marks: Vec<(usize, &str)> = owners

@@ -220,7 +220,8 @@ fn shorten(
 
 /// Writes the baseline in `state_dir`, replacing any existing file: the sections of
 /// `keep` as they are, and `new` in full. Only when that passes the size cap is `new`
-/// shortened to fit (#73, #75): then half the free room is kept for each of config and skills, and either may use what the other leaves.
+/// shortened to fit (#73, #75): then half the free room is kept for each of config and
+/// skills, and either may use what the other leaves.
 /// Returns the paths that were read but did not fit and are recorded as unread. A
 /// baseline `load` would refuse for its size is not written: that is `OverSizeCap`, and
 /// an existing file stays.
