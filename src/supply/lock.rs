@@ -12,11 +12,14 @@
 //! nests deeper than `MAX_DEPTH` or passes its deadline is an `Err`; a file that is not
 //! version 2 or 3 is `unsupported_lockfile_version`. An entry that is skipped, and each
 //! duplicate key, is counted under its `Reason` in `Lock::gaps`; both entries of a
-//! duplicate entry key are kept. A lock key is a label: it is validated and never joined
-//! into a path. No user info or URL path of `resolved` is kept.
+//! duplicate entry key are kept, and an entry with a repeated field is kept once per
+//! value. Past `MAX_ENTRIES` entries or `MAX_KEPT_BYTES` kept, entries are
+//! `entry_cap`. A lock key is a label: it is validated and never joined into a path.
+//! No user info or URL path of `resolved` is kept.
 //! Test: `v2_and_v3_locks_read_every_entry`, `hostile_keys_are_named_and_never_kept`,
 //! `duplicate_keys_keep_both_entries`, `limits_are_named_gaps`,
-//! `unreadable_documents_are_one_reason`.
+//! `unreadable_documents_are_one_reason`, `repeated_field_is_compared_on_every_value`,
+//! `repeated_fields_stay_within_the_byte_budget`.
 // See #10
 // #10: S2 to S4 read the origin class, the flags and the integrity algorithm.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -34,6 +37,10 @@ pub const MAX_KEY: usize = 1024;
 pub const MAX_NAME: usize = 214;
 /// Longest kept string value (`version`, `resolved`, `integrity`), in bytes.
 pub const MAX_VALUE: usize = 2048;
+/// Most bytes the entries and the key set may hold, struct sizes included.
+// #10: repeated fields multiply entries; with the 8 MiB file in memory the reader stays
+// at 16 MiB, half the PRD's 32 MiB p95 RSS. A typical full lock needs about 6 MiB.
+pub const MAX_KEPT_BYTES: usize = 8 * 1024 * 1024;
 /// Time one file may take to parse.
 pub const TIME_BUDGET: Duration = Duration::from_secs(2);
 
@@ -46,7 +53,7 @@ pub enum Reason {
     UnsupportedLockfileVersion,
     /// The parse passed its deadline.
     TimeBudget,
-    /// The entry came after `MAX_ENTRIES` kept entries.
+    /// The entry came after `MAX_ENTRIES` kept entries, or after `MAX_KEPT_BYTES` ran out.
     EntryCap,
     /// A key over `MAX_KEY` or a name over `MAX_NAME`.
     NameTooLong,
@@ -127,6 +134,17 @@ impl Entry {
         let first = self.integrity.as_deref()?.split_whitespace().next()?;
         Some(first.split_once('-')?.0)
     }
+
+    /// #10: bytes this entry holds: the struct and its strings.
+    pub fn kept_bytes(&self) -> usize {
+        let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        std::mem::size_of::<Entry>()
+            + self.location.len()
+            + len(&self.name)
+            + len(&self.version)
+            + len(&self.host)
+            + len(&self.integrity)
+    }
 }
 
 /// A parsed lock file.
@@ -185,6 +203,10 @@ struct Acc {
     version: Option<Option<u64>>,
     version_twice: bool,
     packages: bool,
+    /// #10: bytes held by `entries` and `seen`, against `MAX_KEPT_BYTES`.
+    kept: usize,
+    /// #10: the byte budget ran out; nothing more is kept.
+    full: bool,
 }
 
 impl Acc {
@@ -265,7 +287,7 @@ const FIELDS: [&str; 10] = [
 
 /// One `packages` member; `key` is `None` when it was over `MAX_KEY`.
 fn entry(lx: &mut Lexer, acc: &mut Acc, key: Option<String>) -> R<()> {
-    if acc.entries.len() >= MAX_ENTRIES {
+    if acc.entries.len() >= MAX_ENTRIES || acc.full {
         acc.gap(Reason::EntryCap);
         return lx.skip(3);
     }
@@ -333,6 +355,8 @@ fn entry(lx: &mut Lexer, acc: &mut Acc, key: Option<String>) -> R<()> {
     // Both entries of a duplicate key are kept, so a benign twin cannot hide the other.
     if !acc.seen.insert(e.location.clone()) {
         acc.gap(Reason::DuplicateKey);
+    } else {
+        acc.kept += e.location.len();
     }
     let n = versions
         .len()
@@ -340,16 +364,20 @@ fn entry(lx: &mut Lexer, acc: &mut Acc, key: Option<String>) -> R<()> {
         .max(integrities.len())
         .max(1);
     for i in 0..n {
-        if acc.entries.len() >= MAX_ENTRIES {
-            acc.gap(Reason::EntryCap);
-            break;
-        }
         let resolved = nth(&resolveds, i);
         let mut v = e.clone();
         v.version = nth(&versions, i);
         v.integrity = nth(&integrities, i);
         v.host = resolved.as_deref().and_then(registry_host);
         v.origin = origin(v.flags.link, resolved.as_deref());
+        // #10: every copy counts against the byte budget; past it nothing more is kept.
+        let over = acc.kept + v.kept_bytes() > MAX_KEPT_BYTES;
+        if acc.entries.len() >= MAX_ENTRIES || over {
+            acc.full |= over;
+            acc.gap(Reason::EntryCap);
+            break;
+        }
+        acc.kept += v.kept_bytes();
         acc.entries.push(v);
     }
     Ok(())

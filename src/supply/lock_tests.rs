@@ -356,3 +356,44 @@ fn registry_host_ends_at_any_url_delimiter() {
         assert_eq!(registry_host(url).as_deref(), want, "{url}");
     }
 }
+
+/// Bytes the entries hold, counted here so the test also runs against older code.
+fn held(lock: &Lock) -> usize {
+    let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    lock.entries
+        .iter()
+        .map(|e| {
+            std::mem::size_of::<Entry>()
+                + e.location.len()
+                + len(&e.name)
+                + len(&e.version)
+                + len(&e.host)
+                + len(&e.integrity)
+        })
+        .sum()
+}
+
+#[test]
+fn repeated_fields_stay_within_the_byte_budget() {
+    // #10: about 300 KB of input that would keep about 100 MB as one copy per value.
+    let key = format!("packages/{}/node_modules/a", "k".repeat(1000));
+    let version = "1".repeat(MAX_VALUE);
+    let resolved = format!("https://{}/a", "h".repeat(MAX_VALUE - 10));
+    let mut body = format!(
+        r#"{{"lockfileVersion": 3, "packages": {{"{key}": {{"version": "{version}", "resolved": "{resolved}", "#
+    );
+    body.push_str(&r#""integrity": "", "#.repeat(20_000));
+    body.push_str(r#""dev": true}, "node_modules/b": {"version": "1.0.0"}}}"#);
+    let lock = read(&body).unwrap();
+    let kept = held(&lock);
+    assert!(
+        kept <= 8 * 1024 * 1024,
+        "{kept} bytes in {} entries",
+        lock.entries.len()
+    );
+    // Values are still compared up to the budget, and nothing is kept after it.
+    assert!(lock.entries.len() > 1000, "{}", lock.entries.len());
+    assert!(lock.entries.iter().all(|e| e.location == key));
+    assert_eq!(lock.gaps.get(&Reason::EntryCap), Some(&2));
+    assert_eq!(lock.gaps.get(&Reason::DuplicateKey), Some(&1));
+}
