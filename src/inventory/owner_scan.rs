@@ -144,9 +144,13 @@ fn claim(
 }
 
 /// Scans config `roots` alone, as the sampler does.
-pub fn config_only(scanner: &mut Scanner, roots: Vec<Root>, policy: &Policy) -> ConfigScan {
-    let known = Known::new(None);
+pub fn config_only(
+    scanner: &mut Scanner,
+    known: &Known,
+    roots: Vec<Root>,
+    policy: &Policy,
+) -> ConfigScan {
     let roots = roots.into_iter().enumerate().collect();
     let config = config::Scan::new(policy, true);
-    run(scanner, &known, roots, &[], config, true).0
+    run(scanner, known, roots, &[], config, true).0
 }

@@ -598,6 +598,100 @@ fn an_unreadable_baseline_reads_like_a_first_run() {
     assert_eq!(std::fs::read(&file).unwrap(), b"{");
 }
 
+/// Criterion 5 in the sampler's check: a small repository in the baseline, then four
+/// newly enrolled ones with 60 config files, given before it, and 40 files per run.
+/// Expected verdict: a change in the small one is named and none of its files is a gap;
+/// the new ones have `file_budget` gaps.
+#[test]
+fn new_repositories_cost_the_sampler_no_known_one() {
+    let t = Case::new("sampler");
+    let home = t.dir.join("home").into_os_string();
+    let env = move |v: &str| (v == "HOME").then(|| home.clone());
+    let rules = t.file("small/CLAUDE.md", "one");
+    let small = t.dir.join("small");
+    let state = t.dir.join("state");
+    config_check_in(files(40), &state, std::slice::from_ref(&small), &[], &env).unwrap();
+    let mut repos = Vec::new();
+    for r in 0..4 {
+        full_repository(&t, &format!("new{r}"), 5);
+        repos.push(t.dir.join(format!("new{r}")));
+    }
+    repos.push(small.clone());
+    t.file("small/CLAUDE.md", "two");
+    let check = config_check_in(files(40), &state, &repos, &[], &env).unwrap();
+    let changed = check
+        .findings
+        .iter()
+        .filter(|f| f["rule"] == "config.changed");
+    let changed: Vec<&Value> = changed.map(|f| &f["path"]).collect();
+    assert_eq!(changed, [&json!(rules.to_str().unwrap())]);
+    let cut = check.gaps.iter().filter(|((_, r), _)| *r == "file_budget");
+    let cut: Vec<(&str, u64)> = cut.map(|((p, _), n)| (p.as_str(), *n)).collect();
+    assert!(
+        cut.iter().all(|(p, _)| !Path::new(p).starts_with(&small)),
+        "{cut:?}"
+    );
+    assert_eq!(cut.iter().map(|(_, n)| n).sum::<u64>(), 60 + 1 - 40);
+}
+
+/// T11 (guard): a baseline in the text that commit 295c1b5 writes, for more files than
+/// one skill's share, so that this run reads fewer of them.
+/// Expected verdict: it loads, its skill and its repository are known, the files not read
+/// now are `file_budget` gaps, and nothing is a finding until a file changes.
+#[test]
+fn a_baseline_of_the_build_before_loads_without_findings() {
+    let mut t = Case::new("before");
+    t.root(Kind::Skills, "skills");
+    t.root(Kind::Config, "repo");
+    let skill = t.skill("skills/a", 30);
+    let rules = t.file("repo/CLAUDE.md", "x");
+    let id = |tag, p: &Path| {
+        let digest = digest::of(tag, p);
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let hash = "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+    let rows: Vec<String> = (0..30).map(|i| format!(r#""f{i:04}":"{hash}""#)).collect();
+    let text = concat!(
+        r#"{"schema_version":2,"created_at":"2026-12-20T00:00:00Z","rest":false,"capped":[],"#,
+        r#""config":{"<rules>":"<hash>"},"config_roots":[{"id":["<repo id>"],"unread":[]}],"#,
+        r#""skills":{"<skill>":{"hash":"<hash>","files":{<files>},"roots":["<root id>"],"#,
+        r#""unread":[]}},"skill_unread":[]}"#
+    );
+    let text = text
+        .replace("<files>", &rows.join(","))
+        .replace("<hash>", hash)
+        .replace("<skill>", skill.to_str().unwrap())
+        .replace("<rules>", rules.to_str().unwrap())
+        .replace(
+            "<repo id>",
+            &id(digest::Tag::ConfigRoot, &t.dir.join("repo")),
+        )
+        .replace(
+            "<root id>",
+            &id(digest::Tag::SkillRoot, &t.dir.join("skills")),
+        );
+    std::fs::create_dir(t.dir.join("state")).unwrap();
+    std::fs::write(t.dir.join("state").join(baseline::FILE_NAME), text).unwrap();
+    for change in [false, true] {
+        let mut want = Vec::new();
+        if change {
+            t.file("repo/CLAUDE.md", "two");
+            want.push(found("config.changed", &rules));
+            let script = t.file("skills/a/f0000", "two");
+            want.push(found("skill.file_changed", &script));
+        }
+        let v = t.run(files(20));
+        assert_eq!(v["baseline"]["status"], "loaded");
+        assert_eq!(findings(&v), want);
+        // 19 files for both owners: one for the repository, 18 for the skill.
+        assert_eq!(gaps(&v, "file_budget").len(), 31 - 18);
+        assert_eq!(v["gaps"].as_array().unwrap().len(), 31 - 18);
+    }
+}
+
 /// T1, criterion 6, the fixed limits: 250 skill folders of 7 files beside one with 40.
 /// Expected verdict: a changed file in the ordinary skill is named and nothing is a gap.
 #[test]

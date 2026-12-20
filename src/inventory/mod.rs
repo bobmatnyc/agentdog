@@ -461,6 +461,17 @@ pub fn config_check(
     tool_files: &[PathBuf],
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<ConfigCheck, String> {
+    config_check_in(Limits::default(), state_dir, repos, tool_files, env)
+}
+
+/// `config_check` under `limits`, which tests shrink.
+fn config_check_in(
+    limits: Limits,
+    state_dir: &Path,
+    repos: &[PathBuf],
+    tool_files: &[PathBuf],
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<ConfigCheck, String> {
     let home = env("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -477,7 +488,7 @@ pub fn config_check(
             roots,
             state_dir: Some(state_dir.to_path_buf()),
         };
-        if let Section::FirstRun(Err(r)) = run(&opts, Limits::default(), env)?.baseline.skills {
+        if let Section::FirstRun(Err(r)) = run(&opts, limits, env)?.baseline.skills {
             unwritten = Some(r);
         }
     }
@@ -494,9 +505,12 @@ pub fn config_check(
         .filter_map(|r| fsx::resolve(&r.path).ok().map(|x| x.canonical))
         .collect();
     let policy = fsx::Policy::new(allowed, project::deny_paths(env));
-    let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
-    let scan = owner_scan::config_only(&mut scanner, config_roots, &policy);
-    let (stored, failed) = match baseline::load(state_dir) {
+    // #76: repositories in the baseline are read before newly enrolled ones.
+    let loaded = baseline::load(state_dir);
+    let known = known::Known::new(loaded.stored());
+    let mut scanner = Scanner::new(limits, fsx::Policy::default());
+    let scan = owner_scan::config_only(&mut scanner, &known, config_roots, &policy);
+    let (stored, failed) = match loaded {
         baseline::Loaded::Present(s, _) if s.config.is_some() => (Some(s), None),
         baseline::Loaded::Unreadable(r) => (None, Some(r)),
         // Not written, or written before config tracking.
