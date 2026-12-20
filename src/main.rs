@@ -26,6 +26,8 @@ mod sampler;
 mod sha256;
 mod state;
 mod store;
+// #10: npm lock file reader for supply-chain observation.
+mod supply;
 mod time;
 
 use std::io::Write;
