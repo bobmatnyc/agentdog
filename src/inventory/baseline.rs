@@ -159,6 +159,16 @@ pub enum Loaded {
     Unreadable(Reason),
 }
 
+impl Loaded {
+    /// The baseline, if one was read.
+    pub fn stored(&self) -> Option<&Stored> {
+        match self {
+            Loaded::Present(stored, _) => Some(stored),
+            _ => None,
+        }
+    }
+}
+
 /// Loads the baseline from `state_dir`, creating the directory (0700) if it is absent.
 pub fn load(state_dir: &Path) -> Loaded {
     if let Err(e) = std::fs::DirBuilder::new()

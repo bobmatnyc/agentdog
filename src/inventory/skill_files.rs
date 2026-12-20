@@ -4,10 +4,10 @@
 //! Why: issue #70. Skills run scripts, so a hash of `SKILL.md` alone misses a tampered
 //! script. A skill folder is untrusted and can be huge, linked or partly unreadable, and
 //! none of that may read as "unchanged".
-//! What: `scan` runs after the skill, npm, bin and config roots, so a skill folder can
-//! never use budget they need. It lists every skill folder breadth-first, then hashes
-//! plain files with the folder of the smallest demand first, then linked files. Nothing
-//! is skipped by name: an entry is hashed, entered, or a gap. `compare` names each file
+//! What: `list` lists one skill folder breadth-first, with the size of each file, so that
+//! its share of the budget is known before anything in it is read (#76). `read_listed`
+//! then hashes plain files, then linked files. Nothing is skipped by name: an entry is
+//! hashed, entered, or a gap. `compare` names each file
 //! changed, added or removed, and turns what the baseline never read into gaps.
 //! Test: `skills_with_undecodable_names_stay_apart`, `shared_budget_serves_small_skills_first`, `keys_are_unique_and_printable`,
 //! `covered_matches_whole_components`, and the `skill_*` fixtures in `tests/inventory.rs`.
@@ -41,51 +41,57 @@ pub struct Folder {
     pub unread: BTreeSet<String>,
 }
 
-/// A file to hash, with the fields that order the reads.
+/// A file to hash.
 struct Job {
     linked: bool,
-    /// The folder's share of the file or byte limit, whichever is larger.
-    demand: u128,
-    skill: usize,
     depth: usize,
     rel: PathBuf,
+    /// What reading it takes from a budget; `None` when it will not be read (#76).
+    size: Option<u64>,
 }
 
-/// Walks and hashes every inventoried skill's folder, keyed by canonical skill path.
-pub fn scan(scanner: &mut Scanner) -> SkillFiles {
-    let limits = scanner.limits();
-    let roots: Vec<PathBuf> = scanner
-        .items
-        .values()
-        .filter(|i| i.kind == ItemKind::Skill)
-        .map(|i| i.path.clone())
-        .collect();
-    let mut folders = vec![Folder::default(); roots.len()];
-    let mut jobs = Vec::new();
-    // #76: no folder takes the entries of a later one.
-    let mut room = Room::new(&limits);
-    room.split(roots.len());
-    for (skill, root) in roots.iter().enumerate() {
-        let (found, bytes) = walk(scanner, root, &mut folders[skill], &mut room);
-        // Compare files/max_files with bytes/max_bytes without dividing.
-        let demand = (found.len() as u128 * u128::from(limits.max_bytes))
-            .max(u128::from(bytes) * limits.max_files as u128);
-        jobs.extend(found.into_iter().map(|(linked, depth, rel)| Job {
-            linked,
-            demand,
-            skill,
-            depth,
-            rel,
-        }));
+/// One skill folder that is listed and not read yet.
+pub struct Listed {
+    pub root: PathBuf,
+    folder: Folder,
+    /// In read order.
+    jobs: Vec<Job>,
+    /// Held back, since a folder whose `SKILL.md` gives no skill is not reported.
+    gaps: Vec<Gap>,
+}
+
+impl Listed {
+    /// The sizes of the files that use up budget, in read order.
+    pub fn sizes(&self) -> impl Iterator<Item = u64> {
+        self.jobs.iter().filter_map(|j| j.size)
     }
-    // Smallest folder first, so one very large skill only ever runs itself out of budget.
-    // Links go last: a link's own size says nothing about what it costs to read.
-    jobs.sort_by(|a, b| {
-        (a.linked, a.demand, a.skill, a.depth, &a.rel)
-            .cmp(&(b.linked, b.demand, b.skill, b.depth, &b.rel))
-    });
+}
+
+/// Lists the skill folder `root`: plain files by depth and name, then linked files.
+pub fn list(scanner: &mut Scanner, root: &Path, room: &mut Room) -> Listed {
+    let before = scanner.gaps.len();
+    let mut folder = Folder::default();
+    let mut jobs = walk(scanner, root, &mut folder, room);
+    jobs.sort_by(|a, b| (a.linked, a.depth, &a.rel).cmp(&(b.linked, b.depth, &b.rel)));
+    Listed {
+        root: root.to_path_buf(),
+        folder,
+        jobs,
+        gaps: scanner.gaps.split_off(before),
+    }
+}
+
+/// Hashes the files of a listed folder from the scanner's purse. Returns the skill's key
+/// and what was read.
+pub fn read_listed(scanner: &mut Scanner, listed: Listed) -> (String, Folder) {
+    let Listed {
+        root,
+        mut folder,
+        jobs,
+        gaps,
+    } = listed;
+    scanner.gaps.extend(gaps);
     for job in jobs {
-        let (root, folder) = (&roots[job.skill], &mut folders[job.skill]);
         match read(scanner, &root.join(&job.rel), job.linked) {
             Ok(Some(hash)) => {
                 folder.files.insert(key(&job.rel), hash);
@@ -94,10 +100,22 @@ pub fn scan(scanner: &mut Scanner) -> SkillFiles {
             Ok(None) => {
                 folder.unread.insert(key(&job.rel));
             }
-            Err(r) => miss(scanner, root, &job.rel, r, folder),
+            Err(r) => miss(scanner, &root, &job.rel, r, &mut folder),
         }
     }
-    roots.iter().map(|r| skill_key(r)).zip(folders).collect()
+    (skill_key(&root), folder)
+}
+
+/// The size of a skill file if it will be read: where a link leads, it costs what its
+/// target does.
+// #76: thousands of links that lead nowhere must not count as files an owner needs.
+fn price(scanner: &Scanner, path: &Path, linked: bool) -> Option<u64> {
+    if !linked {
+        return scanner.price(path);
+    }
+    let target = fsx::resolve(path).ok()?.canonical;
+    scanner.policy().check(&target).ok()?;
+    scanner.price(&target)
 }
 
 /// The skills of a new baseline: each `SKILL.md` hash, each file's hash, and a digest per
@@ -132,19 +150,12 @@ fn miss(scanner: &mut Scanner, root: &Path, rel: &Path, reason: Reason, folder: 
     folder.unread.insert(key(rel));
 }
 
-/// Lists one skill folder breadth-first and returns its files and links as
-/// `(linked, depth, relative path)`, with the total size of the plain files. `room` is
-/// what the folders may still list. Links are returned, never entered.
-fn walk(
-    scanner: &mut Scanner,
-    root: &Path,
-    folder: &mut Folder,
-    room: &mut Room,
-) -> (Vec<(bool, usize, PathBuf)>, u64) {
+/// Lists one skill folder breadth-first and returns its files and links. `room` is what
+/// the folders may still list. Links are returned, never entered.
+fn walk(scanner: &mut Scanner, root: &Path, folder: &mut Folder, room: &mut Room) -> Vec<Job> {
     let limits = scanner.limits();
     let mut own_room = room.next();
     let mut found = Vec::new();
-    let mut bytes = 0u64;
     let mut queue = VecDeque::from([(PathBuf::new(), 0usize)]);
     while let Some((rel, depth)) = queue.pop_front() {
         if scanner.out_of_time() {
@@ -187,12 +198,14 @@ fn walk(
                 Ok(t @ (EntryType::File | EntryType::Link)) => {
                     taken += 1;
                     let linked = t == EntryType::Link;
-                    if !linked {
-                        // For the read order only; the read takes its own fstat size.
-                        let size = std::fs::symlink_metadata(root.join(&path));
-                        bytes = bytes.saturating_add(size.map_or(0, |m| m.len()));
-                    }
-                    found.push((linked, depth, path));
+                    // To split the budget only; the read takes its own fstat size.
+                    let size = price(scanner, &root.join(&path), linked);
+                    found.push(Job {
+                        linked,
+                        depth,
+                        rel: path,
+                        size,
+                    });
                     continue;
                 }
                 Ok(EntryType::Other) => Reason::NotRegularFile,
@@ -201,7 +214,7 @@ fn walk(
             miss(scanner, root, &path, reason, folder);
         }
     }
-    (found, bytes)
+    found
 }
 
 /// An entry that was listed and is now missing changed during the scan.
@@ -216,9 +229,6 @@ fn vanished(r: Reason) -> Reason {
 /// its target checked like any link candidate; a link to a directory is not followed.
 /// `Ok(None)` means the read recorded its own gap.
 fn read(scanner: &mut Scanner, path: &Path, linked: bool) -> Result<Option<String>, Reason> {
-    if scanner.files >= scanner.limits().max_files {
-        return Err(Reason::FileBudget);
-    }
     if scanner.out_of_time() {
         return Err(Reason::TimeBudget);
     }
@@ -525,6 +535,7 @@ mod tests {
     #[test]
     fn skills_with_undecodable_names_stay_apart() {
         let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
+        let mut paths = Vec::new();
         for name in [&b"\xfe"[..], b"\xff", b"\\xff", b"plain"] {
             let path = Path::new("/nonexistent-agentdog").join(OsStr::from_bytes(name));
             let item = Item {
@@ -539,9 +550,17 @@ mod tests {
                 content_hash: Some("sha256:00".into()),
                 bins: Vec::new(),
             };
+            paths.push(path.clone());
             scanner.items.insert((ItemKind::Skill, path), item);
         }
-        let folders = scan(&mut scanner);
+        let mut room = Room::new(&Limits::default());
+        let folders: SkillFiles = paths
+            .iter()
+            .map(|p| {
+                let listed = list(&mut scanner, p, &mut room);
+                read_listed(&mut scanner, listed)
+            })
+            .collect();
         assert_eq!(folders.len(), 4, "{:?}", folders.keys());
         assert!(folders.contains_key("/nonexistent-agentdog/plain"));
         let skills = recorded(scanner.items.values(), &folders);
@@ -689,9 +708,7 @@ mod tests {
         let root = std::fs::canonicalize(&big).unwrap();
         assert!({
             let mut room = Room::new(&late);
-            walk(&mut scanner, &root, &mut folder, &mut room)
-                .0
-                .is_empty()
+            walk(&mut scanner, &root, &mut folder, &mut room).is_empty()
         });
         assert_eq!(scanner.gaps[0].reason, Reason::TimeBudget);
         assert!(covered(&folder.unread, "f00"));

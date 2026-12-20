@@ -8,7 +8,7 @@
 //! Config values can be secrets, so nothing from a file's content leaves this module
 //! except a hash (into the baseline only), the line numbers of hidden characters, and
 //! the MCP server names and package pins `mcp` keeps (#19).
-//! What: `scan` opens the fixed paths of `CONFIG_FILES` under each config root (an
+//! What: `Scan` opens the fixed paths of `CONFIG_FILES` under each config root (an
 //! enrolled repository, or the home directory) through the scanner's bounded reader,
 //! under a policy that allows only the config roots. No file or directory on the way is
 //! followed as a link. Each file is hashed; a rules file is also checked for zero-width,
@@ -29,7 +29,7 @@ use super::digest::{self, Digest, Dirs, Tag, given};
 use super::fsx::{self, EntryType, Policy, Reason};
 use super::mcp;
 use super::roots::Root;
-use super::scan::{Gap, RootStatus, Scanner};
+use super::scan::{Gap, Scanner};
 use super::skill_files::{join, key_path, skill_key};
 
 /// What a config file configures.
@@ -168,120 +168,208 @@ pub struct ConfigScan {
     gone: BTreeSet<PathBuf>,
 }
 
-/// Scans each config root; every root gets a status, every skipped path a gap. `capped`
-/// are config roots the caller dropped at the root cap; they count as not read.
-pub fn scan(
-    scanner: &mut Scanner,
-    roots: Vec<Root>,
-    capped: Vec<PathBuf>,
-    policy: &Policy,
-    missing_ok: bool,
-) -> ConfigScan {
-    let mut out = ConfigScan::default();
-    let before = scanner.gaps.len();
-    let mut refused = BTreeSet::new();
-    // #73: one directory has many spellings, so an unread root is kept by its canonical
-    // path. Its gap names it as given.
-    let real = |p: &Path| fsx::resolve(p).map_or_else(|_| given(p), |r| r.canonical);
-    // A capped root that does not exist is absent, not unread.
-    let capped = capped.iter().map(|p| (p, fsx::resolve(p)));
-    let capped = capped.filter(|(_, r)| !matches!(r, Err(Reason::Dangling)));
-    let mut capped: Vec<_> = capped.map(|(p, _)| (real(p), p.clone())).collect();
-    let mut shut = Vec::new();
-    let mut root_gaps = Vec::new();
-    for root in roots {
-        let outcome = scan_root(scanner, &root, policy, missing_ok, &mut out, &mut refused);
-        if let Err(reason) = outcome {
-            if reason != Reason::Dangling {
-                shut.push((real(&root.path), root.path.clone()));
-            }
-            root_gaps.push(Gap::new(root.path.clone(), reason));
-        }
-        scanner.roots.push(RootStatus { root, outcome });
-    }
-    // A root read under another spelling is not unread.
-    for dropped in [&mut shut, &mut capped] {
-        dropped.retain(|(p, _)| !out.canonical.contains(p));
-    }
-    out.shut = shut;
-    out.capped = capped;
-    // #73: a missing path is not unread, and a file can be hashed and still be a gap.
-    let gaps = scanner.gaps[before..]
-        .iter()
-        .filter(|g| g.reason != Reason::Dangling);
-    let unread: Vec<&Path> = gaps.map(|g| g.path.as_path()).collect();
-    out.keep_unread(&unread);
-    scanner.gaps.extend(root_gaps);
-    out
+/// A config file found in the listing and not read yet.
+struct Job {
+    path: PathBuf,
+    class: Class,
+    /// #19: set for a file whose MCP servers are listed.
+    harness: Option<&'static str>,
+    /// What reading it takes from a budget; `None` when it will be refused.
+    size: Option<u64>,
 }
 
-fn scan_root(
-    scanner: &mut Scanner,
-    root: &Root,
-    policy: &Policy,
+/// One config root that is listed and not read yet (#76).
+pub struct Listed(Vec<Job>);
+
+impl Listed {
+    /// The sizes of the files that use up budget, in read order.
+    pub fn sizes(&self) -> Vec<u64> {
+        self.0.iter().filter_map(|j| j.size).collect()
+    }
+}
+
+/// The config scan of one run, in three steps: `list` roots, `read` each, `finish`.
+// #76: what a root needs must be known before its share is, and so before any read.
+pub struct Scan<'a> {
+    policy: &'a Policy,
     missing_ok: bool,
-    out: &mut ConfigScan,
-    refused: &mut BTreeSet<PathBuf>,
-) -> Result<bool, Reason> {
-    if scanner.out_of_time() {
-        return Err(Reason::TimeBudget);
-    }
-    let canonical = match fsx::resolve(&root.path) {
-        // A root inside a credential location is never read.
-        Ok(r) if policy.sensitive(&r.canonical) => return Err(Reason::SensitivePath),
-        Ok(r) => r.canonical,
-        Err(Reason::Dangling) => {
-            out.gone.insert(given(&root.path));
-            return if missing_ok {
-                Ok(false)
-            } else {
-                Err(Reason::Dangling)
-            };
+    out: ConfigScan,
+    refused: BTreeSet<PathBuf>,
+    /// The gaps below the roots, and those of the roots themselves.
+    gaps: Vec<Gap>,
+    root_gaps: Vec<Gap>,
+}
+
+// #73: one directory has many spellings, so an unread root is kept by its canonical
+// path. Its gap names it as given.
+fn real(p: &Path) -> PathBuf {
+    fsx::resolve(p).map_or_else(|_| given(p), |r| r.canonical)
+}
+
+impl<'a> Scan<'a> {
+    pub fn new(policy: &'a Policy, missing_ok: bool) -> Scan<'a> {
+        Scan {
+            policy,
+            missing_ok,
+            out: ConfigScan::default(),
+            refused: BTreeSet::new(),
+            gaps: Vec::new(),
+            root_gaps: Vec::new(),
         }
-        Err(e) => return Err(e),
-    };
-    // The root must be a directory. It is not listed; only table paths are opened.
-    fsx::open_canonical(&canonical, true)?;
-    let seen = !out.canonical.insert(canonical.clone());
-    out.roots.push((canonical.clone(), root.path.clone()));
-    if seen {
-        return Ok(true);
     }
-    for entry in CONFIG_FILES {
-        let path = canonical.join(entry.rel);
-        if scanner.out_of_time() {
-            scanner.gap(path, Reason::TimeBudget);
-            continue;
-        }
-        let rel = Path::new(entry.rel);
-        let dirs = if entry.dir {
-            rel
-        } else {
-            rel.parent().unwrap_or(Path::new(""))
-        };
-        match plain_dirs(&canonical, dirs, policy) {
-            Ok(None) => {}
-            Ok(Some(missing)) => {
-                out.absent.insert(missing);
-                continue;
-            }
-            Err((p, r)) => {
-                // `.claude` and its siblings are on several rows; one gap each.
-                if refused.insert(p.clone()) {
-                    scanner.gap(p, r);
+
+    /// Lists the table paths of each root, which comes with its place among the roots of
+    /// the run. Every root gets a status.
+    pub fn list(&mut self, scanner: &mut Scanner, roots: Vec<(usize, Root)>) -> Vec<Listed> {
+        let before = scanner.gaps.len();
+        let mut listed = Vec::new();
+        for (at, root) in roots {
+            let mut jobs = Vec::new();
+            let outcome = self.list_root(scanner, &root, &mut jobs);
+            if let Err(reason) = outcome {
+                if reason != Reason::Dangling {
+                    let shut = (real(&root.path), root.path.clone());
+                    self.out.shut.push(shut);
                 }
-                continue;
+                self.root_gaps.push(Gap::new(root.path.clone(), reason));
+            }
+            listed.push(Listed(jobs));
+            scanner.place_root(at, root, outcome);
+        }
+        self.gaps.extend(scanner.gaps.drain(before..));
+        listed
+    }
+
+    /// Reads the files of one root from the scanner's purse.
+    pub fn read(&mut self, scanner: &mut Scanner, root: Listed) {
+        let before = scanner.gaps.len();
+        for job in root.0 {
+            if scanner.out_of_time() {
+                scanner.gap(job.path, Reason::TimeBudget);
+            } else {
+                read(scanner, &job, self.policy, &mut self.out);
             }
         }
-        if entry.dir {
-            list(scanner, &path, entry.class, policy, out);
-        } else {
-            // #19: a file with MCP servers is parsed for the server inventory.
-            let harness = mcp::harness_for(entry.rel);
-            read(scanner, &path, entry.class, harness, policy, out);
-        }
+        self.gaps.extend(scanner.gaps.drain(before..));
     }
-    Ok(true)
+
+    /// The finished scan, with a gap for every skipped path. `capped` are config roots
+    /// the caller dropped at the root cap; they count as not read.
+    pub fn finish(self, scanner: &mut Scanner, capped: &[PathBuf]) -> ConfigScan {
+        let mut out = self.out;
+        // A capped root that does not exist is absent, not unread.
+        let capped = capped.iter().map(|p| (p, fsx::resolve(p)));
+        let capped = capped.filter(|(_, r)| !matches!(r, Err(Reason::Dangling)));
+        out.capped = capped.map(|(p, _)| (real(p), p.clone())).collect();
+        // A root read under another spelling is not unread.
+        for dropped in [&mut out.shut, &mut out.capped] {
+            dropped.retain(|(p, _)| !out.canonical.contains(p));
+        }
+        // #73: a missing path is not unread, and a file can be hashed and still be a gap.
+        let gaps = self.gaps.iter().filter(|g| g.reason != Reason::Dangling);
+        let unread: Vec<&Path> = gaps.map(|g| g.path.as_path()).collect();
+        out.keep_unread(&unread);
+        scanner.gaps.extend(self.gaps);
+        scanner.gaps.extend(self.root_gaps);
+        out
+    }
+
+    fn list_root(
+        &mut self,
+        scanner: &mut Scanner,
+        root: &Root,
+        jobs: &mut Vec<Job>,
+    ) -> Result<bool, Reason> {
+        let Scan {
+            policy,
+            missing_ok,
+            out,
+            refused,
+            ..
+        } = self;
+        if scanner.out_of_time() {
+            return Err(Reason::TimeBudget);
+        }
+        let canonical = match fsx::resolve(&root.path) {
+            // A root inside a credential location is never read.
+            Ok(r) if policy.sensitive(&r.canonical) => return Err(Reason::SensitivePath),
+            Ok(r) => r.canonical,
+            Err(Reason::Dangling) => {
+                out.gone.insert(given(&root.path));
+                return if *missing_ok {
+                    Ok(false)
+                } else {
+                    Err(Reason::Dangling)
+                };
+            }
+            Err(e) => return Err(e),
+        };
+        // The root must be a directory. It is not listed; only table paths are opened.
+        fsx::open_canonical(&canonical, true)?;
+        let seen = !out.canonical.insert(canonical.clone());
+        out.roots.push((canonical.clone(), root.path.clone()));
+        if seen {
+            return Ok(true);
+        }
+        for entry in CONFIG_FILES {
+            let path = canonical.join(entry.rel);
+            if scanner.out_of_time() {
+                scanner.gap(path, Reason::TimeBudget);
+                continue;
+            }
+            let rel = Path::new(entry.rel);
+            let dirs = if entry.dir {
+                rel
+            } else {
+                rel.parent().unwrap_or(Path::new(""))
+            };
+            match plain_dirs(&canonical, dirs, policy) {
+                Ok(None) => {}
+                Ok(Some(missing)) => {
+                    out.absent.insert(missing);
+                    continue;
+                }
+                Err((p, r)) => {
+                    // `.claude` and its siblings are on several rows; one gap each.
+                    if refused.insert(p.clone()) {
+                        scanner.gap(p, r);
+                    }
+                    continue;
+                }
+            }
+            if entry.dir {
+                list(scanner, &path, entry.class, policy, out, jobs);
+            } else {
+                // #19: a file with MCP servers is parsed for the server inventory.
+                let harness = mcp::harness_for(entry.rel);
+                add(scanner, path, entry.class, harness, out, jobs);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Adds a file of the table to `jobs`, or notes that it is missing.
+fn add(
+    scanner: &Scanner,
+    path: PathBuf,
+    class: Class,
+    harness: Option<&'static str>,
+    out: &mut ConfigScan,
+    jobs: &mut Vec<Job>,
+) {
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            out.absent.insert(path);
+        }
+        // Anything else is refused, or fails, when it is read.
+        _ => jobs.push(Job {
+            size: scanner.price(&path),
+            path,
+            class,
+            harness,
+        }),
+    }
 }
 
 /// Walks `rel` under `root` with `lstat`: `Ok(None)` when every component is a plain
@@ -311,8 +399,15 @@ pub(super) fn plain_dirs(
     Ok(None)
 }
 
-/// Reads every non-dot file of a table directory, up to the per-directory caps.
-fn list(scanner: &mut Scanner, dir: &Path, class: Class, policy: &Policy, out: &mut ConfigScan) {
+/// Lists every non-dot file of a table directory, up to the per-directory caps.
+fn list(
+    scanner: &mut Scanner,
+    dir: &Path,
+    class: Class,
+    policy: &Policy,
+    out: &mut ConfigScan,
+    jobs: &mut Vec<Job>,
+) {
     let limits = scanner.limits();
     let listed = policy
         .check(dir)
@@ -346,25 +441,21 @@ fn list(scanner: &mut Scanner, dir: &Path, class: Class, policy: &Policy, out: &
             continue;
         }
         taken += 1;
-        if scanner.out_of_time() {
-            scanner.gap(path, Reason::TimeBudget);
-            continue;
-        }
-        read(scanner, &path, class, None, policy, out);
+        add(scanner, path, class, None, out, jobs);
     }
 }
 
 /// Hashes one config file; a rules file is also checked for hidden characters, and a
 /// file with a `harness` has its MCP servers listed (#19). The body is dropped before
 /// return.
-fn read(
-    scanner: &mut Scanner,
-    path: &Path,
-    class: Class,
-    harness: Option<&'static str>,
-    policy: &Policy,
-    out: &mut ConfigScan,
-) {
+fn read(scanner: &mut Scanner, job: &Job, policy: &Policy, out: &mut ConfigScan) {
+    let Job {
+        path,
+        class,
+        harness,
+        ..
+    } = job;
+    let (class, harness) = (*class, *harness);
     if out.files.contains_key(path) {
         return;
     }
@@ -860,5 +951,43 @@ mod tests {
         for e in CONFIG_FILES.iter().filter(|e| e.class == Class::Mcp) {
             assert!(mcp::harness_for(e.rel).is_some(), "{}", e.rel);
         }
+    }
+
+    /// The time runs out after a root was listed and before its files are read.
+    /// Expected verdict: each file is a `time_budget` gap and counts as not read.
+    #[test]
+    fn files_listed_and_not_read_in_time_are_unread() {
+        let dir = std::env::temp_dir().join(format!("agentdog-cfglate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude/hooks")).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let files = [dir.join(".claude/hooks/pre.sh"), dir.join("CLAUDE.md")];
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+        let root = Root {
+            kind: super::super::Kind::Config,
+            class: "test",
+            path: dir.clone(),
+        };
+        let policy = Policy::new(vec![dir.clone()], vec![]);
+        let mut scan = Scan::new(&policy, true);
+        let limits = super::super::Limits::default();
+        let mut scanner = Scanner::new(limits, Policy::default());
+        let listed = scan.list(&mut scanner, vec![(0, root)]);
+        assert_eq!(listed[0].sizes(), [1, 1]);
+        let late = super::super::Limits {
+            max_time: std::time::Duration::ZERO,
+            ..limits
+        };
+        let mut scanner = Scanner::new(late, Policy::default());
+        for root in listed {
+            scan.read(&mut scanner, root);
+        }
+        let out = scan.finish(&mut scanner, &[]);
+        let want = files.clone().map(|p| Gap::new(p, Reason::TimeBudget));
+        assert_eq!(scanner.gaps, want);
+        assert!(out.files.is_empty() && files.iter().all(|f| out.unread_now(f)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

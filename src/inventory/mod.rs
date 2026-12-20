@@ -20,17 +20,20 @@
 mod adapters;
 mod baseline;
 // #76: files, bytes and directory entries per owner.
-#[cfg_attr(not(test), allow(dead_code))]
 mod budget;
 mod catalog;
 mod config;
 // #75: fixed-size names for paths the baseline could not read.
 mod digest;
 mod fsx;
+// #76: the owners of the loaded baseline.
+mod known;
 mod manifest;
 pub mod mcp;
 #[cfg(test)]
 mod owner_tests;
+// #76: known owners first, each from its own share.
+mod owner_scan;
 // #8: project settings of a newly discovered repository (research gap 8).
 pub mod project;
 mod roots;
@@ -39,6 +42,8 @@ mod scan;
 mod skill_files;
 // #75: skill roots against the baseline: unread entries, deleted roots.
 mod skill_roots;
+// #76: skill roots listed before any `SKILL.md` is read.
+mod skill_scan;
 
 /// #8: the sampler shares the state directory and must not reuse this name.
 #[cfg(test)]
@@ -158,10 +163,10 @@ impl Baseline {
         }
     }
 
-    /// Loads the baseline, and records what it lacks: all of it on a first run, or the
+    /// Takes the baseline as `loaded` before the scan (#76), and records what it lacks: all of it on a first run, or the
     /// sections an older build did not write (#17, #70).
     fn open(
-        dir: &Path,
+        (dir, mut loaded): (&Path, baseline::Loaded),
         scanner: &mut Scanner,
         config: &config::ConfigScan,
         skill_files: &skill_files::SkillFiles,
@@ -189,7 +194,6 @@ impl Baseline {
             skill_roots.record(scanner, &mut new);
             new
         };
-        let mut loaded = baseline::load(dir);
         if loaded == baseline::Loaded::FirstRun {
             let new = found(scanner, true);
             match record(&mut scanner.gaps, dir, &new, None) {
@@ -347,6 +351,9 @@ pub fn run(
         denied.clone(),
     );
     let policy = fsx::Policy::new(all.iter().filter_map(canonical).collect(), denied);
+    // #76: loaded before the scan, so that its owners get their shares first.
+    let loaded = opts.state_dir.as_deref().map(baseline::load);
+    let known = known::Known::new(loaded.as_ref().and_then(baseline::Loaded::stored));
     let mut scanner = Scanner::new(limits, policy);
     for r in dropped {
         scanner.gap(r.path, fsx::Reason::RootCap);
@@ -354,27 +361,25 @@ pub fn run(
     let (mut allow, scan_roots): (Vec<Root>, Vec<Root>) =
         all.into_iter().partition(|r| r.kind == Kind::Allow);
     allow.extend(deny);
-    for root in scan_roots {
-        scanner.scan_root(root, !explicit);
-    }
-    // #17: config files after the skill, npm and bin roots, under the same budgets.
-    let config = config::scan(
+    // #17: config roots come last in the report, after the skill, npm and bin roots.
+    let roots = scan_roots.into_iter().chain(config_roots);
+    let config = config::Scan::new(&config_policy, !explicit);
+    let (config, skill_files) = owner_scan::run(
         &mut scanner,
-        config_roots,
-        capped,
-        &config_policy,
+        &known,
+        roots.enumerate().collect(),
+        &capped,
+        config,
         !explicit,
     );
-    // #70: skill folders last, so they only use budget that nothing else needed.
-    let skill_files = skill_files::scan(&mut scanner);
     let skill_roots = SkillRoots::new(&scanner);
     let capped_skills = skill_roots.capped_ids(&capped_skills);
-    let baseline = match &opts.state_dir {
+    let baseline = match opts.state_dir.as_ref().zip(loaded) {
         None => Baseline::all(Section::NotConfigured),
-        Some(dir) => {
+        Some((dir, loaded)) => {
             let at = rfc3339(collected_at);
             Baseline::open(
-                dir,
+                (dir, loaded),
                 &mut scanner,
                 &config,
                 &skill_files,
@@ -490,7 +495,7 @@ pub fn config_check(
         .collect();
     let policy = fsx::Policy::new(allowed, project::deny_paths(env));
     let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
-    let scan = config::scan(&mut scanner, config_roots, Vec::new(), &policy, true);
+    let scan = owner_scan::config_only(&mut scanner, config_roots, &policy);
     let (stored, failed) = match baseline::load(state_dir) {
         baseline::Loaded::Present(s, _) if s.config.is_some() => (Some(s), None),
         baseline::Loaded::Unreadable(r) => (None, Some(r)),

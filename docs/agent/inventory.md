@@ -60,7 +60,9 @@ Every candidate the scan cannot inventory is listed under `gaps` with a reason. 
 
 Fixed per run: 2,560 files hashed, 256 MiB hashed, 64 MiB per file, 1 MiB per `package.json`, 10 s wall time, 256 candidates per directory, 4,096 raw entries per directory listing, 64 scan and allow roots. Deny roots do not count against the root cap.
 
-- **Candidate cap.** Links are processed before directories, so the 256-candidate cap never hides a link. Every candidate past the cap is listed with `dir_entry_cap`.
+- **Budget per owner.** An owner is a config root, a skill folder, an npm package or a launcher. Config roots and skills in the baseline share 2,432 files and 240 MiB. Each may use an equal part, and what one does not need passes on to the others. Their parts are set before anything new is read, so no number or size of new skills, packages or repositories changes them. Everything else shares what is left of the run's limits, at least 128 files and 16 MiB: first one `SKILL.md` per new skill, the packages and the launchers, then equal parts for new repositories and the files in new skill folders. When the baseline holds no skill and no repository, as on a first run, all skills and repositories count as known.
+- **What is not read.** Each file past its owner's part is a `file_budget` or `byte_budget` gap with its path. An owner that needs more than an equal part can therefore lose files when another known owner grows. That is a gap, never a finding. The 10 s limit is one clock for the run; known owners are listed and read first.
+- **Candidate cap.** Links are processed before directories. In a skill root with more than 256 candidates, the skills in the baseline go first. Every candidate past the cap is listed with `dir_entry_cap`.
 - **Raw-entry cap.** Listing stops after 4,096 entries in the order the OS returns them, before candidates are selected. The directory itself gets one `dir_entry_cap` gap; the entries not read are not named, because they were never seen.
 - **Read error.** A listing that fails partway is discarded: the directory is a gap with its reason, usually `io_error`, and nothing in it is reported added, changed or removed.
 
@@ -112,9 +114,9 @@ Issue 70. `content_hash` covers a skill's `SKILL.md`. Every other file in the sk
 
 Links inside a skill folder are not counted in `links`. Empty directories, file modes and link targets are not tracked. A skill whose `SKILL.md` is missing, linked or hard-linked is a gap and its folder is not read.
 
-**Bounds.** The limits and budgets are those of the whole run (see [Limits](#limits)). In a skill folder, every entry counts as a candidate, so a directory lists at most 256 of them. The 4,096 raw entries apply to a skill folder as a whole, and 65,536 to all skill folders together. Directories are entered to 8 levels below the skill folder; a deeper one is a `too_deep` gap.
+**Bounds.** The limits and budgets are those of the whole run (see [Limits](#limits)). In a skill folder, every entry counts as a candidate, so a directory lists at most 256 of them. The 4,096 raw entries apply to a skill folder as a whole, and 65,536 to all skill folders together, where each folder still to be listed keeps up to 256. Skills in the baseline are listed first. Directories are entered to 8 levels below the skill folder; a deeper one is a `too_deep` gap.
 
-Skill folders are read last, after every root and the config scan, so they use only budget that nothing else needed. The folder needing the smallest share of the file or byte limit is read first, and linked files after all plain files, so a very large skill runs only itself out of budget. Each path not read is a gap with its reason.
+Skill folders are read last, each from its own part of the budget (see [Limits](#limits)): plain files by depth and name, then linked files. A very large skill runs only itself out of budget. Each path not read is a gap with its reason.
 
 **Findings** (medium), one per file, with `name` (the skill's directory name), `skill_path`, `file` (relative to it) and `path`, never a hash:
 
@@ -163,7 +165,7 @@ The baseline records, for each config root in `config_roots`, the paths it could
 
 A config path that is not UTF-8 is written like a skill path in findings, `config.files` and the baseline: `\` as `\\`, a byte that is not UTF-8 as `\xNN`, and a second leading `/`.
 
-Bounds. The config scan runs after the skill, npm and bin roots and shares their budgets: 2,560 files and 256 MiB hashed per run, 10 s wall time, 64 MiB hashed per file. Per config root it opens at most 26 fixed file paths plus, in each of the 3 listed directories, at most 256 files out of at most 4,096 raw entries read. A rules file is checked for hidden characters only up to 1 MiB; a larger one is hashed and reported as an `over_size_cap` gap. Every path the budgets skip is a gap with its reason.
+Bounds. Each config root is read from its own part of the 2,560 files and 256 MiB hashed per run (see [Limits](#limits)), under the same 10 s wall time and 64 MiB per file. Per config root it opens at most 26 fixed file paths plus, in each of the 3 listed directories, at most 256 files out of at most 4,096 raw entries read. A rules file is checked for hidden characters only up to 1 MiB; a larger one is hashed and reported as an `over_size_cap` gap. Every path the budgets skip is a gap with its reason.
 
 ## MCP servers
 
