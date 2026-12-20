@@ -1586,6 +1586,30 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// #75: rewrites the stored baseline, which has no unread path, as the last schema 1
+/// build wrote it, then edits it into an older one.
+fn edit_schema_1(state: &Path, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    edit_baseline(state, |b| {
+        if b["schema_version"] == 2 {
+            let (mut hashes, mut folders) = (serde_json::Map::new(), serde_json::Map::new());
+            for (path, skill) in b["skills"].as_object().unwrap() {
+                assert_eq!(skill["unread"], serde_json::json!([]));
+                hashes.insert(path.clone(), skill["hash"].clone());
+                let folder = serde_json::json!({"files": skill["files"], "unread": []});
+                folders.insert(path.clone(), folder);
+            }
+            for root in b["config_roots"].as_array().unwrap() {
+                assert_eq!(root["unread"], serde_json::json!([]));
+            }
+            let config = b["config"].clone();
+            let old = serde_json::json!({"schema_version": 1, "created_at": b["created_at"],
+                "skills": hashes, "config": config, "config_unread": [], "skill_files": folders});
+            *b = old.as_object().unwrap().clone();
+        }
+        edit(b);
+    });
+}
+
 /// #70: edits the stored baseline JSON.
 fn edit_baseline(state: &Path, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
     let path = state.join("inventory-baseline.json");
@@ -1858,7 +1882,7 @@ fn skill_baseline_without_files_gains_them_once() {
         let d = l.skill("helper", "---\nname: helper\n---\n");
         let script = repo_file(&d, "run.sh", "one");
         l.scan();
-        edit_baseline(&l.state, |b| {
+        edit_schema_1(&l.state, |b| {
             for key in missing {
                 b.remove(*key).unwrap();
             }
@@ -1883,7 +1907,7 @@ fn skill_baseline_without_files_gains_them_once() {
             ["skill.changed_since_baseline", "skill.file_changed"]
         );
 
-        edit_baseline(&l.state, |b| {
+        edit_schema_1(&l.state, |b| {
             b["skill_files"].as_object_mut().unwrap().clear();
         });
         std::fs::write(d.join("SKILL.md"), "---\nname: helper\n---\n").unwrap();
@@ -2028,10 +2052,17 @@ fn config_unread_at_baseline_is_a_gap_not_added() {
         ("hooks", "not_in_baseline"),
         ("AGENTS.md", "not_in_baseline"),
     ]);
+    // #75: the directory, and each file now read in it.
+    let now_read = pairs(&[
+        ("hooks", "not_in_baseline"),
+        ("post.sh", "not_in_baseline"),
+        ("pre.sh", "not_in_baseline"),
+        ("AGENTS.md", "not_in_baseline"),
+    ]);
     for _ in 0..2 {
         let r = repo_scan(&l, &repo);
         assert!(config_findings(&r).is_empty(), "{:?}", r["findings"]);
-        assert_eq!(gap_reasons(&r), gone_unread);
+        assert_eq!(gap_reasons(&r), now_read);
         assert_eq!(r["coverage"], "degraded");
     }
     let added = repo_file(&repo, "CLAUDE.md", "x");
@@ -2074,7 +2105,11 @@ fn config_unread_root_does_not_hide_a_repository_inside_it() {
         config_findings(&r),
         vec![finding("config.added", &added, None)]
     );
-    assert_eq!(gap_reasons(&r), pairs(&[("outer", "not_in_baseline")]));
+    let gaps = [
+        ("outer", "not_in_baseline"),
+        ("CLAUDE.md", "not_in_baseline"),
+    ];
+    assert_eq!(gap_reasons(&r), pairs(&gaps));
 }
 
 /// #73 (defect d): more files in the hooks directory than the 256-candidate cap when the
@@ -2109,7 +2144,7 @@ fn config_older_baselines_raise_no_false_findings() {
     repo_file(&repo, ".claude/hooks/pre.sh", "x");
     repo_file(&repo, ".mcp.json", "{}");
     repo_scan(&l, &repo);
-    edit_baseline(&l.state, |b| {
+    edit_schema_1(&l.state, |b| {
         b.remove("config_unread");
     });
     let stored = || std::fs::read(l.state.join("inventory-baseline.json")).unwrap();
@@ -2124,7 +2159,7 @@ fn config_older_baselines_raise_no_false_findings() {
         vec![finding("config.added", &added, None)]
     );
     assert_eq!(stored(), before);
-    edit_baseline(&l.state, |b| {
+    edit_schema_1(&l.state, |b| {
         for section in ["config", "config_unread", "skill_files"] {
             b.remove(section);
         }
@@ -2180,7 +2215,7 @@ fn config_files_with_undecodable_names_are_checked() {
             row("config.removed", ".claude/hooks/\\xff"),
         ]
     );
-    edit_baseline(&l.state, |b| {
+    edit_schema_1(&l.state, |b| {
         b.remove("config_unread");
         b["config"] = serde_json::json!({});
     });
@@ -2200,17 +2235,16 @@ fn long_name(i: usize) -> String {
 fn baseline_size(state: &Path) -> u64 {
     let file = state.join("inventory-baseline.json");
     let size = std::fs::metadata(file).expect("the baseline is written");
-    assert!(size.len() <= 4 * 1024 * 1024);
+    assert!(size.len() <= 96 * 1024 * 1024);
     size.len()
 }
 
 /// #73: 1,410 skills with long names in six roots, whose paths alone pass the baseline's
 /// size cap, beside a skill with 100 files.
-/// Expected verdict: the baseline is written; a change in the other skill is named; a
-/// skill that did not fit is a `not_in_baseline` gap, not a new skill, and a new skill
-/// beside the other one is still reported.
+/// Expected verdict: the baseline holds them all (#75): a change in the other skill and in
+/// the last long-named one is named, and so is a new skill; there is no gap.
 #[test]
-fn skills_too_large_for_the_baseline_cost_no_other_skill() {
+fn skills_past_the_old_size_cap_are_all_recorded() {
     let l = Layout::new("skill-fit");
     let d = l.skill("helper", "---\nname: helper\n---\n");
     for i in 0..100 {
@@ -2230,19 +2264,20 @@ fn skills_too_large_for_the_baseline_cost_no_other_skill() {
     let first = scan();
     assert_eq!(first["baseline"]["written"], true);
     baseline_size(&l.state);
-    let lost = gap_reasons(&first);
-    assert!(!lost.is_empty() && lost.iter().all(|g| g.1 == "over_size_cap"));
+    assert!(gap_reasons(&first).is_empty());
+    repo_file(&many[5].join(long_name(234)), "SKILL.md", "y");
     repo_file(&d, "scripts/run050.sh", "two");
     l.skill("fresh", "---\nname: fresh\n---\n");
     let r = scan();
-    assert_eq!(
-        rules(&r),
-        vec!["skill.unknown_provenance", "skill.file_changed"]
-    );
-    // One more names the directory or the rest, for what may have been deleted.
-    let gaps = gap_reasons(&r);
-    assert!(gaps.len() > lost.len());
-    assert!(gaps.iter().all(|g| g.1 == "not_in_baseline"));
+    let mut got = rules(&r);
+    got.sort();
+    let want = [
+        "skill.changed_since_baseline",
+        "skill.file_changed",
+        "skill.unknown_provenance",
+    ];
+    assert_eq!(got, want);
+    assert!(gap_reasons(&r).is_empty());
 }
 
 /// #73: a repository whose three listed directories are each cut off at 4,096 entries,
@@ -2280,8 +2315,11 @@ fn config_truncated_directories_cost_no_other_repository() {
     assert!(added.contains(&changed[0]));
     let gaps = pairs(&[
         ("hooks", "not_in_baseline"),
+        ("new", "not_in_baseline"),
         ("rules", "not_in_baseline"),
+        ("new", "not_in_baseline"),
         ("instructions", "not_in_baseline"),
+        ("new", "not_in_baseline"),
     ]);
     assert_eq!(gap_reasons(&r), gaps);
 }
@@ -2356,7 +2394,11 @@ fn config_unread_root_is_known_by_its_canonical_path() {
     for path in [&good, &link] {
         let r = repo_scan(&l, path);
         assert!(config_findings(&r).is_empty(), "{:?}", r["findings"]);
-        assert_eq!(gap_reasons(&r), pairs(&[("good", "not_in_baseline")]));
+        let gaps = [
+            ("good", "not_in_baseline"),
+            ("CLAUDE.md", "not_in_baseline"),
+        ];
+        assert_eq!(gap_reasons(&r), pairs(&gaps));
     }
 }
 
@@ -2382,8 +2424,10 @@ fn config_addition_is_named_beside_many_unread_files() {
 
 /// #75: what the baseline did not read is deleted: a file, a directory, and a skill with
 /// an unread file. A table path that never existed is there too.
-/// Expected verdict: each deleted path is a `not_in_baseline` gap on every later run; no
-/// gap names a path that was never there, and no finding is raised.
+/// Expected verdict: each deleted path is a `not_in_baseline` gap on every later run: the
+/// table path by its name, the script as a count on its repository, the file of the
+/// skill as a count on the skill. No gap names a path that was never there, and no
+/// finding is raised.
 #[test]
 fn unread_paths_stay_gaps_when_deleted() {
     let l = Layout::new("deleted");
@@ -2409,16 +2453,19 @@ fn unread_paths_stay_gaps_when_deleted() {
         out.sort();
         out
     };
-    let unread = paths(&scan());
-    assert_eq!(unread.len(), 3);
+    assert_eq!(paths(&scan()).len(), 3);
+    let shown = |p: &Path| p.to_str().unwrap().to_string();
+    let lost = [shown(&repo), shown(&rules_dir), shown(&d)];
     std::fs::remove_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::remove_file(&rules_dir).unwrap();
     std::fs::remove_dir_all(&d).unwrap();
     for _ in 0..2 {
         let r = scan();
         assert!(rules(&r).is_empty(), "{:?}", r["findings"]);
-        assert_eq!(paths(&r), unread);
+        assert_eq!(paths(&r), lost);
         assert!(gap_reasons(&r).iter().all(|g| g.1 == "not_in_baseline"));
+        let counts = r["gaps"].as_array().unwrap().iter().map(|g| &g["count"]);
+        assert_eq!(counts.filter(|c| **c == 1).count(), 2);
     }
 }
 
@@ -2450,7 +2497,8 @@ fn skills_near_the_size_cap_are_recorded_in_full() {
     let scan = || inventory(&l.t.0, &[&l.state, &l.skills, &links], &flags).1;
     let first = scan();
     assert!(gap_reasons(&first).is_empty());
-    assert!(baseline_size(&l.state) > 2 * 1024 * 1024);
+    // #75: each path is stored once; schema 1 stored it twice.
+    assert!(baseline_size(&l.state) > 1024 * 1024);
     l.skill("planted", "---\nname: planted\n---\n");
     let r = scan();
     assert_eq!(rules(&r), vec!["skill.unknown_provenance"]);

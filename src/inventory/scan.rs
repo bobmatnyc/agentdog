@@ -113,6 +113,20 @@ pub struct Item {
 pub struct Gap {
     pub path: PathBuf,
     pub reason: Reason,
+    /// #75: set when the gap stands for this many paths below `path` that the baseline
+    /// cannot name; `None` for the path itself.
+    pub count: Option<u64>,
+}
+
+impl Gap {
+    /// The gap of one path.
+    pub fn new(path: PathBuf, reason: Reason) -> Gap {
+        Gap {
+            path,
+            reason,
+            count: None,
+        }
+    }
 }
 
 /// How link entries fared: total, resolved, and unresolved by reason.
@@ -171,7 +185,7 @@ impl Scanner {
 
     // #17: `gap`, `out_of_time` and `limits` are shared with the config scan.
     pub(super) fn gap(&mut self, path: PathBuf, reason: Reason) {
-        self.gaps.push(Gap { path, reason });
+        self.gaps.push(Gap::new(path, reason));
     }
 
     pub(super) fn out_of_time(&self) -> bool {

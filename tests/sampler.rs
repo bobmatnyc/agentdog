@@ -576,6 +576,7 @@ fn unopenable_hooks_directory_is_a_project_gap() {
         .map(|f| (f["path"].as_str().unwrap(), f["kind"].as_str().unwrap()))
         .collect();
     let shut_dir = shut.join(".claude");
+    let shut_hooks = shut_dir.join("hooks");
     assert_eq!(
         project,
         vec![
@@ -590,6 +591,8 @@ fn unopenable_hooks_directory_is_a_project_gap() {
         vec![
             (hooks.to_str().unwrap(), "not_in_baseline"),
             (shut.to_str().unwrap(), "not_in_baseline"),
+            // #75: and the script now read in it.
+            (shut_hooks.to_str().unwrap(), "not_in_baseline"),
         ]
     );
     assert_eq!(finding_rules(&later[evs.len()..]), Vec::<String>::new());
@@ -724,7 +727,7 @@ fn unusable_config_baseline_is_one_gap_event_while_it_lasts() {
 /// #75: 65 unread links in the hooks directory of a repository; a script is added, then
 /// the directory is deleted.
 /// Expected verdict: the script is `config.added`; the links are one gap event while
-/// they are there and one when they are gone, with a count.
+/// they are there and one on the repository when they are gone, with a count.
 #[test]
 fn addition_beside_many_unread_files_reaches_the_store() {
     let t = Tmp::new("many-links");
@@ -751,7 +754,9 @@ fn addition_beside_many_unread_files_reaches_the_store() {
     }
     let (_, third) = events(&t);
     let new = &third[second.len()..];
-    assert_eq!(config_gaps(new), vec![(dir, "not_in_baseline")]);
+    // #75: the baseline keeps no name of an unread file, only its repository.
+    let lost = vec![(repo.to_str().unwrap(), "not_in_baseline")];
+    assert_eq!(config_gaps(new), lost);
     let gap = new.iter().find(|e| e["kind"] == "gap").unwrap();
     assert_eq!(gap["gap"]["count"], 65);
 }
@@ -796,6 +801,9 @@ fn repositories_near_the_size_cap_are_recorded_in_full() {
     // With the default roots, the last few pass the 64-root cap; nothing else is a gap.
     let long = t.path("long");
     let gaps = config_gaps(&evs);
-    assert!(gaps.len() < 20);
+    // #75: each of those roots is one gap, and so is each of its three files.
+    let files = gaps.iter().filter(|g| g.0.ends_with(".md")).count();
+    let roots = gaps.len() - files;
+    assert!(roots < 20 && files == 3 * roots, "{roots} {files}");
     assert!(gaps.iter().all(|g| Path::new(g.0).starts_with(&long)));
 }

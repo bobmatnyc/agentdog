@@ -76,6 +76,9 @@ pub enum Reason {
     /// nothing to compare it with.
     // #70: without this, an upgrade or an earlier limit would read as "unchanged".
     NotInBaseline,
+    /// The inventory baseline would be larger than agentdog reads, so it was not written.
+    // #75: not `OverSizeCap`, which names a large file that was scanned.
+    BaselineOverLimit,
 }
 
 impl Reason {
@@ -105,6 +108,7 @@ impl Reason {
             Reason::UnsetEnv => "unset_env",
             Reason::HardLinked => "hard_linked",
             Reason::NotInBaseline => "not_in_baseline",
+            Reason::BaselineOverLimit => "baseline_over_limit",
         }
     }
 
