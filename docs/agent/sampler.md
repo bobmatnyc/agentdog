@@ -67,7 +67,7 @@ A repository is evaluated once, before it is enrolled, because a cloned reposito
 - `project.hook_script` (medium): each file in `.claude/hooks/`.
 - `project.mcp_auto_approval` (high): `enableAllProjectMcpServers: true`, and each server in `enabledMcpjsonServers`.
 - `project.base_url_override` (high): `ANTHROPIC_BASE_URL` and the Bedrock, Vertex and Foundry variants in `env`, host only.
-- `project.settings_gap` (low): a settings file that is a link, unparsable, over 1 MiB or unreadable.
+- `project.settings_gap` (low): a settings file that is a link, unparsable, over 1 MiB or unreadable, or a `.claude` or `.claude/hooks` directory that is a link, not a directory, or cannot be opened or listed. A missing file or directory is not a gap.
 
 After the findings are stored, the repository is written to `enrolled-repos.json` (at most 256) and is a config root from then on.
 

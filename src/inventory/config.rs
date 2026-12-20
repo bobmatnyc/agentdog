@@ -247,8 +247,8 @@ fn scan_root(
 /// Walks `rel` under `root` with `lstat`: `Ok(None)` when every component is a plain
 /// directory, `Ok(Some(p))` for the first missing one, `Err` for a link
 /// (`sensitive_path` when it resolves into a denied location, else `linked_manifest`)
-/// or a component that is not a directory.
-fn plain_dirs(
+/// or a component that is not a directory. Shared with the project check (#73).
+pub(super) fn plain_dirs(
     root: &Path,
     rel: &Path,
     policy: &Policy,

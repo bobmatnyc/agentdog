@@ -541,6 +541,60 @@ fn unlistable_config_directory_is_one_gap_event() {
     assert_eq!(events(&t).1.len(), evs.len());
 }
 
+/// #73 (defects c, d): the hooks directory of a new repository cannot be opened; later it
+/// can. A second new repository cannot be entered at all.
+/// Expected verdict: a `project.settings_gap` for each, then a `not_in_baseline` gap
+/// event once the scripts can be read, never `config.added`.
+#[test]
+fn unopenable_hooks_directory_is_a_project_gap() {
+    if skip_as_root("unopenable_hooks_directory_is_a_project_gap") {
+        return;
+    }
+    let t = Tmp::new("proj-gap");
+    t.write("home/.claude/.keep", "");
+    t.write("repo/.claude/hooks/pre.sh", "true\n");
+    t.write("shut/.claude/hooks/pre.sh", "true\n");
+    let (repo, shut) = (t.path("repo"), t.path("shut"));
+    let hooks = repo.join(".claude/hooks");
+    let args = [
+        "--repo-root",
+        repo.to_str().unwrap(),
+        "--repo-root",
+        shut.to_str().unwrap(),
+    ];
+    chmod(&hooks, 0o000);
+    chmod(&shut, 0o000);
+    let out = run_once(&t, &args);
+    chmod(&hooks, 0o755);
+    chmod(&shut, 0o755);
+    assert_eq!(out.status.code(), Some(0));
+    let (_, evs) = events(&t);
+    let project: Vec<(&str, &str)> = evs
+        .iter()
+        .map(|e| &e["finding"])
+        .filter(|f| f["rule"] == "project.settings_gap")
+        .map(|f| (f["path"].as_str().unwrap(), f["kind"].as_str().unwrap()))
+        .collect();
+    let shut_dir = shut.join(".claude");
+    assert_eq!(
+        project,
+        vec![
+            (hooks.to_str().unwrap(), "permission_denied"),
+            (shut_dir.to_str().unwrap(), "permission_denied"),
+        ]
+    );
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let (_, later) = events(&t);
+    assert_eq!(
+        config_gaps(&later[evs.len()..]),
+        vec![
+            (hooks.to_str().unwrap(), "not_in_baseline"),
+            (shut.to_str().unwrap(), "not_in_baseline"),
+        ]
+    );
+    assert_eq!(finding_rules(&later[evs.len()..]), Vec::<String>::new());
+}
+
 /// #73 (defect d): more enrolled repositories than the first inventory's root cap.
 /// Expected verdict: each one past the cap is a `not_in_baseline` gap event, and no file
 /// in it is `config.added`.
