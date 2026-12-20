@@ -83,7 +83,7 @@ Paths and names come from untrusted directories. `--text` escapes control and in
 
 ## Baseline
 
-The first run with `--state-dir` writes the canonical path and hash of every hashed skill, every file in its folder and every config file, and reports `first_run` (`baseline.status`, `skill_files.baseline.status` and `config.baseline.status`) with no provenance or change findings. Later runs compare against it and never rewrite it. A baseline written before config tracking has no `config` section: the next run adds one, keeps the skill section as it was, and reports `config.baseline.status` `first_run`. A baseline written before skill folders were hashed (v0.8.1 and earlier) has no `skill_files` section and is treated the same way: the next run records the folders, reports `skill_files.baseline.status` `first_run`, and gives each skill whose `SKILL.md` matches the provenance `first_run`, not `baseline`. Changes made to other files before that run cannot be seen. To accept the current state, delete `inventory-baseline.json`.
+The first run with `--state-dir` writes the canonical path and hash of every hashed skill, every file in its folder and every config file, and reports `first_run` (`baseline.status`, `skill_files.baseline.status` and `config.baseline.status`) with no provenance or change findings. Later runs compare against it and never rewrite it. A baseline written before config tracking has no `config` section: the next run adds one, keeps the skill section as it was, and reports `config.baseline.status` `first_run`. A baseline written before skill folders were hashed (v0.8.1 and earlier) has no `skill_files` section and is treated the same way: the next run records the folders, reports `skill_files.baseline.status` `first_run`, and gives each skill whose `SKILL.md` matches the provenance `first_run`, not `baseline`. Changes made to other files before that run cannot be seen. A baseline written before unread config paths were recorded has no `config_unread` list and is used as it is (see [Config files](#config-files)). To accept the current state, delete `inventory-baseline.json`.
 
 A baseline file is at most 4 MiB. A skill folder whose file list does not fit is recorded as not read, with an `over_size_cap` gap on the folder; the smallest folders are kept. If the rest does not fit, nothing is written and the baseline file is the gap.
 
@@ -140,12 +140,16 @@ A missing path is absent, not a gap. No config file, and no directory on the way
 
 Findings, each with `rule`, `kind`, `class` and `path`, and never a hash or a value:
 
-- `config.added` (medium): a file not in the baseline.
+- `config.added` (medium): a file not in the baseline, unless the baseline could not read it (see below).
 - `config.changed` (medium): a file whose hash differs from the baseline.
 - `config.removed` (medium): a baseline file that is now missing, in a config root scanned this run. A file that is a gap this run, or whose root was not scanned, is not reported removed.
 - `config.hidden_character` (high): a rules file holding a zero-width character (U+200B to U+200D, U+2060, U+FEFF other than a byte-order mark at the start of the file), a Unicode tag character (U+E0000 to U+E007F) or a bidirectional embedding, override or isolate (U+202A to U+202E, U+2066 to U+2069). `line` is the first such line, `lines` up to 32 of them, `line_count` all of them, and `characters` the classes found (`zero_width`, `tag`, `bidi_control`). This check runs on every run, with or without a baseline. `--text` prints the finding as `<path>:<line>`.
 
 Added, changed and removed findings need a loaded config baseline; a first run reports none of them.
+
+The baseline lists the config paths it could not read in `config_unread`: a file, a directory that could not be listed in full, or a config root that could not be scanned or was past the root cap. When more than 64 files of one directory were not read, the directory is listed instead. A file at or under such a path is never reported added: the path is a `not_in_baseline` gap on every run that can read it, until the baseline is deleted and recorded again. A path that is missing, at the baseline or now, is absent, not unread. A baseline written before this list existed cannot tell an unread file from a new one, so a file it lacks is reported added, except a name that is not UTF-8: no earlier version read those, so it is a `not_in_baseline` gap.
+
+A config path that is not UTF-8 is written like a skill path in findings, `config.files` and the baseline: `\` as `\\`, a byte that is not UTF-8 as `\xNN`, and a second leading `/`.
 
 Bounds. The config scan runs after the skill, npm and bin roots and shares their budgets: 2,000 files and 256 MiB hashed per run, 10 s wall time, 64 MiB hashed per file. Per config root it opens at most 26 fixed file paths plus, in each of the 3 listed directories, at most 256 files out of at most 4,096 raw entries read. A rules file is checked for hidden characters only up to 1 MiB; a larger one is hashed and reported as an `over_size_cap` gap. Every path the budgets skip is a gap with its reason.
 

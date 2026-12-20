@@ -278,7 +278,7 @@ pub fn open_checked(
 ///
 /// A manifest that is a link is never opened: it is `SensitivePath` when its target is a
 /// credential location (found with `lstat`/`readlink` only), else `LinkedManifest`.
-pub fn open_manifest(dir: &Path, name: &str, policy: &Policy) -> Result<File, Reason> {
+pub fn open_manifest(dir: &Path, name: &OsStr, policy: &Policy) -> Result<File, Reason> {
     let path = dir.join(name);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| Reason::from_io(&e))?;
     if meta.file_type().is_symlink() {

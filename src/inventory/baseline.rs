@@ -9,7 +9,8 @@
 //! and a hash per file and never a value.
 //! What: `load` reads `inventory-baseline.json` (bounded, no link following); a missing
 //! file is `FirstRun`. A baseline written before #17 has no `config` section
-//! (`Stored::config` is `None`); one written before #70 has no `skill_files` section.
+//! (`Stored::config` is `None`); one written before #70 has no `skill_files` section; one
+//! written before #73 has no `config_unread` list (`Config::unread` is `None`).
 //! `write` stores a new baseline through a temp file and
 //! `rename`, mode 0600. The baseline is rewritten only to add a missing section;
 //! delete the file to accept the current state.
@@ -34,13 +35,22 @@ const MAX_BASELINE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Skill path to `sha256:<hex>` hash.
 pub type Skills = BTreeMap<String, String>;
-/// #17: config file path to `sha256:<hex>` hash; no value from the file.
-pub type Config = BTreeMap<String, String>;
+/// #17: the config section: paths and hashes, no value from a file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Config {
+    /// Config file path to `sha256:<hex>` hash.
+    pub files: BTreeMap<String, String>,
+    /// #73: paths not read, files or directories; `None` for a baseline written before
+    /// they were recorded.
+    pub unread: Option<BTreeSet<String>>,
+}
+
 /// #70: skill path to the files in its folder.
 pub type SkillFiles = BTreeMap<String, Folder>;
 
-/// Unread paths recorded per skill; more than this are recorded as the whole folder.
-const MAX_UNREAD: usize = 64;
+/// Unread paths recorded per skill or config directory (#73); more than this are
+/// recorded as the whole folder.
+pub(super) const MAX_UNREAD: usize = 64;
 
 /// #70: the files of one skill folder: what was hashed, and what was not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,18 +153,26 @@ fn parse(text: &str) -> Option<Stored> {
     };
     let skills = hashes(v.get("skills")?)?;
     // #17: an absent section is a pre-#17 baseline; a malformed one is garbage.
+    let paths = |a: &Value| -> Option<BTreeSet<String>> {
+        let paths = a.as_array()?.iter();
+        paths.map(|u| u.as_str().map(str::to_string)).collect()
+    };
     let config = match v.get("config") {
         None => None,
-        Some(c) => Some(hashes(c)?),
+        Some(c) => Some(Config {
+            files: hashes(c)?,
+            // #73: absent in a baseline that did not record what it could not read.
+            unread: match v.get("config_unread") {
+                None => None,
+                Some(u) => Some(paths(u)?),
+            },
+        }),
     };
     // #70: likewise for the skill folder section.
     let folder = |f: &Value| -> Option<Folder> {
-        let unread = f.get("unread")?.as_array()?.iter();
         Some(Folder {
             files: hashes(f.get("files")?)?,
-            unread: unread
-                .map(|u| u.as_str().map(str::to_string))
-                .collect::<Option<_>>()?,
+            unread: paths(f.get("unread")?)?,
         })
     };
     let skill_files = match v.get("skill_files") {
@@ -215,7 +233,10 @@ pub fn write(
     created_at: &str,
 ) -> Result<Vec<String>, Reason> {
     let mut body = json!({"schema_version": 1, "created_at": created_at, "skills": skills,
-        "config": config, "skill_files": {}});
+        "config": config.files, "skill_files": {}});
+    if let Some(unread) = &config.unread {
+        body["config_unread"] = json!(unread);
+    }
     let max = MAX_BASELINE_BYTES as usize - 1; // the final newline
     let room = max.saturating_sub(body.to_string().len());
     let (section, dropped) = fit(skill_files, room);
@@ -255,8 +276,11 @@ mod tests {
         assert_eq!(load(&state), Loaded::FirstRun);
         let mut skills = Skills::new();
         skills.insert("/x/skill".into(), "sha256:00".into());
-        let mut config = Config::new();
-        config.insert("/x/.mcp.json".into(), "sha256:11".into());
+        let mut config = Config::default();
+        config
+            .files
+            .insert("/x/.mcp.json".into(), "sha256:11".into());
+        config.unread = Some(BTreeSet::from(["/x/.claude/hooks".into()]));
         let folder = Folder {
             files: BTreeMap::from([("run.sh".into(), "sha256:22".into())]),
             unread: BTreeSet::from(["big".into()]),
@@ -281,8 +305,16 @@ mod tests {
             (old.skills, old.config, old.skill_files),
             (skills, None, None)
         );
+        // #73: a baseline from before unread config paths were recorded says so.
+        let old = r#"{"schema_version":1,"skills":{},"config":{"/x":"h"}}"#;
+        std::fs::write(state.join(FILE_NAME), old).unwrap();
+        let Loaded::Present(old) = load(&state) else {
+            panic!("pre-#73 baseline did not load");
+        };
+        assert_eq!(old.config.unwrap().unread, None);
         for bad in [
             r#"{"schema_version":1,"skills":{},"config":{"/x":1}}"#,
+            r#"{"schema_version":1,"skills":{},"config":{},"config_unread":[1]}"#,
             r#"{"schema_version":1,"skills":{},"skill_files":{"/x":{"files":{}}}}"#,
         ] {
             std::fs::write(state.join(FILE_NAME), bad).unwrap();
@@ -313,7 +345,7 @@ mod tests {
             ("/big".into(), of(3_000, 2_000)),
             ("/small".into(), of(2, 10)),
         ]);
-        let (skills, config) = (Skills::new(), Config::new());
+        let (skills, config) = (Skills::new(), Config::default());
         let dropped = write(&dir, &skills, &config, &files, "x");
         assert_eq!(dropped, Ok(vec!["/big".to_string()]));
         let Loaded::Present(stored) = load(&dir) else {

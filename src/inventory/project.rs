@@ -16,7 +16,7 @@
 //! in `tests/sampler.rs`.
 // See #8
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::Path;
 
@@ -62,7 +62,7 @@ pub(super) fn read_bounded(
     policy: &Policy,
     max: u64,
 ) -> Result<Option<Vec<u8>>, Reason> {
-    let f = match fsx::open_manifest(dir, name, policy) {
+    let f = match fsx::open_manifest(dir, OsStr::new(name), policy) {
         Ok(f) => f,
         Err(Reason::Dangling) => return Ok(None),
         Err(r) => return Err(r),

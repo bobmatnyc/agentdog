@@ -228,6 +228,9 @@ pub fn run(
     let (deny, mut all): (Vec<Root>, Vec<Root>) =
         all.into_iter().partition(|r| r.kind == Kind::Deny);
     let dropped = all.split_off(all.len().min(limits.max_roots));
+    // #73: the baseline records a config root past the cap as not read.
+    let capped = dropped.iter().filter(|r| r.kind == Kind::Config);
+    let capped: Vec<PathBuf> = capped.map(|r| r.path.clone()).collect();
     // #17: config roots get a policy of their own; they never widen where a skill,
     // package or launcher link may lead.
     let (config_roots, all): (Vec<Root>, Vec<Root>) =
@@ -259,9 +262,17 @@ pub fn run(
         scanner.scan_root(root, !explicit);
     }
     // #17: config files after the skill, npm and bin roots, under the same budgets.
-    let config = config::scan(&mut scanner, config_roots, &config_policy, !explicit);
+    let config = config::scan(
+        &mut scanner,
+        config_roots,
+        capped,
+        &config_policy,
+        !explicit,
+    );
     // #70: skill folders last, so they only use budget that nothing else needed.
     let skill_files = skill_files::scan(&mut scanner);
+    // #73: the config paths a loaded baseline did not read.
+    let mut config_unread = None;
     let (baseline, config_baseline, files_baseline) = match &opts.state_dir {
         None => (
             BaselineState::NotConfigured,
@@ -276,7 +287,7 @@ pub fn run(
             match baseline::load(dir) {
                 baseline::Loaded::FirstRun => {
                     let skills = skill_hashes(&scanner.items);
-                    let written = write(&skills, &config.hashes(), &skill_files, &at);
+                    let written = write(&skills, &config.section(), &skill_files, &at);
                     (
                         BaselineState::FirstRun(written),
                         BaselineState::FirstRun(written),
@@ -287,7 +298,7 @@ pub fn run(
                     // #17, #70: a baseline from before a section existed gains it once, as
                     // a first run of that section; the sections it has are kept.
                     let written = if stored.config.is_none() || stored.skill_files.is_none() {
-                        let now = config.hashes();
+                        let now = config.section();
                         write(
                             &stored.skills,
                             stored.config.as_ref().unwrap_or(&now),
@@ -297,9 +308,13 @@ pub fn run(
                     } else {
                         Ok(())
                     };
+                    let files = stored.config.map(|c| {
+                        config_unread = c.unread;
+                        c.files
+                    });
                     (
                         BaselineState::Present(stored.skills),
-                        BaselineState::section(stored.config, written),
+                        BaselineState::section(files, written),
                         BaselineState::section(stored.skill_files, written),
                     )
                 }
@@ -321,7 +336,12 @@ pub fn run(
         skill_files::compare(&skill_files, &files_baseline, &recorded, &mut scanner.gaps);
     findings.extend(compared.findings);
     // #17: config findings hold a path, kind, class and line; never a hash or a value.
-    findings.extend(config::findings(&config, &config_baseline, &scanner.gaps));
+    findings.extend(config::findings(
+        &config,
+        &config_baseline,
+        config_unread.as_ref(),
+        &mut scanner.gaps,
+    ));
     // #19: unpinned MCP launches and advisory matches name a server and a file only.
     findings.extend(mcp::findings(&config.mcp));
     // #18: a harness agentdog cannot read logs for is a named coverage gap.
@@ -352,10 +372,9 @@ pub fn run(
 /// home directory and `repos` as config roots with `config::scan`, compares them with
 /// the baseline's config section (`config::findings`), adds `mcp::findings`, and adds
 /// `mcp::drift::check` over the same servers, the enrolled lockfiles and `tool_files`.
-/// Returns finding objects with names, paths and rule ids only, and the pending MCP
-/// baseline update. `Err` when `HOME` is
-/// unset, as `run` does.
-/// Test: `config_drift_reaches_the_event_store` in `tests/sampler.rs`.
+/// `Err` when `HOME` is unset, as `run` does.
+/// Test: `config_drift_reaches_the_event_store` and
+/// `unlistable_config_directory_is_one_gap_event` in `tests/sampler.rs`.
 pub fn config_check(
     state_dir: &Path,
     repos: &[PathBuf],
@@ -391,20 +410,24 @@ pub fn config_check(
         .collect();
     let policy = fsx::Policy::new(allowed, project::deny_paths(env));
     let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
-    let scan = config::scan(&mut scanner, config_roots, &policy, true);
+    let scan = config::scan(&mut scanner, config_roots, Vec::new(), &policy, true);
+    let mut unread = None;
     let state = match baseline::load(state_dir) {
         baseline::Loaded::Present(baseline::Stored {
             config: Some(c), ..
-        }) => BaselineState::Present(c),
+        }) => {
+            unread = c.unread;
+            BaselineState::Present(c.files)
+        }
         baseline::Loaded::Unreadable(r) => BaselineState::Unreadable(r),
         _ => BaselineState::NotConfigured,
     };
-    let mut out = config::findings(&scan, &state, &scanner.gaps);
-    out.extend(mcp::findings(&scan.mcp));
+    let mut findings = config::findings(&scan, &state, unread.as_ref(), &mut scanner.gaps);
+    findings.extend(mcp::findings(&scan.mcp));
     // #8: the MCP baseline update is committed by the caller after a durable append.
     let drift = mcp::drift::check(state_dir, &scan.mcp, repos, tool_files, env);
-    out.extend(drift.findings);
-    Ok((out, drift.pending))
+    findings.extend(drift.findings);
+    Ok((findings, drift.pending))
 }
 
 /// The JSON status of a baseline section; `count` names the entry count when loaded.

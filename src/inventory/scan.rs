@@ -490,9 +490,9 @@ impl Scanner {
             return Err(Reason::FileBudget);
         }
         let file = if manifest {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let name = path.file_name().unwrap_or_default();
             let dir = path.parent().unwrap_or(Path::new("/"));
-            fsx::open_manifest(dir, &name, &self.policy)?
+            fsx::open_manifest(dir, name, &self.policy)?
         } else {
             fsx::open_checked(path, &self.policy, false)?.0
         };
@@ -505,7 +505,7 @@ impl Scanner {
     pub(super) fn read_config(
         &mut self,
         dir: &Path,
-        name: &str,
+        name: &OsStr,
         policy: &Policy,
         keep: u64,
     ) -> Result<(Option<String>, Option<Vec<u8>>), Reason> {

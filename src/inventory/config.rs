@@ -30,6 +30,7 @@ use super::fsx::{self, EntryType, Policy, Reason};
 use super::mcp;
 use super::roots::Root;
 use super::scan::{Gap, RootStatus, Scanner};
+use super::skill_files::{key_path, skill_key};
 
 /// What a config file configures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,22 +146,27 @@ pub struct ConfigScan {
     pub hidden: Vec<Hidden>,
     /// #19: MCP servers listed from the MCP config files; names only, never a value.
     pub mcp: Vec<mcp::Server>,
-    /// Canonical config roots scanned.
-    roots: Vec<PathBuf>,
+    /// Canonical config roots scanned, each with its path as given.
+    roots: Vec<(PathBuf, PathBuf)>,
     /// Table paths, files or directories, found missing.
     absent: BTreeSet<PathBuf>,
     /// Table directories listed in full.
     complete: BTreeSet<PathBuf>,
+    /// #73: paths not read this run, files or directories; each is also a gap.
+    unread: BTreeSet<PathBuf>,
 }
 
-/// Scans each config root; every root gets a status, every skipped path a gap.
+/// Scans each config root; every root gets a status, every skipped path a gap. `capped`
+/// are config roots the caller dropped at the root cap; they count as not read.
 pub fn scan(
     scanner: &mut Scanner,
     roots: Vec<Root>,
+    capped: Vec<PathBuf>,
     policy: &Policy,
     missing_ok: bool,
 ) -> ConfigScan {
     let mut out = ConfigScan::default();
+    let before = scanner.gaps.len();
     let mut refused = BTreeSet::new();
     for root in roots {
         let outcome = scan_root(scanner, &root, policy, missing_ok, &mut out, &mut refused);
@@ -169,6 +175,10 @@ pub fn scan(
         }
         scanner.roots.push(RootStatus { root, outcome });
     }
+    // #73: a missing path is not unread, and a file can be hashed and still be a gap.
+    let gaps = scanner.gaps[before..].iter();
+    let unread = gaps.filter(|g| g.reason != Reason::Dangling && !out.files.contains_key(&g.path));
+    out.unread = unread.map(|g| g.path.clone()).chain(capped).collect();
     out
 }
 
@@ -192,10 +202,11 @@ fn scan_root(
     };
     // The root must be a directory. It is not listed; only table paths are opened.
     fsx::open_canonical(&canonical, true)?;
-    if out.roots.contains(&canonical) {
+    let seen = out.roots.iter().any(|(c, _)| *c == canonical);
+    out.roots.push((canonical.clone(), root.path.clone()));
+    if seen {
         return Ok(true);
     }
-    out.roots.push(canonical.clone());
     for entry in CONFIG_FILES {
         let path = canonical.join(entry.rel);
         if scanner.out_of_time() {
@@ -318,12 +329,13 @@ fn read(
         return;
     }
     let dir = path.parent().unwrap_or(Path::new("/"));
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // #73: the name as the OS gave it; a lossy copy named a file that does not exist.
+    let name = path.file_name().unwrap_or_default();
     let keep = match (class, harness) {
         (Class::Rules, _) | (_, Some(_)) => scanner.limits().max_manifest_bytes,
         _ => 0,
     };
-    let (hash, body) = match scanner.read_config(dir, &name, policy, keep) {
+    let (hash, body) = match scanner.read_config(dir, name, policy, keep) {
         Ok((Some(h), body)) => (h, body),
         // The read recorded its own gap.
         Ok((None, _)) => return,
@@ -407,12 +419,49 @@ fn class_for(rel: &Path) -> Option<Class> {
 }
 
 impl ConfigScan {
-    /// Path to hash, for the baseline's config section.
-    pub fn hashes(&self) -> baseline::Config {
-        self.files
-            .iter()
-            .map(|(p, (_, h))| (p.to_string_lossy().into_owned(), h.clone()))
-            .collect()
+    /// The baseline's config section: path to hash, and the paths not read (#73). A
+    /// directory with more than `MAX_UNREAD` unread files is recorded as a whole.
+    pub fn section(&self) -> baseline::Config {
+        let dir = |p: &PathBuf| p.parent().and_then(|d| self.complete.get(d));
+        let mut unread_in = BTreeMap::new();
+        for d in self.unread.iter().filter_map(dir) {
+            *unread_in.entry(d).or_insert(0usize) += 1;
+        }
+        let whole = |p: &PathBuf| {
+            dir(p)
+                .filter(|d| unread_in[*d] > baseline::MAX_UNREAD)
+                .map(|d| skill_key(d))
+        };
+        let files = self.files.iter();
+        let unread = self.unread.iter();
+        baseline::Config {
+            files: files.map(|(p, (_, h))| (skill_key(p), h.clone())).collect(),
+            unread: Some(
+                unread
+                    .map(|p| whole(p).unwrap_or_else(|| skill_key(p)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The entry of `unread` that holds `path`: the path, a directory above it up to its
+    /// config root, or that root as given, which is how a root that could not be resolved
+    /// is recorded. An unread home directory does not hold a repository inside it.
+    fn covering<'a>(&self, unread: &'a BTreeSet<PathBuf>, path: &Path) -> Option<&'a PathBuf> {
+        let holding = self.roots.iter().filter(|(c, _)| path.starts_with(c));
+        let root = holding
+            .clone()
+            .map(|(c, _)| c)
+            .max_by_key(|c| c.as_os_str().len());
+        let above = path.ancestors().skip(1);
+        let above = above.take_while(|p| root.is_some_and(|r| p.starts_with(r)));
+        let given = holding
+            .filter(|(c, _)| Some(c) == root)
+            .map(|(_, g)| g.as_path());
+        std::iter::once(path)
+            .chain(above)
+            .chain(given)
+            .find_map(|p| unread.get(p))
     }
 
     /// The `config` section of the JSON report: the baseline status and each tracked
@@ -421,7 +470,7 @@ impl ConfigScan {
         let files: Vec<Value> = self
             .files
             .iter()
-            .map(|(p, (c, _))| json!({"path": p.to_string_lossy(), "class": c.as_str()}))
+            .map(|(p, (c, _))| json!({"path": skill_key(p), "class": c.as_str()}))
             .collect();
         json!({"baseline": baseline, "files": files})
     }
@@ -430,53 +479,80 @@ impl ConfigScan {
     fn class_of(&self, path: &Path) -> Option<Class> {
         self.roots
             .iter()
-            .filter_map(|r| path.strip_prefix(r).ok())
+            .filter_map(|(r, _)| path.strip_prefix(r).ok())
             .find_map(class_for)
     }
 }
 
 /// One added, changed or removed finding: rule, kind, class and path. Never a hash or a
 /// value.
-fn change(kind: &str, class: Option<Class>, path: &str) -> Value {
+fn change(kind: &str, class: Option<Class>, path: &Path) -> Value {
     json!({
         "rule": format!("config.{kind}"), "severity": "medium", "kind": kind,
         "name": class.map_or("config", Class::as_str), "class": class.map(Class::as_str),
-        "path": path,
+        "path": skill_key(path),
     })
 }
 
 /// Added, changed and removed findings against a loaded config baseline, then a
-/// hidden-character finding per rules file on every run. A path that is a gap this run
-/// is never reported removed.
-pub(super) fn findings(scan: &ConfigScan, baseline: &BaselineState, gaps: &[Gap]) -> Vec<Value> {
+/// hidden-character finding per rules file on every run. A path not read this run is
+/// never reported removed. A path the baseline did not read (`unread`, #73) is never
+/// reported added: it is a `not_in_baseline` gap, one per entry of `unread`.
+pub(super) fn findings(
+    scan: &ConfigScan,
+    baseline: &BaselineState,
+    unread: Option<&BTreeSet<String>>,
+    gaps: &mut Vec<Gap>,
+) -> Vec<Value> {
     let mut out = Vec::new();
     if let BaselineState::Present(recorded) = baseline {
+        let recorded: BTreeMap<PathBuf, &String> =
+            recorded.iter().map(|(k, h)| (key_path(k), h)).collect();
+        let old: BTreeSet<PathBuf> = unread.into_iter().flatten().map(|k| key_path(k)).collect();
+        let mut missed = BTreeSet::new();
         for (path, (class, hash)) in &scan.files {
-            let key = path.to_string_lossy();
-            let kind = match recorded.get(&*key) {
-                None => "added",
-                Some(h) if h != hash => "changed",
-                Some(_) => continue,
+            let kind = match recorded.get(path) {
+                Some(h) if *h == hash => continue,
+                Some(_) => "changed",
+                None => {
+                    // #73: a baseline with no unread list never read a name that is not
+                    // UTF-8, and did not say so.
+                    let unnamed = unread.is_none() && path.to_str().is_none();
+                    let entry = scan.covering(&old, path);
+                    if let Some(p) = entry.or_else(|| unnamed.then_some(path)) {
+                        missed.insert(p.clone());
+                        continue;
+                    }
+                    "added"
+                }
             };
-            out.push(change(kind, Some(*class), &key));
+            out.push(change(kind, Some(*class), path));
         }
-        for key in recorded.keys() {
-            let path = Path::new(key);
-            if scan.files.contains_key(path) || gaps.iter().any(|g| g.path.as_path() == path) {
+        for path in recorded.keys() {
+            if scan.files.contains_key(path) || scan.covering(&scan.unread, path).is_some() {
                 continue;
             }
             let gone = scan.absent.iter().any(|a| path.starts_with(a))
                 || path.parent().is_some_and(|d| scan.complete.contains(d));
             if gone {
-                out.push(change("removed", scan.class_of(path), key));
+                out.push(change("removed", scan.class_of(path), path));
             }
         }
+        // #73: a directory listed now that the baseline did not list may have lost files.
+        let dirs = scan.complete.iter();
+        missed.extend(dirs.filter_map(|d| scan.covering(&old, d)).cloned());
+        // Still unread now: this run's own gap already names it.
+        missed.retain(|p| scan.covering(&scan.unread, p).is_none());
+        gaps.extend(missed.into_iter().map(|path| Gap {
+            path,
+            reason: Reason::NotInBaseline,
+        }));
     }
     for h in &scan.hidden {
         out.push(json!({
             "rule": "config.hidden_character", "severity": "high", "kind": "hidden_character",
             "name": Class::Rules.as_str(), "class": Class::Rules.as_str(),
-            "path": h.path.to_string_lossy(), "line": h.lines.first(), "lines": h.lines,
+            "path": skill_key(&h.path), "line": h.lines.first(), "lines": h.lines,
             "line_count": h.line_count, "characters": h.classes,
         }));
     }

@@ -14,7 +14,7 @@
 // See #70
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -203,13 +203,41 @@ fn read(scanner: &mut Scanner, path: &Path, linked: bool) -> Result<Option<Strin
     Ok(scanner.read_open(file, path, 0, false)?.0)
 }
 
-/// A canonical skill path as a unique baseline key. A UTF-8 path is its own key, as in
+/// A canonical skill or config file path (#73) as a unique baseline key. A UTF-8 path is its own key, as in
 /// every baseline so far. Any other path is its `key` behind a second `/`, which no
 /// canonical path starts with, so the two forms never meet.
 // #70: a lossy conversion gave `\xfe` and `\xff` one key and lost one skill's results.
 pub(super) fn skill_key(path: &Path) -> String {
     path.to_str()
         .map_or_else(|| format!("/{}", key(path)), str::to_string)
+}
+
+/// The path a `skill_key` was made from.
+// #73: config paths are compared as paths, since a key and its parent's key can differ
+// in form.
+pub(super) fn key_path(key: &str) -> PathBuf {
+    let Some(escaped) = key.strip_prefix('/').filter(|k| k.starts_with('/')) else {
+        return PathBuf::from(key);
+    };
+    let mut out = Vec::new();
+    let mut rest = escaped;
+    while let Some(i) = rest.find('\\') {
+        out.extend_from_slice(&rest.as_bytes()[..i]);
+        rest = &rest[i + 1..];
+        let hex = rest.strip_prefix('x').and_then(|h| h.get(..2));
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                rest = &rest[3..];
+            }
+            None => {
+                out.push(b'\\');
+                rest = rest.strip_prefix('\\').unwrap_or(rest);
+            }
+        }
+    }
+    out.extend_from_slice(rest.as_bytes());
+    PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
 /// A relative path as a unique UTF-8 key: `\` doubles and a byte that is not UTF-8
@@ -351,6 +379,16 @@ mod tests {
         assert_eq!(k(b"a\xffb"), "a\\xffb");
         assert_eq!(k(b"a\\xffb"), "a\\\\xffb");
         assert_ne!(k(b"a\xff"), k(b"a\xfe"));
+        // #73: a key leads back to its path, whichever form it has.
+        for b in [
+            &b"/r/a\\xff"[..],
+            b"/r/a\xff",
+            b"/r\xfe/\\x41\\\xff\\/b",
+            b"/r/\xc3\xa9",
+        ] {
+            let path = Path::new(OsStr::from_bytes(b));
+            assert_eq!(key_path(&skill_key(path)).as_os_str(), path.as_os_str());
+        }
     }
 
     /// #70: sibling skills whose names are not UTF-8 keep a folder and a key each, apart
