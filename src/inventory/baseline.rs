@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::fit::{self, Owner};
+use super::fit::{self, Owner, Put};
 use super::fsx::{self, Reason};
 
 /// File name inside the state directory.
@@ -48,10 +48,6 @@ pub struct Config {
 
 /// #70: skill path to the files in its folder.
 pub type SkillFiles = BTreeMap<String, Folder>;
-
-/// Unread paths recorded per skill or config directory (#73); more than this are
-/// recorded as the whole folder.
-pub(super) const MAX_UNREAD: usize = 64;
 
 /// #70: the files of one skill folder: what was hashed, and what was not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -75,9 +71,6 @@ impl Folder {
     }
 
     pub(super) fn json(&self) -> Value {
-        if self.unread.len() > MAX_UNREAD {
-            return json!({"files": self.files, "unread": [""]});
-        }
         json!({"files": self.files, "unread": self.unread})
     }
 }
@@ -205,9 +198,29 @@ pub struct New {
     pub skills: Option<Vec<Owner>>,
 }
 
+/// The baseline text with `config` and `skills` shortened to `room` bytes, and the paths
+/// that were read and are recorded as unread.
+fn shorten(
+    config: &[Owner],
+    skills: &[Owner],
+    room: usize,
+    text: &dyn Fn(Vec<Put>) -> String,
+) -> (String, Vec<PathBuf>) {
+    let fit_skills = |room| {
+        let rest = ("skill_files", REST.into(), Folder::all_unread().json());
+        fit::fit(skills, room, rest)
+    };
+    let first = fit_skills(room / 2);
+    let rest = ("config_unread", REST.into(), Value::Null);
+    let config = fit::fit(config, room - first.used.min(room), rest);
+    let skills = fit_skills(room - config.used.min(room));
+    let lost = [config.lost, skills.lost].concat();
+    (text([config.puts, skills.puts].concat()), lost)
+}
+
 /// Writes the baseline in `state_dir`, replacing any existing file: the sections of
-/// `keep` as they are, and `new` as far as the size cap allows (#73). Half the free room
-/// is kept for each of config and skills, and either may use what the other leaves.
+/// `keep` as they are, and `new` in full. Only when that passes the size cap is `new`
+/// shortened to fit (#73, #75): then half the free room is kept for each of config and skills, and either may use what the other leaves.
 /// Returns the paths that were read but did not fit and are recorded as unread. A
 /// baseline `load` would refuse for its size is not written: that is `OverSizeCap`, and
 /// an existing file stays.
@@ -236,25 +249,24 @@ pub fn write(
     let room = max.saturating_sub(body.to_string().len());
     let owners = |o: &Option<Vec<Owner>>| o.clone().unwrap_or_default();
     let (config, skills) = (owners(&new.config), owners(&new.skills));
-    let fit_skills = |room| {
-        let rest = ("skill_files", REST.into(), Folder::all_unread().json());
-        fit::fit(&skills, room, rest)
-    };
-    let first = fit_skills(room / 2);
-    let rest = ("config_unread", REST.into(), Value::Null);
-    let config = fit::fit(&config, room - first.used.min(room), rest);
-    let skills = fit_skills(room - config.used.min(room));
-    for (section, key, value) in config.puts.into_iter().chain(skills.puts) {
-        match &mut body[section] {
-            Value::Array(list) => list.push(json!(key)),
-            map => map[key] = value,
+    let text = |puts: Vec<Put>| {
+        let mut body = body.clone();
+        for (section, key, value) in puts {
+            match &mut body[section] {
+                Value::Array(list) => list.push(json!(key)),
+                map => map[key] = value,
+            }
         }
+        body.to_string()
+    };
+    let mut lost = Vec::new();
+    let mut body = text([fit::full(&config), fit::full(&skills)].concat());
+    if body.len() > max {
+        (body, lost) = shorten(&config, &skills, room, &text);
     }
-    let body = body.to_string();
     if body.len() > max {
         return Err(Reason::OverSizeCap);
     }
-    let lost = config.lost.into_iter().chain(skills.lost).collect();
     let tmp = state_dir.join(format!(".{FILE_NAME}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = OpenOptions::new()
@@ -350,7 +362,7 @@ mod tests {
             files: (0..n)
                 .map(|i| (format!("{i:0width$}"), "sha256:00".into()))
                 .collect(),
-            unread: (0..=MAX_UNREAD).map(|i| i.to_string()).collect(),
+            unread: (0..200).map(|i| i.to_string()).collect(),
         };
         let files = SkillFiles::from([
             ("/big".into(), of(3_000, 2_000)),
@@ -368,8 +380,8 @@ mod tests {
         let stored = stored.skill_files.unwrap();
         assert_eq!(stored["/big"], Folder::all_unread());
         assert_eq!(stored["/small"].files.len(), 2);
-        // Too many unread paths are recorded as the whole folder.
-        assert_eq!(stored["/small"].unread, BTreeSet::from([String::new()]));
+        // #75: a folder that fits keeps each unread path, however many.
+        assert_eq!(stored["/small"].unread.len(), 200);
         // Nothing fits: the existing file stays.
         let wide = Skills::from([("s".repeat(5 << 20), "h".into())]);
         let wide = Stored {

@@ -103,12 +103,17 @@ pub(super) fn unrecorded(baseline: &BaselineState<Folder>, skill: &str) -> bool 
     !b.contains_key(skill) && (b.contains_key(REST) || b.contains_key(&mark(skill)))
 }
 
-/// Every skill folder for a new baseline: with its files, or as not read (#73). `hashes`
+/// Every skill folder for a new baseline, in three forms (#73): as not read; with its
+/// files, and the folder as not read; and with each unread path. `hashes`
 /// are the `SKILL.md` hashes to record with it, `None` when the baseline has its own.
 pub(super) fn owners(hashes: Option<&Skills>, folders: &SkillFiles) -> Vec<Owner> {
     let all = folders.iter().map(|(skill, folder)| {
         let path = key_path(skill);
         let hash = hashes.and_then(|h| h.get(skill));
+        let files_only = Folder {
+            files: folder.files.clone(),
+            ..Folder::all_unread()
+        };
         let form = |folder: &Folder, lost| {
             let hash = hash.map(|h| ("skills", skill.clone(), json!(h)));
             let files = ("skill_files", skill.clone(), folder.json());
@@ -121,6 +126,7 @@ pub(super) fn owners(hashes: Option<&Skills>, folders: &SkillFiles) -> Vec<Owner
             mark: hashes.map(|_| ("skill_files", mark(skill), Folder::all_unread().json())),
             forms: vec![
                 form(&Folder::all_unread(), vec![path.clone()]),
+                form(&files_only, vec![path.clone()]),
                 form(folder, Vec::new()),
             ],
             path,
@@ -327,11 +333,14 @@ pub struct Comparison {
 /// Compares the folders with the baseline: one finding per file changed, added or
 /// removed, and a `not_in_baseline` gap per path the baseline did not read. A path not
 /// read now or then is never a finding. `known` says whether the skill is in the
-/// baseline's skill section; an unknown skill already has its own finding.
+/// baseline's skill section; an unknown skill already has its own finding. `roots` are the
+/// canonical skill roots scanned: what the baseline did not read in them stays a gap when
+/// the skill is deleted (#75).
 pub(super) fn compare(
     now: &SkillFiles,
     baseline: &BaselineState<Folder>,
     known: &dyn Fn(&str) -> bool,
+    roots: &BTreeSet<PathBuf>,
     gaps: &mut Vec<Gap>,
 ) -> Comparison {
     let mut out = Comparison::default();
@@ -386,6 +395,28 @@ pub(super) fn compare(
             Verdict::Unknown
         };
         out.verdicts.insert(skill.clone(), verdict);
+    }
+    if let BaselineState::Present(b) = baseline {
+        for (skill, old) in b.iter().filter(|(k, _)| !now.contains_key(*k)) {
+            // The entries that stand for skills too large to record name a directory.
+            let dir = skill.strip_suffix('/').filter(|d| !d.is_empty());
+            let path = key_path(dir.unwrap_or(skill));
+            let root = match dir {
+                Some(_) => Some(path.as_path()),
+                None => path.parent(),
+            };
+            let scanned = match root {
+                Some(r) => roots.contains(r),
+                None => !roots.is_empty(),
+            };
+            // Present but not readable: this run's own gap names it.
+            if scanned && (dir.is_some() || !gaps.iter().any(|g| g.path.starts_with(&path))) {
+                gaps.extend(old.unread.iter().map(|file| Gap {
+                    path: join(&path.to_string_lossy(), file),
+                    reason: Reason::NotInBaseline,
+                }));
+            }
+        }
     }
     out
 }

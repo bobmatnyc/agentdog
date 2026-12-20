@@ -2042,10 +2042,11 @@ fn config_unread_at_baseline_is_a_gap_not_added() {
         finding("config.changed", &mcp, None),
     ];
     assert_eq!(config_findings(&r), want);
-    // Absent is not unreadable: a hooks directory that is gone is silent.
+    // #75: deleting what the baseline did not read does not clear the gap.
     std::fs::remove_dir_all(hooks).unwrap();
+    std::fs::remove_file(repo.join("AGENTS.md")).unwrap();
     let r = repo_scan(&l, &repo);
-    assert_eq!(gap_reasons(&r), pairs(&[("AGENTS.md", "not_in_baseline")]));
+    assert_eq!(gap_reasons(&r), gone_unread);
 }
 
 /// #73: one repository inside another, which is past the root cap when the baseline is
@@ -2078,7 +2079,7 @@ fn config_unread_root_does_not_hide_a_repository_inside_it() {
 
 /// #73 (defect d): more files in the hooks directory than the 256-candidate cap when the
 /// baseline is recorded, then fewer, so one that was past the cap is read.
-/// Expected verdict: one `not_in_baseline` gap for the directory, no `config.added`.
+/// Expected verdict: one `not_in_baseline` gap per file past the cap, no `config.added`.
 #[test]
 fn config_past_the_entry_cap_at_baseline_is_not_added() {
     let l = Layout::new("cfg-cap");
@@ -2092,7 +2093,9 @@ fn config_past_the_entry_cap_at_baseline_is_not_added() {
     }
     let r = repo_scan(&l, &repo);
     assert_eq!(rules(&r), vec!["config.removed"; 100]);
-    assert_eq!(gap_reasons(&r), pairs(&[("hooks", "not_in_baseline")]));
+    let gaps = gap_reasons(&r);
+    assert_eq!(gaps.len(), 330 - 256);
+    assert!(gaps.iter().all(|g| g.1 == "not_in_baseline"), "{gaps:?}");
 }
 
 /// #73: baselines written before unread config paths were recorded. With a `config`
@@ -2236,8 +2239,9 @@ fn skills_too_large_for_the_baseline_cost_no_other_skill() {
         rules(&r),
         vec!["skill.unknown_provenance", "skill.file_changed"]
     );
+    // One more names the directory or the rest, for what may have been deleted.
     let gaps = gap_reasons(&r);
-    assert_eq!(gaps.len(), lost.len());
+    assert!(gaps.len() > lost.len());
     assert!(gaps.iter().all(|g| g.1 == "not_in_baseline"));
 }
 
@@ -2354,4 +2358,101 @@ fn config_unread_root_is_known_by_its_canonical_path() {
         assert!(config_findings(&r).is_empty(), "{:?}", r["findings"]);
         assert_eq!(gap_reasons(&r), pairs(&[("good", "not_in_baseline")]));
     }
+}
+
+/// #75: an ordinary repository with more rules files than the 256-candidate cap.
+/// Expected verdict: a new rules file is `config.added`; the files past the cap stay
+/// gaps.
+#[test]
+fn config_addition_is_named_beside_many_unread_files() {
+    let l = Layout::new("cfg-many-rules");
+    let repo = l.t.dir("repo");
+    for i in 0..321 {
+        repo_file(&repo, &format!(".cursor/rules/rule{i:03}.mdc"), "x");
+    }
+    repo_scan(&l, &repo);
+    let added = repo_file(&repo, ".cursor/rules/evil.mdc", "x");
+    let r = repo_scan(&l, &repo);
+    assert_eq!(
+        config_findings(&r),
+        vec![finding("config.added", &added, None)]
+    );
+    assert_eq!(gap_reasons(&r).len(), 321 + 1 - 256);
+}
+
+/// #75: what the baseline did not read is deleted: a file, a directory, and a skill with
+/// an unread file. A table path that never existed is there too.
+/// Expected verdict: each deleted path is a `not_in_baseline` gap on every later run; no
+/// gap names a path that was never there, and no finding is raised.
+#[test]
+fn unread_paths_stay_gaps_when_deleted() {
+    let l = Layout::new("deleted");
+    let repo = l.t.dir("repo");
+    let hook = repo.join(".claude/hooks/pre.sh");
+    let rules_dir = repo.join(".cursor/rules");
+    for dir in [hook.parent().unwrap(), repo.join(".cursor").as_path()] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    symlink("/nonexistent", &hook);
+    symlink("/nonexistent", &rules_dir);
+    let d = l.skill("helper", "---\nname: helper\n---\n");
+    symlink("/nonexistent", d.join("run.sh"));
+    let flags = ["--state-dir", "--repo-root", "--skill-root"];
+    let scan = || inventory(&l.t.0, &[&l.state, &repo, &l.skills], &flags).1;
+    let paths = |r: &Value| -> Vec<String> {
+        let mut out: Vec<String> = r["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["path"].as_str().unwrap().to_string())
+            .collect();
+        out.sort();
+        out
+    };
+    let unread = paths(&scan());
+    assert_eq!(unread.len(), 3);
+    std::fs::remove_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::remove_file(&rules_dir).unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+    for _ in 0..2 {
+        let r = scan();
+        assert!(rules(&r).is_empty(), "{:?}", r["findings"]);
+        assert_eq!(paths(&r), unread);
+        assert!(gap_reasons(&r).iter().all(|g| g.1 == "not_in_baseline"));
+    }
+}
+
+/// #75: a directory below `base` whose path is about `len` bytes, each six in JSON.
+#[cfg(target_os = "linux")]
+fn long_dir(base: PathBuf, len: usize) -> PathBuf {
+    let mut path = base;
+    while path.as_os_str().len() + 252 < len {
+        path.push("\u{1}".repeat(250));
+    }
+    path
+}
+
+/// #75: 70 links to skills under long paths (Linux: macOS has a path limit of 1,024
+/// bytes), whose full record is about three quarters of the size cap.
+/// Expected verdict: nothing is shortened, so a new skill elsewhere is still named.
+#[cfg(target_os = "linux")]
+#[test]
+fn skills_near_the_size_cap_are_recorded_in_full() {
+    let l = Layout::new("skill-near");
+    l.skill("helper", "---\nname: helper\n---\n");
+    let links = l.t.dir("links");
+    for i in 0..70 {
+        let target = long_dir(links.join(format!(".d/{i:03}")), 3_900);
+        repo_file(&target, "SKILL.md", "x");
+        symlink(&target, links.join(format!("k{i:03}")));
+    }
+    let flags = ["--state-dir", "--skill-root", "--skill-root"];
+    let scan = || inventory(&l.t.0, &[&l.state, &l.skills, &links], &flags).1;
+    let first = scan();
+    assert!(gap_reasons(&first).is_empty());
+    assert!(baseline_size(&l.state) > 2 * 1024 * 1024);
+    l.skill("planted", "---\nname: planted\n---\n");
+    let r = scan();
+    assert_eq!(rules(&r), vec!["skill.unknown_provenance"]);
+    assert!(gap_reasons(&r).is_empty());
 }

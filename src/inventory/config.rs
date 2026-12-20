@@ -159,6 +159,8 @@ pub struct ConfigScan {
     unread: BTreeSet<PathBuf>,
     /// #73: the config roots in `unread`: canonical, or as given if they do not resolve.
     shut: BTreeSet<PathBuf>,
+    /// #75: config roots that do not exist, as given.
+    gone: BTreeSet<PathBuf>,
 }
 
 /// Scans each config root; every root gets a status, every skipped path a gap. `capped`
@@ -176,7 +178,10 @@ pub fn scan(
     // #73: one directory has many spellings, so an unread root is kept by its canonical
     // path. Its gap names it as given.
     let real = |p: &Path| fsx::resolve(p).map_or_else(|_| p.to_path_buf(), |r| r.canonical);
-    let mut shut: BTreeSet<PathBuf> = capped.iter().map(|p| real(p)).collect();
+    // A capped root that does not exist is absent, not unread.
+    let capped = capped.iter().map(|p| (p, fsx::resolve(p)));
+    let capped = capped.filter(|(_, r)| !matches!(r, Err(Reason::Dangling)));
+    let mut shut: BTreeSet<PathBuf> = capped.map(|(p, _)| real(p)).collect();
     let mut root_gaps = Vec::new();
     for root in roots {
         let outcome = scan_root(scanner, &root, policy, missing_ok, &mut out, &mut refused);
@@ -218,7 +223,10 @@ fn scan_root(
         // A root inside a credential location is never read.
         Ok(r) if policy.sensitive(&r.canonical) => return Err(Reason::SensitivePath),
         Ok(r) => r.canonical,
-        Err(Reason::Dangling) if missing_ok => return Ok(false),
+        Err(Reason::Dangling) if missing_ok => {
+            out.gone.insert(root.path.clone());
+            return Ok(false);
+        }
         Err(e) => return Err(e),
     };
     // The root must be a directory. It is not listed; only table paths are opened.
@@ -461,10 +469,39 @@ impl ConfigScan {
     pub(super) fn gap_counts(&self, gaps: &[Gap]) -> BTreeMap<(String, &'static str), u64> {
         let mut out = BTreeMap::new();
         for g in gaps {
-            let path = skill_key(self.dir_of(&g.path).unwrap_or(&g.path));
+            let dir = g.path.parent().filter(|_| self.in_table_dir(&g.path));
+            let path = skill_key(dir.unwrap_or(&g.path));
             *out.entry((path, g.reason.as_str())).or_default() += 1;
         }
         out
+    }
+
+    /// `path` relative to the config root of this run that holds it, existing or not.
+    fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let gone = || self.gone.iter().find(|r| path.starts_with(r));
+        path.strip_prefix(self.root_of(path).or_else(gone)?).ok()
+    }
+
+    /// True for a file of a table directory, whether or not the directory exists now.
+    fn in_table_dir(&self, path: &Path) -> bool {
+        let dir = self.relative(path).and_then(Path::parent);
+        dir.is_some_and(|d| CONFIG_FILES.iter().any(|e| e.dir && d == Path::new(e.rel)))
+    }
+
+    /// True when this run looked for `unread`, an entry of the baseline's unread list: a
+    /// table path, a directory above one, a config root, or `baseline::REST`.
+    fn looked_for(&self, unread: &Path) -> bool {
+        if unread == Path::new(baseline::REST) {
+            return !self.roots.is_empty();
+        }
+        let above = |rel| {
+            CONFIG_FILES
+                .iter()
+                .any(|e| Path::new(e.rel).starts_with(rel))
+        };
+        self.relative(unread).is_some_and(above)
+            || self.in_table_dir(unread)
+            || self.roots.iter().any(|(_, given)| given == unread)
     }
 
     /// The listed table directory `path` is a file of.
@@ -474,15 +511,10 @@ impl ConfigScan {
 
     /// Every config root for a new baseline (#73), in three forms: each table directory
     /// as not read; the hashes, with a directory not read in full as not read; and the
-    /// hashes with each unread file, or the directory when it was truncated or has more
-    /// than `MAX_UNREAD` of them.
+    /// hashes with each unread path. A directory cut off at the raw-entry cap is one
+    /// unread path, since the names past the cap are not known.
     pub(super) fn owners(&self) -> Vec<Owner> {
         let mark = |p: &Path| ("config_unread", skill_key(p), Value::Null);
-        let mut unread_in = BTreeMap::new();
-        for d in self.unread.iter().filter_map(|p| self.dir_of(p)) {
-            *unread_in.entry(d).or_insert(0usize) += 1;
-        }
-        let whole = |d: &PathBuf| self.unread.contains(d) || unread_in[d] > baseline::MAX_UNREAD;
         let mut by_root: BTreeMap<&PathBuf, [BTreeSet<Put>; 3]> = BTreeMap::new();
         for root in self.roots.iter().map(|(c, _)| c) {
             by_root.entry(root).or_default();
@@ -504,7 +536,8 @@ impl ConfigScan {
             let coarse = Put::Unread(dir.unwrap_or(path));
             forms[0].insert(coarse);
             forms[1].insert(coarse);
-            forms[2].insert(Put::Unread(dir.filter(|d| whole(d)).unwrap_or(path)));
+            let cut_off = dir.filter(|d| self.unread.contains(*d));
+            forms[2].insert(Put::Unread(cut_off.unwrap_or(path)));
         }
         let read = by_root.into_iter().map(|(root, forms)| Owner {
             path: root.clone(),
@@ -588,7 +621,8 @@ fn change(kind: &str, class: Option<Class>, path: &Path) -> Value {
 /// Added, changed and removed findings against a loaded config baseline, then a
 /// hidden-character finding per rules file on every run. A path not read this run is
 /// never reported removed. A path the baseline did not read (`unread`, #73) is never
-/// reported added: it is a `not_in_baseline` gap, one per entry of `unread`.
+/// reported added: it is a `not_in_baseline` gap, one per entry of `unread`, also when
+/// the path is gone (#75).
 pub(super) fn findings(
     scan: &ConfigScan,
     baseline: &BaselineState,
@@ -609,9 +643,10 @@ pub(super) fn findings(
                     // #73: a baseline with no unread list never read a name that is not
                     // UTF-8, and did not say so.
                     let unnamed = unread.is_none() && path.to_str().is_none();
-                    let entry = scan.covering(&old, path);
-                    if let Some(p) = entry.or_else(|| unnamed.then_some(path)) {
-                        missed.insert(p.clone());
+                    if unnamed {
+                        missed.insert(path.clone());
+                    }
+                    if unnamed || scan.covering(&old, path).is_some() {
                         continue;
                     }
                     "added"
@@ -629,9 +664,9 @@ pub(super) fn findings(
                 out.push(change("removed", scan.class_of(path), path));
             }
         }
-        // #73: a directory listed now that the baseline did not list may have lost files.
-        let dirs = scan.complete.iter();
-        missed.extend(dirs.filter_map(|d| scan.covering(&old, d)).cloned());
+        // #75: whatever the baseline did not read, its loss cannot be told from its
+        // removal, so it stays a gap.
+        missed.extend(old.into_iter().filter(|p| scan.looked_for(p)));
         // Still unread now: this run's own gap already names it.
         missed.retain(|p| scan.covering(&scan.unread, p).is_none());
         gaps.extend(missed.into_iter().map(|path| Gap {

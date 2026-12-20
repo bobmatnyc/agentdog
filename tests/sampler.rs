@@ -720,3 +720,82 @@ fn unusable_config_baseline_is_one_gap_event_while_it_lasts() {
     );
     assert_eq!(check(2), gap("not_in_baseline"));
 }
+
+/// #75: 65 unread links in the hooks directory of a repository; a script is added, then
+/// the directory is deleted.
+/// Expected verdict: the script is `config.added`; the links are one gap event while
+/// they are there and one when they are gone, with a count.
+#[test]
+fn addition_beside_many_unread_files_reaches_the_store() {
+    let t = Tmp::new("many-links");
+    t.write("home/.claude/.keep", "");
+    t.write("repo/.claude/hooks/ok.sh", "x");
+    let repo = t.path("repo");
+    let hooks = repo.join(".claude/hooks");
+    for i in 0..65 {
+        std::os::unix::fs::symlink("/nonexistent", hooks.join(format!("l{i:02}"))).unwrap();
+    }
+    let args = ["--repo-root", repo.to_str().unwrap()];
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let (_, first) = events(&t);
+    let dir = hooks.to_str().unwrap();
+    assert_eq!(config_gaps(&first), vec![(dir, "linked_manifest")]);
+    t.write("repo/.claude/hooks/evil.sh", "x");
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let (_, second) = events(&t);
+    assert_eq!(finding_rules(&second[first.len()..]), vec!["config.added"]);
+    assert_eq!(second.len(), first.len() + 1);
+    std::fs::remove_dir_all(&hooks).unwrap();
+    for _ in 0..2 {
+        assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    }
+    let (_, third) = events(&t);
+    let new = &third[second.len()..];
+    assert_eq!(config_gaps(new), vec![(dir, "not_in_baseline")]);
+    let gap = new.iter().find(|e| e["kind"] == "gap").unwrap();
+    assert_eq!(gap["gap"]["count"], 65);
+}
+
+/// #75: 50 repositories under long paths (Linux: macOS has a path limit of 1,024 bytes),
+/// whose full record is about three quarters of the size cap, and a clean one.
+/// Expected verdict: nothing is shortened; files added to the clean one are each
+/// `config.added`, and no gap event holds them.
+#[cfg(target_os = "linux")]
+#[test]
+fn repositories_near_the_size_cap_are_recorded_in_full() {
+    let t = Tmp::new("near-cap");
+    t.write("home/.claude/.keep", "");
+    let clean = t.write("clean/CLAUDE.md", "x");
+    let mut args = vec!["--repo-root".to_string()];
+    args.push(clean.parent().unwrap().to_string_lossy().into_owned());
+    for i in 0..50 {
+        let mut repo = t.path(&format!("long/{i:02}"));
+        while repo.as_os_str().len() + 252 < 3_700 {
+            repo.push("\u{1}".repeat(250));
+        }
+        std::fs::create_dir_all(&repo).unwrap();
+        for name in ["CLAUDE.md", "AGENTS.md", "GEMINI.md"] {
+            std::fs::write(repo.join(name), "x").unwrap();
+        }
+        args.push("--repo-root".to_string());
+        args.push(repo.to_string_lossy().into_owned());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let size = std::fs::metadata(t.path("state/inventory-baseline.json")).unwrap();
+    assert!(size.len() > 2 * 1024 * 1024);
+    let (_, first) = events(&t);
+    t.write("clean/.claude/hooks/evil.sh", "x");
+    t.write("clean/.claude/settings.json", "{}");
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let (_, evs) = events(&t);
+    assert_eq!(
+        finding_rules(&evs[first.len()..]),
+        vec!["config.added", "config.added"]
+    );
+    // With the default roots, the last few pass the 64-root cap; nothing else is a gap.
+    let long = t.path("long");
+    let gaps = config_gaps(&evs);
+    assert!(gaps.len() < 20);
+    assert!(gaps.iter().all(|g| Path::new(g.0).starts_with(&long)));
+}

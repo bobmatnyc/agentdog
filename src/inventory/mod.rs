@@ -333,8 +333,18 @@ pub fn run(
         matches!(&baseline, BaselineState::Present(b) if b.contains_key(s))
             || skill_files::unrecorded(&files_baseline, s)
     };
-    let compared =
-        skill_files::compare(&skill_files, &files_baseline, &recorded, &mut scanner.gaps);
+    let skill_roots = scanner.roots.iter();
+    let skill_roots = skill_roots
+        .filter(|r| r.root.kind == Kind::Skills && r.outcome == Ok(true))
+        .filter_map(|r| canonical(&r.root))
+        .collect();
+    let compared = skill_files::compare(
+        &skill_files,
+        &files_baseline,
+        &recorded,
+        &skill_roots,
+        &mut scanner.gaps,
+    );
     findings.extend(compared.findings);
     // #17: config findings hold a path, kind, class and line; never a hash or a value.
     findings.extend(config::findings(

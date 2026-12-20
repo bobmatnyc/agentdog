@@ -5,7 +5,8 @@
 //! stop the baseline from being written, or push out what a smaller repository or skill
 //! needs to be compared.
 //! What: each `Owner` (a config root or a skill) offers its entries in forms from coarse
-//! to complete. `fit` gives each owner the most complete form the room allows, the
+//! to complete. `full` is every complete form, used whenever it fits the file. Only when
+//! it does not, `fit` gives each owner the most complete form the room allows, the
 //! smallest first, after setting room aside for a mark per owner. An owner with no form
 //! that fits is recorded by its mark, and by the section's `rest` entry when even the
 //! marks are too large. A path under a mark is "not read", never absent.
@@ -52,7 +53,16 @@ fn cost(put: &Put) -> usize {
     json!(put.1).to_string().len() + put.2.to_string().len() + 2
 }
 
-/// Chooses a form per owner within `room` bytes. At most a quarter of the room goes to
+/// Every owner in its most complete form: the record when the size cap allows it (#75).
+pub fn full(owners: &[Owner]) -> Vec<Put> {
+    let puts = owners.iter().flat_map(|o| match o.forms.last() {
+        Some(form) => form.puts.as_slice(),
+        None => o.mark.as_slice(),
+    });
+    puts.cloned().collect()
+}
+
+/// For owners whose complete forms do not all fit: chooses a form per owner within `room` bytes. At most a quarter of the room goes to
 /// marks, and the coarse forms leave half of what is left for the complete ones.
 pub fn fit(owners: &[Owner], room: usize, rest: Put) -> Fitted {
     let mut left = room.saturating_sub(cost(&rest));
