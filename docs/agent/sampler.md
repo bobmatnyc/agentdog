@@ -53,7 +53,7 @@ Claude Code writes no hook log of its own, and agentdog installs no hook. To get
 
 `<state>/events/seg-NNNNNNNN.jsonl`, one JSON event per line, 4 MiB segments, 100 MiB in total. When a new segment would pass the cap, the oldest segments are deleted and a `store_evicted` gap names the lost sequence range. A torn last line is truncated at start and recorded as a `store` event. On a full filesystem nothing is appended, `meta.json` says `degraded`, cursors stay where they were, and the next tick retries.
 
-Each tool event and finding has a `key`. A `(key, outcome)` pair already stored is not stored again, so a replayed log, a restart or a repeated config finding adds nothing. An outcome change (`requested`, then `denied`) adds one event with the same key.
+Each tool event and finding has a `key`. A gap from the config check has one too, made of its path and reason. A `(key, outcome)` pair already stored is not stored again, so a replayed log, a restart or a repeated config finding or gap adds nothing. An outcome change (`requested`, then `denied`) adds one event with the same key.
 
 The store never holds tool input, tool output, prompts, thinking, config values or command lines. Tool events keep identifiers that fit a short token alphabet, a SHA-256 of the raw line with its length and offset, and the redaction rule ids that matched the dropped fields. Findings keep rule, severity, path and name fields only, each passed through the credential redactor.
 
@@ -74,6 +74,8 @@ After the findings are stored, the repository is written to `enrolled-repos.json
 ## Config and MCP checks
 
 The config check reuses `agentdog inventory` (research gap 1). If `inventory-baseline.json` does not exist yet, the sampler first runs a full inventory over the default roots and the enrolled repositories, which records the baseline. Each config tick then reports `config.added`, `config.changed`, `config.removed` and `config.hidden_character` against that baseline, and `mcp.unpinned_launch` and `package.advisory_match`, as `docs/agent/inventory.md` describes. To accept the current state, delete `inventory-baseline.json`.
+
+Each config path the check could not read, or that the baseline did not read (`not_in_baseline`), is a `gap` event with the inventory's `reason` and the `path`, redacted. It is stored once per path and reason, not once per check; a gap that clears and comes back with the same reason is not stored again.
 
 MCP drift (research gap 3) uses `mcp-baseline.json`. A first sighting is recorded; a later difference is reported and stays reported until the file is deleted:
 

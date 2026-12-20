@@ -326,13 +326,15 @@ impl<'a> Sampler<'a> {
         if slow {
             let repos: Vec<PathBuf> = self.enrolled.iter().chain(&fresh).cloned().collect();
             match inventory::config_check(&self.dir, &repos, &self.opts.mcp_tools, self.env) {
-                Ok((findings, p)) => {
+                Ok(check) => {
+                    let found = check.findings.iter();
+                    events.extend(found.map(|f| Event::finding(now.clone(), &self.host, f)));
+                    // #73: what the check could not read is a gap, once per path and reason.
+                    let gaps = check.gaps.iter();
                     events.extend(
-                        findings
-                            .iter()
-                            .map(|f| Event::finding(now.clone(), &self.host, f)),
+                        gaps.map(|(p, r)| Event::config_gap(now.clone(), &self.host, p, r)),
                     );
-                    pending = p;
+                    pending = check.pending;
                 }
                 Err(why) => {
                     let mut g = Gap::new("config_check_unavailable", 1);

@@ -475,3 +475,90 @@ fn two_hooks_under_one_event_are_two_findings() {
         .count();
     assert_eq!(n, 2);
 }
+
+/// #73: true as root, which bypasses directory permissions; prints why the test stops.
+fn skip_as_root(test: &str) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    if root {
+        eprintln!("skipped {test}: root bypasses directory permissions");
+    }
+    root
+}
+
+/// #73: sets the mode of a file or directory.
+fn chmod(path: &Path, mode: u32) {
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+    std::fs::set_permissions(path, mode).unwrap();
+}
+
+/// #73: stored config gaps as `(path, reason)`, in store order.
+fn config_gaps(evs: &[Value]) -> Vec<(&str, &str)> {
+    evs.iter()
+        .filter_map(|e| {
+            let g = &e["gap"];
+            Some((g["path"].as_str()?, g["reason"].as_str()?))
+        })
+        .collect()
+}
+
+/// #73 (defect b): the hooks directory of an enrolled repository stops being listable.
+/// Expected verdict: one gap event naming it, however many config checks repeat it, and
+/// no finding. No hooks directory at all gives no event.
+#[test]
+fn unlistable_config_directory_is_one_gap_event() {
+    if skip_as_root("unlistable_config_directory_is_one_gap_event") {
+        return;
+    }
+    let t = Tmp::new("cfg-gap");
+    t.write("home/.claude/.keep", "");
+    t.write("repo/.claude/hooks/pre.sh", "true\n");
+    t.write("bare/CLAUDE.md", "x\n");
+    let (repo, bare) = (t.path("repo"), t.path("bare"));
+    let args = [
+        "--repo-root",
+        repo.to_str().unwrap(),
+        "--repo-root",
+        bare.to_str().unwrap(),
+    ];
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let (_, first) = events(&t);
+    assert!(config_gaps(&first).is_empty(), "{first:?}");
+    let hooks = repo.join(".claude/hooks");
+    chmod(&hooks, 0o000);
+    for _ in 0..3 {
+        assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    }
+    chmod(&hooks, 0o755);
+    let (_, evs) = events(&t);
+    assert_eq!(
+        config_gaps(&evs),
+        vec![(hooks.to_str().unwrap(), "permission_denied")]
+    );
+    assert_eq!(evs.len(), first.len() + 1, "{:?}", &evs[first.len()..]);
+    // Readable again and unchanged: nothing more to say.
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    assert_eq!(events(&t).1.len(), evs.len());
+}
+
+/// #73 (defect d): more enrolled repositories than the first inventory's root cap.
+/// Expected verdict: each one past the cap is a `not_in_baseline` gap event, and no file
+/// in it is `config.added`.
+#[test]
+fn repositories_past_the_root_cap_are_gaps_not_added() {
+    let t = Tmp::new("root-cap");
+    t.write("home/.claude/.keep", "");
+    let mut args = Vec::new();
+    for i in 0..70 {
+        let file = t.write(&format!("r{i:02}/CLAUDE.md"), "x\n");
+        args.push("--repo-root".to_string());
+        args.push(file.parent().unwrap().to_str().unwrap().to_string());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let (_, evs) = events(&t);
+    assert!(!finding_rules(&evs).iter().any(|r| r == "config.added"));
+    let gaps = config_gaps(&evs);
+    assert!(gaps.contains(&(t.path("r69").to_str().unwrap(), "not_in_baseline")));
+    assert!(gaps.iter().all(|g| g.1 == "not_in_baseline"), "{gaps:?}");
+}

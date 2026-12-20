@@ -362,6 +362,16 @@ pub fn run(
     })
 }
 
+/// What `config_check` found.
+pub struct ConfigCheck {
+    /// Finding objects with names, paths and rule ids only.
+    pub findings: Vec<Value>,
+    /// #73: every config path not read or not comparable, as `(path, reason)`.
+    pub gaps: Vec<(String, &'static str)>,
+    /// The pending MCP baseline update.
+    pub pending: Option<mcp::drift::Pending>,
+}
+
 /// #8: the sampler's config-integrity check (research gap 1) and MCP drift (gap 3).
 ///
 /// Why: the sampler must re-run the inventory's config checks on a timer without a second
@@ -380,7 +390,7 @@ pub fn config_check(
     repos: &[PathBuf],
     tool_files: &[PathBuf],
     env: &dyn Fn(&str) -> Option<OsString>,
-) -> Result<(Vec<Value>, Option<mcp::drift::Pending>), String> {
+) -> Result<ConfigCheck, String> {
     let home = env("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -427,7 +437,14 @@ pub fn config_check(
     // #8: the MCP baseline update is committed by the caller after a durable append.
     let drift = mcp::drift::check(state_dir, &scan.mcp, repos, tool_files, env);
     findings.extend(drift.findings);
-    Ok((findings, drift.pending))
+    let gaps = scanner.gaps.iter();
+    Ok(ConfigCheck {
+        findings,
+        gaps: gaps
+            .map(|g| (skill_files::skill_key(&g.path), g.reason.as_str()))
+            .collect(),
+        pending: drift.pending,
+    })
 }
 
 /// The JSON status of a baseline section; `count` names the entry count when loaded.
