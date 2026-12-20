@@ -2579,3 +2579,38 @@ fn old_baselines_load_without_false_findings() {
         assert_eq!(got, want, "{tag}");
     }
 }
+
+/// #75 (T7, T12): schema 1 baselines do not say which root led to a linked skill. Two
+/// linked skills are deleted with their links, one with an unread file and one without.
+/// Expected verdict: a `not_in_baseline` gap for the first, in any run over a skill root;
+/// nothing for the second.
+#[test]
+fn old_baselines_keep_the_gap_of_a_deleted_linked_skill() {
+    for (tag, stored) in [("old-l72", PR_72), ("old-l77", PR_77)] {
+        let (l, repo) = old_baseline(tag, stored);
+        for name in ["linked", "clean"] {
+            std::fs::remove_dir_all(l.t.0.join("dev").join(name)).unwrap();
+            std::fs::remove_file(l.skills.join(name)).unwrap();
+        }
+        let lost = |r: &Value| -> Vec<String> {
+            let gaps = r["gaps"].as_array().unwrap().iter();
+            let gaps = gaps.filter(|g| g["reason"] == "not_in_baseline");
+            gaps.map(|g| g["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let linked = l.t.0.join("dev/linked").to_str().unwrap().to_string();
+        for _ in 0..2 {
+            let r = scan_old(&l, &repo);
+            assert!(rules(&r).is_empty(), "{tag}: {}", r["findings"]);
+            assert_eq!(lost(&r), std::slice::from_ref(&linked), "{tag}");
+        }
+        // Outside every root of this run: `broken`, still there, and the deleted one are
+        // gaps, for the baseline cannot tell them apart; `plain` and `clean` are not.
+        let other = l.t.dir("other");
+        let flags = ["--state-dir", "--skill-root"];
+        let r = inventory(&l.t.0, &[&l.state, &other], &flags).1;
+        let broken = l.skills.join("broken").to_str().unwrap().to_string();
+        assert_eq!(lost(&r), [linked, broken], "{tag}");
+        assert_eq!(lost(&repo_scan(&l, &repo)), Vec::<String>::new());
+    }
+}

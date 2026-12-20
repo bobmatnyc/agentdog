@@ -466,3 +466,215 @@ fn concurrent_runs_leave_one_complete_baseline() {
         assert_eq!(findings(&r), []);
     }
 }
+
+fn skip_as_root(test: &str) -> bool {
+    // SAFETY: geteuid has no precondition and cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    if root {
+        eprintln!("{test}: skipped, root passes every mode check");
+    }
+    root
+}
+
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// T15: skills that gave no item when the baseline was recorded: an unreadable
+/// `SKILL.md`, a link refused by the allowed roots, and entries past the 256-candidate
+/// cap; a whole root that could not be listed; a root that did not exist.
+/// Expected verdict: once readable each is a `not_in_baseline` gap, not a new skill. One
+/// that was not there, or had no `SKILL.md`, is `skill.unknown_provenance`. On 60de2e9
+/// all of them are.
+#[test]
+fn skills_unread_at_baseline_are_gaps_not_new() {
+    if skip_as_root("skills_unread_at_baseline_are_gaps_not_new") {
+        return;
+    }
+    let mut t = Run::new("t15");
+    let skills = t.root("--skill-root", "skills");
+    let full = t.root("--skill-root", "full");
+    let shut = t.root("--skill-root", "shut");
+    let absent = t.root("--skill-root", "absent");
+    let manifest = t.file("skills/locked/SKILL.md", "x");
+    t.file("outside/target/SKILL.md", "x");
+    std::os::unix::fs::symlink(t.dir.join("outside/target"), skills.join("linked")).unwrap();
+    t.file("skills/empty/note", "x");
+    for i in 0..260 {
+        t.file(format!("full/s{i:03}/SKILL.md"), "x");
+    }
+    t.file("shut/one/SKILL.md", "x");
+    chmod(&manifest, 0o000);
+    chmod(&shut, 0o000);
+    let first = t.scan();
+    chmod(&manifest, 0o644);
+    chmod(&shut, 0o755);
+    assert_eq!(first["baseline"]["written"], true);
+    assert_eq!(findings(&first), []);
+    std::fs::remove_file(skills.join("linked")).unwrap();
+    t.file("skills/linked/SKILL.md", "x");
+    t.file("skills/empty/SKILL.md", "x");
+    t.file("skills/new/SKILL.md", "x");
+    t.file("absent/new/SKILL.md", "x");
+    for i in 0..10 {
+        std::fs::remove_dir_all(full.join(format!("s{i:03}"))).unwrap();
+    }
+    for _ in 0..2 {
+        let r = t.scan();
+        let new = [
+            &skills.join("empty"),
+            &skills.join("new"),
+            &absent.join("new"),
+        ];
+        let want = new.map(|p| ("skill.unknown_provenance", p.as_path()));
+        assert_eq!(findings(&r), rows(&want));
+        let mut got = lost(&r);
+        got.sort();
+        let mut want: Vec<_> = (256..260).map(|i| full.join(format!("s{i:03}"))).collect();
+        want.extend([skills.join("linked"), skills.join("locked")]);
+        want.extend([shut.clone(), shut.join("one")]);
+        want.sort();
+        let want: Vec<_> = want.into_iter().map(|p| (p, None)).collect();
+        assert_eq!(got, want);
+        let items = r["items"].as_array().unwrap();
+        let locked = items.iter().find(|i| i["name"] == "locked").unwrap();
+        assert_eq!(locked["provenance"], "unknown");
+    }
+}
+
+/// T15: the entries above, deleted. Expected verdict: one counted gap on the baseline
+/// file, which does not say where they were, on every run over a skill root.
+#[test]
+fn unread_entries_that_are_gone_stay_one_gap() {
+    let mut t = Run::new("t15d");
+    let skills = t.root("--skill-root", "skills");
+    t.root("--allow-root", "dev");
+    t.file("skills/ok/SKILL.md", "x");
+    t.file("outside/target/SKILL.md", "x");
+    for name in ["a", "b"] {
+        let link = skills.join(name);
+        std::os::unix::fs::symlink(t.dir.join("outside/target"), link).unwrap();
+    }
+    t.record();
+    assert_eq!(lost(&t.scan()), []);
+    for name in ["a", "b"] {
+        std::fs::remove_file(skills.join(name)).unwrap();
+    }
+    assert_eq!(lost(&t.scan()), [(t.baseline(), Some(2))]);
+    std::fs::remove_dir_all(&skills).unwrap();
+    assert_eq!(lost(&t.scan()), [(t.baseline(), Some(2))]);
+}
+
+/// T12: skills with an unread file; then a skill is deleted, a link with its target, a
+/// whole skill root, and a whole repository.
+/// Expected verdict: each is a `not_in_baseline` gap with a count on every later run. On
+/// 60de2e9 none is.
+#[test]
+fn deleted_roots_and_links_keep_their_gaps() {
+    let mut t = Run::new("t12");
+    let one = t.root("--skill-root", "one");
+    let two = t.root("--skill-root", "two");
+    let dev = t.root("--allow-root", "dev");
+    let repo = t.root("--repo-root", "repo");
+    for skill in ["one/gone", "one/ok", "two/whole", "dev/target"] {
+        t.file(format!("{skill}/SKILL.md"), "x");
+    }
+    for skill in ["one/gone", "two/whole", "dev/target"] {
+        t.unread(format!("{skill}/run.sh"));
+        t.unread(format!("{skill}/lib.sh"));
+    }
+    std::os::unix::fs::symlink(dev.join("target"), one.join("linked")).unwrap();
+    t.unread("repo/.claude/hooks/l0");
+    t.unread("repo/AGENTS.md");
+    t.record();
+    assert_eq!(lost(&t.scan()), []);
+    std::fs::remove_file(one.join("linked")).unwrap();
+    for dir in [&dev.join("target"), &one.join("gone"), &two, &repo] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    for _ in 0..2 {
+        let r = t.scan();
+        assert_eq!(findings(&r), []);
+        let mut got = lost(&r);
+        got.sort();
+        let want = [
+            (dev.join("target"), Some(2)),
+            (one.join("gone"), Some(2)),
+            (repo.clone(), Some(1)),
+            (repo.join("AGENTS.md"), None),
+            (two.join("whole"), Some(2)),
+        ];
+        assert_eq!(got, want);
+    }
+    // A run over other roots did not look for them.
+    t.args = vec!["--skill-root".into(), dev.to_str().unwrap().into()];
+    assert_eq!(lost(&t.scan()), []);
+}
+
+/// T12: each root is given with a trailing slash, a `.`, a `..`, or through a link, and
+/// then deleted, link included.
+/// Expected verdict: as for a plain path.
+#[test]
+fn deleted_roots_match_however_they_are_given() {
+    for given in ["real/", "./real/.", "x/../real", "x/..//real//", "link"] {
+        let mut t = Run::new("t12g");
+        t.file("real/skill/SKILL.md", "x");
+        t.unread("real/skill/run.sh");
+        t.unread("real/.claude/hooks/l0");
+        t.file("x/y", "");
+        std::os::unix::fs::symlink(t.dir.join("real"), t.dir.join("link")).unwrap();
+        t.root("--skill-root", given);
+        t.root("--repo-root", given);
+        t.record();
+        std::fs::remove_dir_all(t.dir.join("real")).unwrap();
+        std::fs::remove_file(t.dir.join("link")).unwrap();
+        for relative in [false, true] {
+            if relative {
+                // The same roots as paths relative to the working directory.
+                let given = given.to_string();
+                t.args = vec!["--skill-root".into(), given.clone()];
+                t.args.extend(["--repo-root".into(), given]);
+            }
+            let r = t.scan();
+            assert_eq!(findings(&r), [], "{given}");
+            let name = if given == "link" { "link" } else { "real" };
+            let want = [
+                (t.dir.join("real/skill"), Some(1)),
+                (t.dir.join(name), Some(1)),
+            ];
+            assert_eq!(lost(&r), want, "{given}");
+        }
+    }
+}
+
+/// T12: 4,200 skill roots past the root cap, more than the baseline names one by one.
+/// Expected verdict: a skill in one of them is later a `not_in_baseline` gap, whether the
+/// baseline names its root or not.
+#[test]
+fn skill_roots_past_the_cap_are_gaps_not_new() {
+    let mut t = Run::new("t12c");
+    for i in 0..4_264 {
+        let root = t.root("--skill-root", &format!("r{i}"));
+        std::fs::create_dir(root).unwrap();
+    }
+    for i in [64, 4_263] {
+        t.file(format!("r{i}/s/SKILL.md"), "x");
+    }
+    t.record();
+    let stored: Value = serde_json::from_slice(&std::fs::read(t.baseline()).unwrap()).unwrap();
+    assert_eq!(stored["rest"], true);
+    assert_eq!(stored["capped"].as_array().unwrap().len(), 4_096);
+    t.args.clear();
+    let roots = [64, 4_263].map(|i| t.root("--skill-root", &format!("r{i}")));
+    let r = t.scan();
+    assert_eq!(findings(&r), []);
+    let mut want = Vec::new();
+    for root in &roots {
+        want.extend([(root.clone(), None), (root.join("s"), None)]);
+    }
+    want.sort();
+    let mut got = lost(&r);
+    got.sort();
+    assert_eq!(got, want);
+}

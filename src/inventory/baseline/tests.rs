@@ -214,8 +214,8 @@ fn the_scan_limits_cannot_reach_the_size_limit() {
     // One digest per raw entry and per listing cut off; a skill root lists one directory.
     let listings = roots * (dirs * (raw + 1) + fixed);
     let folders = raw * skill_files::MAX_FULL_FOLDERS as u64 + files;
-    // Two digests of identity per config root, and one per skill and root that reached it.
-    let entries = roots * (2 * DIGEST + 30) + files * (roots * DIGEST + 100);
+    // Two digests of identity per config root, and per skill and root that reached it.
+    let entries = roots * (2 * DIGEST + 30) + files * (2 * roots * DIGEST + 100);
     let total = names + (listings + folders + MAX_CAPPED as u64) * DIGEST + entries + 200;
     assert!(dirs == 3 && fixed <= 50, "{dirs} {fixed}");
     assert!(total < MAX_BYTES, "{total}");

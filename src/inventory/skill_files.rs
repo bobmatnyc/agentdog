@@ -100,30 +100,6 @@ pub fn scan(scanner: &mut Scanner) -> SkillFiles {
     roots.iter().map(|r| skill_key(r)).zip(folders).collect()
 }
 
-/// True for a skill the baseline lacks because its directory was not read in full.
-pub(super) fn unrecorded(stored: &Stored, path: &Path) -> bool {
-    !stored.skills.contains_key(&skill_key(path))
-        && (stored.skills_unread
-            || path.ancestors().any(|p| {
-                let d = digest::of(Tag::Skill, p);
-                stored.skill_unread.binary_search(&d).is_ok()
-            }))
-}
-
-/// The identities of a skill root: its path as given, and its canonical path if it
-/// resolves (#75).
-pub(super) fn root_ids(as_given: &Path) -> Vec<Digest> {
-    let canonical = fsx::resolve(as_given).ok().map(|r| r.canonical);
-    let paths = [Some(digest::given(as_given)), canonical];
-    let mut ids: Vec<Digest> = paths
-        .iter()
-        .flatten()
-        .map(|p| digest::of(Tag::SkillRoot, p))
-        .collect();
-    ids.dedup();
-    ids
-}
-
 /// The skills of a new baseline: each `SKILL.md` hash, each file's hash, and a digest per
 /// path not read (#75).
 pub(super) fn recorded<'a>(
@@ -446,14 +422,14 @@ fn gap(path: PathBuf, count: Option<u64>) -> Gap {
 /// Compares the folders with a loaded baseline: one finding per file changed, added or
 /// removed, and a `not_in_baseline` gap for what the baseline did not read. A path not
 /// read now or then is never a finding. `known` says whether the skill is in the
-/// baseline's skill section; an unknown skill already has its own finding. `roots` are the
-/// canonical skill roots scanned: what the baseline did not read in them stays a gap when
-/// the skill is deleted (#75).
+/// baseline's skill section; an unknown skill already has its own finding. `looked_for`
+/// says whether this run would have found a recorded skill: what the baseline did not
+/// read in it stays a gap when the skill is gone (#75).
 pub(super) fn compare(
     now: &SkillFiles,
     stored: &Stored,
     known: &dyn Fn(&str) -> bool,
-    roots: &BTreeSet<PathBuf>,
+    looked_for: &dyn Fn(&Skill) -> bool,
     gaps: &mut Vec<Gap>,
 ) -> Comparison {
     let mut out = Comparison::default();
@@ -475,9 +451,8 @@ pub(super) fn compare(
     let gone = stored.skills.iter().filter(|(k, _)| !now.contains_key(*k));
     for (skill, old) in gone.filter(|(_, s)| !s.unread.is_empty()) {
         let path = key_path(skill);
-        let scanned = path.parent().is_some_and(|r| roots.contains(r));
         // Present but not readable: this run's own gap names it.
-        if scanned && !holds_below(&named, &path) {
+        if looked_for(old) && !holds_below(&named, &path) {
             gaps.push(gap(skill.into(), Some(old.unread.len() as u64)));
         }
     }
@@ -605,9 +580,8 @@ mod tests {
                 Gap::new(path.into(), Reason::DirEntryCap)
             })
             .collect();
-        let roots = BTreeSet::from([PathBuf::from("/var/tmp/host/work/tree/s")]);
         let start = std::time::Instant::now();
-        compare(&SkillFiles::new(), &stored, &|_| true, &roots, &mut gaps);
+        compare(&SkillFiles::new(), &stored, &|_| true, &|_| true, &mut gaps);
         assert_eq!(gaps.len(), 112_000 + 1_900);
         assert!(start.elapsed().as_secs() < 4, "{:?}", start.elapsed());
     }

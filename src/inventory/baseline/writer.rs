@@ -31,6 +31,8 @@ const STALE: Duration = Duration::from_secs(600);
 thread_local! {
     /// A size limit small enough to reach, for the tests of the refusal.
     pub static LIMIT_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Makes the sync after publishing fail, which no file mode can cause on its own.
+    pub static DIR_SYNC_FAILS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn limit() -> u64 {
@@ -118,10 +120,16 @@ fn publish(tmp: &Path, state_dir: &Path, loaded: Option<Stamp>) -> Result<Publis
     }
     // The new name is durable only once the directory is. The complete file stays in
     // place if this fails, and the run that wrote it names the failure.
-    File::open(state_dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| Reason::from_io(&e))?;
+    sync_dir(state_dir).map_err(|e| Reason::from_io(&e))?;
     Ok(Published::Written)
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if DIR_SYNC_FAILS_IN_TEST.get() {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    File::open(dir)?.sync_all()
 }
 
 /// The start of every temp file's name.

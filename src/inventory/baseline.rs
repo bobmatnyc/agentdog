@@ -33,7 +33,7 @@ use serde_json::Value;
 use super::digest::Digest;
 use super::fsx::{self, Reason};
 #[cfg(test)]
-pub use writer::LIMIT_IN_TEST;
+pub use writer::{DIR_SYNC_FAILS_IN_TEST, LIMIT_IN_TEST};
 pub use writer::{Published, write};
 
 /// File name inside the state directory.
@@ -77,7 +77,8 @@ pub struct Skill {
     pub files: Option<Hashes>,
     /// Paths in the folder that were not read, sorted; the folder itself is all of it.
     pub unread: Vec<Digest>,
-    /// The canonical skill roots that reached it, sorted; `None` when not recorded.
+    /// The skill roots that reached it, canonical and as given, sorted; `None` when not
+    /// recorded.
     pub roots: Option<Vec<Digest>>,
 }
 
