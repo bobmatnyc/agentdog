@@ -86,6 +86,52 @@ pub fn shares(total: Purse, owners: &[Vec<u64>]) -> Vec<Purse> {
     out
 }
 
+/// Full directory listings that all skill folders may read together, in units of
+/// `Limits::max_dir_raw` (which bounds each folder), so a wide skill root cannot exhaust
+/// memory.
+pub const MAX_FULL_FOLDERS: usize = 16;
+
+/// The raw directory entries that the skill folders may list together (#70).
+pub struct Room {
+    left: usize,
+    cap: usize,
+    /// Entries kept for each waiting folder, where the total allows it.
+    floor: usize,
+    waiting: usize,
+}
+
+impl Room {
+    /// The entries of one run.
+    pub fn new(limits: &Limits) -> Room {
+        Room {
+            left: limits.max_dir_raw.saturating_mul(MAX_FULL_FOLDERS),
+            cap: limits.max_dir_raw,
+            floor: limits.max_dir_candidates,
+            waiting: 0,
+        }
+    }
+
+    /// Starts a group of `folders`, which share what earlier groups left.
+    pub fn split(&mut self, folders: usize) {
+        self.waiting = folders;
+        self.floor = self.floor.min(self.left / folders.max(1));
+    }
+
+    /// The entries the next folder of the group may list: a full listing, unless that
+    /// would take the floor from a folder still waiting.
+    // #76: a plain equal part would cut a folder of 300 entries among 250 small ones.
+    pub fn next(&mut self) -> usize {
+        self.waiting = self.waiting.saturating_sub(1);
+        let kept = self.floor * self.waiting;
+        self.cap.min(self.left.saturating_sub(kept))
+    }
+
+    /// Takes the `entries` that a folder listed.
+    pub fn take(&mut self, entries: usize) {
+        self.left = self.left.saturating_sub(entries);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +209,35 @@ mod tests {
         let got = shares(purse(25, 99), &owners(30, 1, 1));
         let served: Vec<usize> = got.iter().map(|p| p.files).collect();
         assert_eq!(served, [vec![1; 25], vec![0; 5]].concat());
+    }
+
+    /// What each folder of `needs` entries may list, in order.
+    fn lists(room: &mut Room, needs: &[usize]) -> Vec<usize> {
+        room.split(needs.len());
+        let one = |need: &usize| {
+            let got = room.next().min(*need);
+            room.take(got);
+            got
+        };
+        needs.iter().map(one).collect()
+    }
+
+    /// #76 (T9): an early folder of 300 entries among 250 is listed whole, and folders
+    /// that use up the total leave a later one its floor.
+    #[test]
+    fn every_folder_keeps_a_floor_of_entries() {
+        let l = Limits::default();
+        let mut needs = vec![10; 250];
+        needs[0] = 300;
+        assert_eq!(lists(&mut Room::new(&l), &needs), needs);
+        let mut needs = vec![4_096; 17];
+        needs.push(200);
+        let got = lists(&mut Room::new(&l), &needs);
+        assert_eq!((got[0], got[16], got[17]), (4_096, 256, 200));
+        assert!(got.iter().sum::<usize>() <= 4_096 * MAX_FULL_FOLDERS);
+        // A second group shares only what the first left.
+        let mut room = Room::new(&l);
+        assert_eq!(lists(&mut room, &[4_096; 15]), [4_096; 15]);
+        assert_eq!(lists(&mut room, &[4_096; 2]), [3_840, 256]);
     }
 }

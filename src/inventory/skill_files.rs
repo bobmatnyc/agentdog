@@ -21,15 +21,13 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::baseline::{Hashes, Skill, Stored};
+use super::budget::Room;
 use super::digest::{self, Digest, Dirs, Tag};
 use super::fsx::{self, EntryType, Reason};
 use super::scan::{Gap, Item, ItemKind, Scanner};
 
 /// Directory levels entered below a skill folder; a deeper directory is a gap.
 const MAX_DEPTH: usize = 8;
-/// Raw entries listed over all skill folders, in units of `Limits::max_dir_raw` (which
-/// bounds each folder), so a wide skill root cannot exhaust memory.
-pub(super) const MAX_FULL_FOLDERS: usize = 16;
 
 /// #70: skill path key to the files in its folder.
 pub type SkillFiles = BTreeMap<String, Folder>;
@@ -64,7 +62,9 @@ pub fn scan(scanner: &mut Scanner) -> SkillFiles {
         .collect();
     let mut folders = vec![Folder::default(); roots.len()];
     let mut jobs = Vec::new();
-    let mut room = limits.max_dir_raw.saturating_mul(MAX_FULL_FOLDERS);
+    // #76: no folder takes the entries of a later one.
+    let mut room = Room::new(&limits);
+    room.split(roots.len());
     for (skill, root) in roots.iter().enumerate() {
         let (found, bytes) = walk(scanner, root, &mut folders[skill], &mut room);
         // Compare files/max_files with bytes/max_bytes without dividing.
@@ -134,15 +134,15 @@ fn miss(scanner: &mut Scanner, root: &Path, rel: &Path, reason: Reason, folder: 
 
 /// Lists one skill folder breadth-first and returns its files and links as
 /// `(linked, depth, relative path)`, with the total size of the plain files. `room` is
-/// the raw-entry allowance left for all folders. Links are returned, never entered.
+/// what the folders may still list. Links are returned, never entered.
 fn walk(
     scanner: &mut Scanner,
     root: &Path,
     folder: &mut Folder,
-    room: &mut usize,
+    room: &mut Room,
 ) -> (Vec<(bool, usize, PathBuf)>, u64) {
     let limits = scanner.limits();
-    let mut own_room = limits.max_dir_raw;
+    let mut own_room = room.next();
     let mut found = Vec::new();
     let mut bytes = 0u64;
     let mut queue = VecDeque::from([(PathBuf::new(), 0usize)]);
@@ -152,12 +152,11 @@ fn walk(
             continue;
         }
         let dir = root.join(&rel);
-        let allowance = own_room.min(*room);
         let listed = scanner
             .policy()
             .check(&dir)
             .and_then(|()| fsx::open_canonical(&dir, true))
-            .and_then(|f| fsx::list_dir(&f, allowance));
+            .and_then(|f| fsx::list_dir(&f, own_room));
         let (entries, truncated) = match listed {
             Ok(l) => l,
             Err(r) => {
@@ -166,7 +165,7 @@ fn walk(
             }
         };
         own_room -= entries.len();
-        *room -= entries.len();
+        room.take(entries.len());
         if truncated {
             miss(scanner, root, &rel, Reason::DirEntryCap, folder);
         }
@@ -688,7 +687,12 @@ mod tests {
         let mut scanner = Scanner::new(late, policy);
         let mut folder = Folder::default();
         let root = std::fs::canonicalize(&big).unwrap();
-        assert!(walk(&mut scanner, &root, &mut folder, &mut 99).0.is_empty());
+        assert!({
+            let mut room = Room::new(&late);
+            walk(&mut scanner, &root, &mut folder, &mut room)
+                .0
+                .is_empty()
+        });
         assert_eq!(scanner.gaps[0].reason, Reason::TimeBudget);
         assert!(covered(&folder.unread, "f00"));
         let late_read = read(&mut scanner, &root.join("f00"), false);

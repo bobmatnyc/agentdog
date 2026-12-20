@@ -20,7 +20,7 @@
 mod adapters;
 mod baseline;
 // #76: files, bytes and directory entries per owner.
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod budget;
 mod catalog;
 mod config;
@@ -29,6 +29,8 @@ mod digest;
 mod fsx;
 mod manifest;
 pub mod mcp;
+#[cfg(test)]
+mod owner_tests;
 // #8: project settings of a newly discovered repository (research gap 8).
 pub mod project;
 mod roots;

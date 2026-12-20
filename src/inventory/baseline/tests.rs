@@ -4,7 +4,7 @@
 use super::*;
 use crate::inventory::digest::{Tag, of};
 use crate::inventory::scan::Limits;
-use crate::inventory::{MAX_CAPPED, config, skill_files};
+use crate::inventory::{MAX_CAPPED, budget, config};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
@@ -215,7 +215,7 @@ fn the_scan_limits_cannot_reach_the_size_limit() {
     let listings = roots * (dirs * (raw + 1) + fixed);
     // It adds a path per linked candidate: the `SKILL.md` that could not be read.
     assert!(raw + 1 + l.max_dir_candidates as u64 <= dirs * (raw + 1));
-    let folders = raw * skill_files::MAX_FULL_FOLDERS as u64 + files;
+    let folders = raw * budget::MAX_FULL_FOLDERS as u64 + files;
     // Two digests of identity per config root, and per skill and root that reached it.
     // #76: a root reaches at most one skill per candidate, so all skills together hold
     // at most two digests per candidate of every root, however many files are read.
