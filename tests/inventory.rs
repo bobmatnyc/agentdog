@@ -2240,3 +2240,118 @@ fn skills_too_large_for_the_baseline_cost_no_other_skill() {
     assert_eq!(gaps.len(), lost.len());
     assert!(gaps.iter().all(|g| g.1 == "not_in_baseline"));
 }
+
+/// #73: a repository whose three listed directories are each cut off at 4,096 entries,
+/// all with long names, beside a clean one.
+/// Expected verdict: the baseline is written; a change in the clean repository is
+/// `config.changed`; the first repository's directories stay gaps and nothing in them
+/// is `config.added` once they are small enough to read.
+#[test]
+fn config_truncated_directories_cost_no_other_repository() {
+    let l = Layout::new("cfg-fit");
+    let (bad, clean) = (l.t.dir("bad"), l.t.dir("clean"));
+    let dirs = [".claude/hooks", ".cursor/rules", ".github/instructions"].map(|d| bad.join(d));
+    for dir in &dirs {
+        for i in 0..4_100 {
+            repo_file(dir, &long_name(i), "");
+        }
+    }
+    let file = repo_file(&clean, "CLAUDE.md", "one");
+    let flags = ["--state-dir", "--repo-root", "--repo-root"];
+    let scan = || inventory(&l.t.0, &[&l.state, &bad, &clean], &flags).1;
+    let first = scan();
+    assert_eq!(first["config"]["baseline"]["written"], true);
+    baseline_size(&l.state);
+    std::fs::write(&file, "two").unwrap();
+    let changed = vec![finding("config.changed", &file, None)];
+    let r = scan();
+    assert_eq!(config_findings(&r), changed);
+    for dir in &dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+        repo_file(dir, "new", "");
+    }
+    let r = scan();
+    let added = config_findings(&r);
+    assert!(added.iter().all(|f| f.0 != "config.added"), "{added:?}");
+    assert!(added.contains(&changed[0]));
+    let gaps = pairs(&[
+        ("hooks", "not_in_baseline"),
+        ("rules", "not_in_baseline"),
+        ("instructions", "not_in_baseline"),
+    ]);
+    assert_eq!(gap_reasons(&r), gaps);
+}
+
+/// #73: 60 repositories, each with 180 unread files under long names (links, which are
+/// never read), together four times the baseline's size cap, and a clean one after them.
+/// Expected verdict: as for one repository; a link that becomes a file is not
+/// `config.added`.
+#[test]
+fn config_many_repositories_share_the_baseline() {
+    let l = Layout::new("cfg-share");
+    let repos: Vec<PathBuf> = (0..60).map(|i| l.t.dir(&format!("bad{i:02}"))).collect();
+    let target = repo_file(&l.t.0, "target", "x");
+    for repo in &repos {
+        for dir in [".claude/hooks", ".cursor/rules", ".github/instructions"] {
+            let dir = repo.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..60 {
+                symlink(&target, dir.join(long_name(i)));
+            }
+        }
+    }
+    let clean = l.t.dir("clean");
+    let file = repo_file(&clean, "CLAUDE.md", "one");
+    let mut args: Vec<&Path> = vec![&l.state];
+    args.extend(repos.iter().map(PathBuf::as_path));
+    args.push(&clean);
+    let mut flags = vec!["--state-dir"];
+    flags.resize(args.len(), "--repo-root");
+    let scan = || inventory(&l.t.0, &args, &flags).1;
+    assert_eq!(scan()["config"]["baseline"]["written"], true);
+    baseline_size(&l.state);
+    std::fs::write(&file, "two").unwrap();
+    for repo in &repos {
+        let link = repo.join(".claude/hooks").join(long_name(7));
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(link, "x").unwrap();
+    }
+    let r = scan();
+    assert_eq!(
+        config_findings(&r),
+        vec![finding("config.changed", &file, None)]
+    );
+    // The link itself, its directory or its repository, whichever the baseline recorded.
+    let gaps = r["gaps"].as_array().unwrap();
+    for repo in &repos {
+        let gone = gaps.iter().any(|g| {
+            g["reason"] == "not_in_baseline"
+                && Path::new(g["path"].as_str().unwrap()).starts_with(repo)
+        });
+        assert!(gone, "{}", repo.display());
+    }
+}
+
+/// #73: a repository given by a link cannot be opened when the baseline is recorded, and
+/// is later given by its own path.
+/// Expected verdict: a `not_in_baseline` gap for its own path, no `config.added`.
+#[test]
+fn config_unread_root_is_known_by_its_canonical_path() {
+    if skip_as_root("config_unread_root_is_known_by_its_canonical_path") {
+        return;
+    }
+    let l = Layout::new("cfg-alias");
+    let good = l.t.dir("good");
+    repo_file(&good, "CLAUDE.md", "x");
+    let link = l.t.0.join("ln");
+    symlink(&good, &link);
+    chmod(&good, 0o000);
+    let first = repo_scan(&l, &link);
+    chmod(&good, 0o755);
+    assert_eq!(gap_reasons(&first), pairs(&[("ln", "permission_denied")]));
+    for path in [&good, &link] {
+        let r = repo_scan(&l, path);
+        assert!(config_findings(&r).is_empty(), "{:?}", r["findings"]);
+        assert_eq!(gap_reasons(&r), pairs(&[("good", "not_in_baseline")]));
+    }
+}

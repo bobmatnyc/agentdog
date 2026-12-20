@@ -280,15 +280,11 @@ pub fn run(
             match baseline::load(dir) {
                 baseline::Loaded::FirstRun => {
                     let skills = skill_hashes(&scanner.items);
-                    let keep = baseline::Stored {
-                        config: Some(config.section()),
-                        ..Default::default()
-                    };
                     let new = baseline::New {
-                        config: None,
+                        config: Some(config.owners()),
                         skills: Some(skill_files::owners(Some(&skills), &skill_files)),
                     };
-                    let written = record(&mut scanner.gaps, dir, &keep, &new, &at);
+                    let written = record(&mut scanner.gaps, dir, &Default::default(), &new, &at);
                     (
                         BaselineState::FirstRun(written),
                         BaselineState::FirstRun(written),
@@ -299,15 +295,13 @@ pub fn run(
                     // #17, #70: a baseline from before a section existed gains it once, as
                     // a first run of that section; the sections it has are kept.
                     let written = if stored.config.is_none() || stored.skill_files.is_none() {
-                        let mut keep = stored.clone();
-                        keep.config.get_or_insert_with(|| config.section());
                         let files = stored.skill_files.is_none();
                         let new = baseline::New {
-                            config: None,
+                            config: stored.config.is_none().then(|| config.owners()),
                             skills: files.then(|| skill_files::owners(None, &skill_files)),
                         };
                         let at = stored.created_at.as_deref().unwrap_or(&at);
-                        record(&mut scanner.gaps, dir, &keep, &new, at)
+                        record(&mut scanner.gaps, dir, &stored, &new, at)
                     } else {
                         Ok(())
                     };

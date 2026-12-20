@@ -9,7 +9,8 @@
 //! smallest first, after setting room aside for a mark per owner. An owner with no form
 //! that fits is recorded by its mark, and by the section's `rest` entry when even the
 //! marks are too large. A path under a mark is "not read", never absent.
-//! Test: `small_owners_keep_their_full_form`, `marks_that_do_not_fit_become_the_rest`.
+//! Test: `small_owners_keep_their_full_form`, `marks_that_do_not_fit_become_the_rest`, and
+//! `config_many_repositories_share_the_baseline` in `tests/inventory.rs`.
 // See #73
 
 use std::collections::BTreeSet;
