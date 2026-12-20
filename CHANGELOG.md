@@ -14,6 +14,7 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 - `inventory` tracks agent and MCP config files (harness settings with their approval-policy keys, hook definitions, MCP config, rules files) in enrolled repositories (`--repo-root`) and the home directory by path and hash in the baseline, reports each file added, changed or removed since it, and reports zero-width, tag and bidirectional-control characters in rules files by file and line on every run. No finding, report or baseline holds a config value. ([#17](https://github.com/bobmatnyc/agentdog/issues/17))
 - `inventory` records each discovered agent harness that agentdog has no log adapter for as a named coverage gap (for example `Cursor: installed, no adapter`), which makes coverage `degraded`, and lists the adapter priority Cursor, Copilot, Gemini CLI. ([#18](https://github.com/bobmatnyc/agentdog/issues/18))
 - A Claude Code plugin refusal in the `explain` receipt names each plugin's name, source and path from the init event, with home paths withheld. ([#15](https://github.com/bobmatnyc/agentdog/issues/15))
+- A stored `finding` can hold the fields `commit`, `stage`, `line` and `would_block`, for the Git secret check that is not built yet. A value in the wrong form is dropped and named in `redaction.dropped_fields`. `commit`, `stage` and `line` are part of the key only in a finding with a `commit` or a `stage`; the keys of all other findings, and the event version, do not change. ([#9](https://github.com/bobmatnyc/agentdog/issues/9))
 
 ### Fixed
 

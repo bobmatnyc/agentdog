@@ -211,7 +211,34 @@ const FINDING_FIELDS: &[&str] = &[
     "tool",
     "repo",
     "previous_version",
+    // #9: where in Git a secret was found, and whether a blocking hook would stop it.
+    "commit",
+    "stage",
+    "would_block",
 ];
+
+/// #9: false when `v` is not a value the typed field `name` may hold; the other fields
+/// have no type.
+///
+/// Why: a fixed form leaves no room for text from a scanned file.
+/// Test: `invalid_git_fields_are_dropped_and_named`.
+fn well_typed(name: &str, v: &Value) -> bool {
+    match name {
+        "line" => v.as_u64().is_some_and(|n| n > 0),
+        // A full SHA-1 or SHA-256 id as Git prints it: one commit, one spelling, one key.
+        "commit" => v.as_str().is_some_and(|s| {
+            matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }),
+        "stage" => matches!(v.as_str(), Some("staged" | "committed")),
+        "would_block" => v.is_boolean(),
+        _ => true,
+    }
+}
+
+/// #9: `s` with its length in front, so joined parts cannot run into each other.
+fn framed(s: &str) -> String {
+    format!("{}:{s}", s.len())
+}
 
 /// A finding value with string leaves redacted; nested objects are dropped.
 fn sanitize(v: &Value) -> Option<Value> {
@@ -281,17 +308,33 @@ impl Event {
     /// kept, string leaves pass through `redact`, and nested objects are dropped. The key
     /// is FNV-1a of the rule, host, path, name, matcher and program fields, so a finding repeated on every
     /// tick is one incident.
+    ///
+    /// #9: an invalid `commit`, `stage`, `line` or `would_block` is dropped, not refused:
+    /// the finding still counts, and `redaction.dropped_fields` names the field. With a
+    /// `commit` or a `stage`, valid or not, the key also covers commit, stage and line.
+    /// `line` alone does not change the key, because `config.hidden_character` has one.
+    /// Test: `existing_finding_keys_are_pinned`, `git_finding_keys_do_not_collide`,
+    /// `no_matched_byte_reaches_the_stored_line`.
     pub fn finding(observed_at: String, host: &str, finding: &Value) -> Event {
         let mut m = Map::new();
+        let mut dropped: Vec<&'static str> = Vec::new();
         if let Some(obj) = finding.as_object() {
             for k in FINDING_FIELDS {
-                if let Some(v) = obj.get(*k).and_then(sanitize) {
+                let v = obj.get(*k);
+                // #9: an invalid value is never stored; null is the same as absent.
+                if let Some(bad) = v.filter(|v| !well_typed(k, v)) {
+                    if !bad.is_null() {
+                        dropped.push(k);
+                    }
+                    continue;
+                }
+                if let Some(v) = v.and_then(sanitize) {
                     m.insert((*k).to_string(), v);
                 }
             }
         }
         let field = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let parts = [
+        let mut parts = vec![
             field("rule"),
             host.to_string(),
             field("repo"),
@@ -305,10 +348,30 @@ impl Event {
             field("matcher"),
             field("program"),
         ];
+        // #9: only a Git finding gets the framed form. No rule id starts with a digit, so it
+        // cannot equal an unframed key text. Absent is `-` and dropped is `!`.
+        let git = |k: &'static str| match m.get(k) {
+            Some(Value::String(s)) => framed(s),
+            Some(v) => framed(&v.to_string()),
+            None if dropped.contains(&k) => "!".to_string(),
+            None => "-".to_string(),
+        };
+        let tail = ["commit", "stage", "line"].map(git);
+        if tail[..2].iter().any(|t| t != "-") {
+            parts = parts.iter().map(|p| framed(p)).collect();
+            parts.extend(tail);
+        }
         let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
         let mut e = Event::new(Kind::Finding, observed_at);
         e.key = Some(crate::fnv::key_hex(&refs));
         e.finding = Some(Value::Object(m));
+        if !dropped.is_empty() {
+            e.redaction = Some(Redaction {
+                applied: true,
+                rules: Vec::new(),
+                dropped_fields: dropped,
+            });
+        }
         e
     }
 
@@ -477,5 +540,197 @@ mod tests {
         let mut g = f.clone();
         g["path"] = json!("/other");
         assert_ne!(a.key, Event::finding("t".into(), "h", &g).key);
+    }
+
+    /// #9: findings of the kinds made before #9, with the keys commit 0241526 gives them
+    /// on host `h`.
+    #[test]
+    fn existing_finding_keys_are_pinned() {
+        let cases = [
+            (
+                json!({"rule": "config.changed", "severity": "medium", "kind": "changed",
+                    "name": "settings", "class": "settings", "path": "/r/.claude/settings.json"}),
+                "c05b1b197fc0f1ec",
+            ),
+            (
+                json!({"rule": "config.hidden_character", "name": "rules", "class": "rules",
+                    "path": "/r/CLAUDE.md", "line": 3, "lines": [3, 9], "line_count": 2}),
+                "ca3c9c6b18fdfd9f",
+            ),
+            (
+                json!({"rule": "mcp.tool_added", "server": "files", "tool": "read",
+                    "path": "/r/a|b.json"}),
+                "ad11d3797ab4941c",
+            ),
+            (
+                json!({"rule": "project.hook_command", "repo": "/r", "event": "PreToolUse",
+                    "path": "/r/.claude/settings.json", "matcher": "Bash", "program": "sh"}),
+                "1297cf2d4335e74b",
+            ),
+            (
+                json!({"rule": "project.base_url_override", "repo": "/r",
+                    "path": "/r/.claude/settings.json", "setting": "ANTHROPIC_BASE_URL"}),
+                "f91429f8e9c98731",
+            ),
+            (json!({}), "18581f7b637cd54f"),
+        ];
+        for (f, want) in cases {
+            let e = Event::finding("t".into(), "h", &f);
+            assert_eq!(e.key.as_deref(), Some(want), "{f}");
+            assert!(e.redaction.is_none(), "{f}");
+        }
+    }
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// `f` with the fields of `more` added or replaced.
+    fn with(f: &Value, more: Value) -> Value {
+        let mut f = f.clone();
+        for (k, v) in more.as_object().unwrap() {
+            f[k] = v.clone();
+        }
+        f
+    }
+
+    #[test]
+    fn invalid_git_fields_are_dropped_and_named() {
+        let base = json!({"rule": "r", "commit": COMMIT, "stage": "committed", "line": 7,
+            "would_block": false});
+        let e = Event::finding("t".into(), "h", &base);
+        assert_eq!(e.to_value()["finding"], base);
+        assert_eq!(e.to_value()["v"], 1);
+        assert!(e.redaction.is_none());
+        let bad = [
+            ("commit", json!("")),
+            ("commit", json!(COMMIT[..39])),
+            ("commit", json!(COMMIT.to_uppercase())),
+            ("commit", json!(COMMIT.replace('0', "g"))),
+            ("commit", json!([COMMIT])),
+            ("stage", json!("")),
+            ("stage", json!("Staged")),
+            ("stage", json!(true)),
+            ("line", json!("7")),
+            ("line", json!(0)),
+            ("line", json!(-1)),
+            ("line", json!(1.5)),
+            ("line", json!([7])),
+            ("would_block", json!("true")),
+            ("would_block", json!(1)),
+            ("would_block", json!({"x": 1})),
+        ];
+        for (name, value) in bad {
+            let f = with(&base, json!({name: value}));
+            let v = Event::finding("t".into(), "h", &f).to_value();
+            assert!(v["finding"].get(name).is_none(), "{f}");
+            assert_eq!(v["redaction"]["dropped_fields"], json!([name]), "{f}");
+            assert_eq!(v["finding"].as_object().unwrap().len(), 4, "{f}");
+        }
+        // Null is the same as absent.
+        let f = with(&base, json!({"commit": null}));
+        let null = Event::finding("t".into(), "h", &f);
+        let mut f = base.clone();
+        f.as_object_mut().unwrap().remove("commit");
+        assert_eq!(null, Event::finding("t".into(), "h", &f));
+    }
+
+    #[test]
+    fn git_finding_keys_do_not_collide() {
+        let key = |f: &Value| Event::finding("t".into(), "h", f).key.unwrap();
+        let f = json!({"rule": "r", "path": "p"});
+        let staged = with(&f, json!({"stage": "staged"}));
+        // Each differs from every other in one way: a value, an absent or an empty
+        // field, or text moved from one field to the next.
+        let all = [
+            f.clone(),
+            staged.clone(),
+            with(&f, json!({"stage": "committed"})),
+            with(&f, json!({"stage": ""})),
+            with(&f, json!({"commit": COMMIT})),
+            with(&f, json!({"commit": COMMIT.replace('0', "1")})),
+            with(&f, json!({"commit": ""})),
+            with(&f, json!({"commit": COMMIT, "stage": "committed"})),
+            with(&f, json!({"commit": "", "stage": "committed"})),
+            with(&staged, json!({"line": 1})),
+            with(&staged, json!({"line": 11})),
+            with(&staged, json!({"line": ""})),
+            with(&staged, json!({"path": "p|n"})),
+            with(&staged, json!({"name": "n"})),
+            with(&staged, json!({"path": "", "name": "p"})),
+            with(&f, json!({"path": "p|||||||||-|6:staged|-"})),
+            with(
+                &staged,
+                json!({"path": "p|0:|0:|0:|0:|0:|0:|0:|-|6:staged|1:1"}),
+            ),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[..i] {
+                assert_ne!(key(a), key(b), "{a} and {b}");
+            }
+        }
+        // `line` without Git fields, and `would_block`, are not part of the key.
+        assert_eq!(key(&f), key(&with(&f, json!({"line": 5}))));
+        assert_eq!(
+            key(&staged),
+            key(&with(&staged, json!({"would_block": true})))
+        );
+    }
+
+    /// Standard base64 without padding.
+    fn base64(s: &[u8]) -> String {
+        let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in s.chunks(3) {
+            let at = |i: usize| u32::from(c.get(i).copied().unwrap_or(0));
+            let n = (at(0) << 16) | (at(1) << 8) | at(2);
+            for i in 0..=c.len() {
+                out.push(char::from(abc[((n >> (18 - 6 * i)) & 63) as usize]));
+            }
+        }
+        out
+    }
+
+    /// The secret, its two halves and its base64 form.
+    fn forms(secret: &str) -> [String; 4] {
+        let (a, b) = secret.split_at(secret.len() / 2);
+        [secret.into(), a.into(), b.into(), base64(secret.as_bytes())]
+    }
+
+    /// True when `line` holds any form of `secret`, plain or as JSON text.
+    fn leaks(line: &str, secret: &str) -> bool {
+        forms(secret).iter().any(|f| {
+            let quoted = json!(f).to_string();
+            line.contains(f) || line.contains(&quoted[1..quoted.len() - 1])
+        })
+    }
+
+    #[test]
+    fn no_matched_byte_reaches_the_stored_line() {
+        assert_eq!(base64(b"foobar!"), "Zm9vYmFyIQ");
+        for (rule, secret) in crate::redact::tests::samples() {
+            let blob = format!("one\ntwo {secret}\n");
+            let spans = crate::redact::find_all(blob.as_bytes());
+            assert_eq!(spans.len(), 1, "{rule}");
+            let line = 1 + blob[..spans[0].start].matches('\n').count();
+            // What a Git scan stores; the file name holds the secret too.
+            let f = json!({"rule": format!("git.{}", spans[0].rule), "severity": "high",
+                "repo": "/r", "path": format!("src/{secret}"), "line": line,
+                "stage": "committed", "commit": COMMIT, "would_block": true});
+            let stored = Event::finding("t".into(), "h", &f).to_line();
+            assert!(stored.contains("\"line\":2") && stored.contains(COMMIT));
+            assert!(!leaks(&stored, &secret), "{rule}: {stored}");
+            // The secret in every field the store keeps, and in two it does not know.
+            let mut all = Map::new();
+            for k in FINDING_FIELDS.iter().chain(&["match", "text"]) {
+                all.insert((*k).to_string(), json!(secret));
+            }
+            let stored = Event::finding("t".into(), "h", &Value::Object(all)).to_line();
+            assert!(!leaks(&stored, &secret), "{rule}: {stored}");
+            // The check itself can fail: a half or the base64 form in a name is seen.
+            for form in &forms(&secret)[2..] {
+                let f = with(&f, json!({"path": "p", "name": form}));
+                let stored = Event::finding("t".into(), "h", &f).to_line();
+                assert!(leaks(&stored, &secret), "{rule}: {stored}");
+            }
+        }
     }
 }
