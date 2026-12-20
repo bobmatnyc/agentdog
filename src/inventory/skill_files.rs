@@ -14,6 +14,7 @@
 // See #70
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -397,6 +398,8 @@ pub(super) fn compare(
         out.verdicts.insert(skill.clone(), verdict);
     }
     if let BaselineState::Present(b) = baseline {
+        // #75: one ordered set, not a pass over every gap per deleted skill.
+        let named: BTreeSet<PathBuf> = gaps.iter().map(|g| g.path.clone()).collect();
         for (skill, old) in b.iter().filter(|(k, _)| !now.contains_key(*k)) {
             // The entries that stand for skills too large to record name a directory.
             let dir = skill.strip_suffix('/').filter(|d| !d.is_empty());
@@ -410,7 +413,7 @@ pub(super) fn compare(
                 None => !roots.is_empty(),
             };
             // Present but not readable: this run's own gap names it.
-            if scanned && (dir.is_some() || !gaps.iter().any(|g| g.path.starts_with(&path))) {
+            if scanned && (dir.is_some() || !holds_below(&named, &path)) {
                 gaps.extend(old.unread.iter().map(|file| Gap {
                     path: join(&path.to_string_lossy(), file),
                     reason: Reason::NotInBaseline,
@@ -419,6 +422,14 @@ pub(super) fn compare(
         }
     }
     out
+}
+
+/// True when `paths` holds `dir` or a path below it. Paths order by component, so the
+/// first one from `dir` on is below it if any is.
+fn holds_below(paths: &BTreeSet<PathBuf>, dir: &Path) -> bool {
+    let from = (Bound::Included(dir), Bound::Unbounded);
+    let next = paths.range::<Path, _>(from).next();
+    next.is_some_and(|p| p.starts_with(dir))
 }
 
 fn join(skill: &str, file: &str) -> PathBuf {
@@ -492,6 +503,44 @@ mod tests {
         assert!(folders.contains_key("/nonexistent-agentdog/plain"));
         let hashes = super::super::skill_hashes(&scanner.items);
         assert!(hashes.keys().eq(folders.keys()), "{:?}", hashes.keys());
+    }
+
+    /// #75: names that sort between a directory and its children do not hide them.
+    #[test]
+    fn holds_below_matches_whole_components() {
+        let set = |p: &[&str]| p.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        let paths = set(&["/a/b!", "/a/b-c/x", "/a/b/c", "/z"]);
+        for (dir, want) in [("/a/b", true), ("/a/b/c", true), ("/a/b-", false)] {
+            assert_eq!(holds_below(&paths, Path::new(dir)), want, "{dir}");
+        }
+        assert!(!holds_below(&set(&[]), Path::new("/a")));
+    }
+
+    /// #75 (T10): 1,900 recorded skills with an unread file are deleted beside 112,000
+    /// gaps. A pass over every gap per skill takes over 10 s; a lookup well under one.
+    #[test]
+    fn deleted_skills_beside_many_gaps_stay_linear() {
+        let old = Folder {
+            unread: BTreeSet::from(["l".to_string()]),
+            ..Folder::default()
+        };
+        let stored = (0..1_900).map(|i| (format!("/var/tmp/host/work/tree/s/{i:04}"), old.clone()));
+        let baseline = BaselineState::Present(stored.collect());
+        let mut gaps: Vec<Gap> = (0..112_000)
+            .map(|i| Gap {
+                path: format!(
+                    "/var/tmp/host/work/tree/r{:02}/.claude/hooks/{i:06}",
+                    i / 11_200
+                )
+                .into(),
+                reason: Reason::DirEntryCap,
+            })
+            .collect();
+        let roots = BTreeSet::from([PathBuf::from("/var/tmp/host/work/tree/s")]);
+        let start = std::time::Instant::now();
+        compare(&SkillFiles::new(), &baseline, &|_| true, &roots, &mut gaps);
+        assert_eq!(gaps.len(), 112_000 + 1_900);
+        assert!(start.elapsed().as_secs() < 4, "{:?}", start.elapsed());
     }
 
     #[test]

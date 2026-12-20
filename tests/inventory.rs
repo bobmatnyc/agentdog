@@ -2456,3 +2456,78 @@ fn skills_near_the_size_cap_are_recorded_in_full() {
     assert_eq!(rules(&r), vec!["skill.unknown_provenance"]);
     assert!(gap_reasons(&r).is_empty());
 }
+
+/// #75: a baseline written by an old build (`fixtures/baselines`) over the layout built
+/// here: two plain skills, two linked ones from an allow root, and a repository.
+fn old_baseline(tag: &str, stored: &str) -> (Layout, PathBuf) {
+    let l = Layout::new(tag);
+    let root = &l.t.0;
+    let (dev, repo) = (l.t.dir("dev"), l.t.dir("repo"));
+    for d in ["skills/plain", "skills/broken", "dev/linked", "dev/clean"] {
+        repo_file(root, &format!("{d}/SKILL.md"), "x");
+        repo_file(root, &format!("{d}/a.sh"), "1");
+    }
+    for d in ["skills/broken", "dev/linked"] {
+        symlink("/nonexistent", root.join(d).join("run.sh"));
+    }
+    for name in ["linked", "clean"] {
+        symlink(dev.join(name), l.skills.join(name));
+    }
+    repo_file(&repo, "CLAUDE.md", "x");
+    repo_file(&repo, ".claude/hooks/h.sh", "1");
+    symlink("/nonexistent", repo.join(".claude/hooks/l0"));
+    std::fs::create_dir_all(&l.state).unwrap();
+    let text = stored.replace("@ROOT@", root.to_str().unwrap());
+    std::fs::write(l.state.join("inventory-baseline.json"), text).unwrap();
+    (l, repo)
+}
+
+/// Scans the `old_baseline` layout.
+fn scan_old(l: &Layout, repo: &Path) -> Value {
+    let dev = l.t.0.join("dev");
+    let flags = ["--state-dir", "--skill-root", "--allow-root", "--repo-root"];
+    inventory(&l.t.0, &[&l.state, &l.skills, &dev, repo], &flags).1
+}
+
+const V0_8_1: &str = include_str!("../fixtures/baselines/v0.8.1.json");
+const PR_72: &str = include_str!("../fixtures/baselines/schema-1-pr-72.json");
+const PR_77: &str = include_str!("../fixtures/baselines/schema-1-pr-77.json");
+
+/// #75 (T7, guards current behaviour): baselines written by v0.8.1, by the build that
+/// added skill folders and by the one that recorded unread config paths.
+/// Expected verdict: each loads with no finding on an unchanged tree; a complete one is
+/// not rewritten; a changed file, an added one and a removed one are then named.
+#[test]
+fn old_baselines_load_without_false_findings() {
+    for (tag, stored) in [("old-081", V0_8_1), ("old-72", PR_72), ("old-77", PR_77)] {
+        let (l, repo) = old_baseline(tag, stored);
+        let file = l.state.join("inventory-baseline.json");
+        let before = std::fs::read(&file).unwrap();
+        for _ in 0..2 {
+            let r = scan_old(&l, &repo);
+            assert_eq!(r["baseline"]["status"], "loaded", "{tag}");
+            assert!(rules(&r).is_empty(), "{tag}: {}", r["findings"]);
+            let gaps = gap_reasons(&r);
+            assert!(
+                gaps.iter().all(|g| g.1 != "not_in_baseline"),
+                "{tag}: {gaps:?}"
+            );
+        }
+        let complete = tag != "old-081";
+        assert_eq!(std::fs::read(&file).unwrap() == before, complete, "{tag}");
+        repo_file(&l.skills, "plain/a.sh", "2");
+        repo_file(&l.t.0, "dev/linked/new.sh", "1");
+        repo_file(&repo, ".claude/hooks/new.sh", "1");
+        std::fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+        let r = scan_old(&l, &repo);
+        let mut got = rules(&r);
+        got.sort();
+        let want = [
+            "config.added",
+            "config.removed",
+            "skill.file_added",
+            "skill.file_changed",
+        ];
+        assert_eq!(got, want, "{tag}");
+    }
+}

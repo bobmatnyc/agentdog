@@ -19,7 +19,7 @@
 //! `class_for_maps_table_paths`, and the `config_*` fixtures in `tests/inventory.rs`.
 // See #17
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -149,6 +149,8 @@ pub struct ConfigScan {
     pub mcp: Vec<mcp::Server>,
     /// Canonical config roots scanned, each with its path as given.
     roots: Vec<(PathBuf, PathBuf)>,
+    /// #75: the canonical paths of `roots`, for `root_of`.
+    canonical: HashSet<PathBuf>,
     /// Table paths, files or directories, found missing.
     absent: BTreeSet<PathBuf>,
     /// Table directories listed in full.
@@ -231,7 +233,7 @@ fn scan_root(
     };
     // The root must be a directory. It is not listed; only table paths are opened.
     fsx::open_canonical(&canonical, true)?;
-    let seen = out.roots.iter().any(|(c, _)| *c == canonical);
+    let seen = !out.canonical.insert(canonical.clone());
     out.roots.push((canonical.clone(), root.path.clone()));
     if seen {
         return Ok(true);
@@ -458,10 +460,7 @@ enum Put<'a> {
 impl ConfigScan {
     /// The canonical config root that holds `path`, the innermost if several do.
     fn root_of(&self, path: &Path) -> Option<&PathBuf> {
-        let roots = self.roots.iter().map(|(c, _)| c);
-        roots
-            .filter(|c| path.starts_with(c))
-            .max_by_key(|c| c.as_os_str().len())
+        path.ancestors().find_map(|a| self.canonical.get(a))
     }
 
     /// Gaps for the event store, with a count per directory and reason: the names in a
@@ -658,7 +657,8 @@ pub(super) fn findings(
             if scan.files.contains_key(path) || scan.covering(&scan.unread, path).is_some() {
                 continue;
             }
-            let gone = scan.absent.iter().any(|a| path.starts_with(a))
+            // #75: a lookup per directory level, not a pass over every absent path.
+            let gone = path.ancestors().any(|a| scan.absent.contains(a))
                 || path.parent().is_some_and(|d| scan.complete.contains(d));
             if gone {
                 out.push(change("removed", scan.class_of(path), path));
