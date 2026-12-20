@@ -140,8 +140,9 @@ pub fn resolve(path: &Path) -> Result<Resolved, Reason> {
     resolve_within(path, &mut unlimited).unwrap_or(Err(Reason::TooDeep))
 }
 
-/// `resolve` that takes the bytes of every path it looks up from `work`; `None` when
-/// that runs out first. The count is the same on every machine.
+/// `resolve` that takes the bytes of every path it looks up and of every link target it
+/// reads from `work`; `None` when that runs out first. The count is the same on every
+/// machine.
 // #76: one link can cost thousands of lookups, by long targets and by chains.
 pub fn resolve_within(path: &Path, work: &mut u64) -> Option<Result<Resolved, Reason>> {
     resolve_counted(path, work).transpose()
@@ -163,14 +164,9 @@ fn resolve_counted(path: &Path, work: &mut u64) -> Result<Option<Resolved>, Reas
             continue;
         }
         let candidate = current.join(&comp);
-        let cost = candidate.as_os_str().len() as u64;
-        if *work < cost {
-            *work = 0;
+        if !spend(work, &candidate) {
             return Ok(None);
         }
-        *work -= cost;
-        #[cfg(test)]
-        LOOKED_UP_IN_TEST.set(LOOKED_UP_IN_TEST.get() + cost);
         let meta = std::fs::symlink_metadata(&candidate).map_err(|e| Reason::from_io(&e))?;
         if meta.file_type().is_symlink() {
             if !seen.insert(candidate.clone()) {
@@ -181,6 +177,11 @@ fn resolve_counted(path: &Path, work: &mut u64) -> Result<Option<Resolved>, Reas
                 return Err(Reason::TooDeep);
             }
             let target = std::fs::read_link(&candidate).map_err(|e| Reason::from_io(&e))?;
+            // #80: pays for each step in the target, so for `..`, `.` and `/` too, which
+            // look nothing up.
+            if !spend(work, &target) {
+                return Ok(None);
+            }
             if target.is_absolute() {
                 current = PathBuf::from("/");
             }
@@ -197,9 +198,19 @@ fn resolve_counted(path: &Path, work: &mut u64) -> Result<Option<Resolved>, Reas
     }))
 }
 
+/// Takes the bytes of `path` from `work`; false, with nothing left, when they are not there.
+fn spend(work: &mut u64, path: &Path) -> bool {
+    let cost = path.as_os_str().len() as u64;
+    let left = work.checked_sub(cost);
+    *work = left.unwrap_or(0);
+    #[cfg(test)]
+    LOOKED_UP_IN_TEST.set(LOOKED_UP_IN_TEST.get() + left.map_or(0, |_| cost));
+    left.is_some()
+}
+
 #[cfg(test)]
 thread_local! {
-    /// Bytes of path that this thread looked up while resolving (#76).
+    /// Bytes that this thread took from a limit on work while resolving (#76).
     pub static LOOKED_UP_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -565,6 +576,30 @@ mod tests {
         let rel = d.join("rel");
         symlink("real/../real", &rel).unwrap();
         assert_eq!(resolve(&rel).unwrap().canonical, d.join("real"));
+    }
+
+    /// #80 (c): links whose targets are made of steps that look nothing up.
+    /// Expected verdict: each takes the length of its target beside the lookups, and is
+    /// not followed when the work left is one byte short of what it takes.
+    #[test]
+    fn every_step_of_a_link_takes_work() {
+        let t = Tmp::new("steps");
+        for (name, step) in [("up", "../"), ("here", "./"), ("slash", "/")] {
+            let target = format!("{}tmp", step.repeat(900 / step.len()));
+            let link = t.0.join(name);
+            symlink(&target, &link).unwrap();
+            let all = 1 << 20;
+            let mut work = all;
+            let found = resolve_within(&link, &mut work);
+            assert_eq!(found, Some(resolve(&link)));
+            let took = all - work;
+            let mut work = all;
+            let _ = resolve_within(&t.0, &mut work);
+            let lookups = all - work + link.as_os_str().len() as u64;
+            assert!(took >= lookups + target.len() as u64, "{name}: {took}");
+            let mut short = took - 1;
+            assert_eq!((resolve_within(&link, &mut short), short), (None, 0));
+        }
     }
 
     #[test]
