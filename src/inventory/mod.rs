@@ -19,6 +19,9 @@
 
 mod adapters;
 mod baseline;
+// #76: files, bytes and directory entries per owner.
+#[cfg_attr(not(test), expect(dead_code))]
+mod budget;
 mod catalog;
 mod config;
 // #75: fixed-size names for paths the baseline could not read.

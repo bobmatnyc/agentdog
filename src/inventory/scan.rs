@@ -51,7 +51,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_files: 2_000,
+            // #76: 250 skills of 8 files beside one of 41 need 2,041. The baseline size test
+            // bounds it from above.
+            max_files: 2_560,
             max_bytes: 256 * 1024 * 1024,
             max_file_bytes: 64 * 1024 * 1024,
             max_manifest_bytes: 1024 * 1024,

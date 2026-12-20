@@ -58,7 +58,7 @@ Every candidate the scan cannot inventory is listed under `gaps` with a reason. 
 
 ## Limits
 
-Fixed per run: 2,000 files hashed, 256 MiB hashed, 64 MiB per file, 1 MiB per `package.json`, 10 s wall time, 256 candidates per directory, 4,096 raw entries per directory listing, 64 scan and allow roots. Deny roots do not count against the root cap.
+Fixed per run: 2,560 files hashed, 256 MiB hashed, 64 MiB per file, 1 MiB per `package.json`, 10 s wall time, 256 candidates per directory, 4,096 raw entries per directory listing, 64 scan and allow roots. Deny roots do not count against the root cap.
 
 - **Candidate cap.** Links are processed before directories, so the 256-candidate cap never hides a link. Every candidate past the cap is listed with `dir_entry_cap`.
 - **Raw-entry cap.** Listing stops after 4,096 entries in the order the OS returns them, before candidates are selected. The directory itself gets one `dir_entry_cap` gap; the entries not read are not named, because they were never seen.
@@ -163,7 +163,7 @@ The baseline records, for each config root in `config_roots`, the paths it could
 
 A config path that is not UTF-8 is written like a skill path in findings, `config.files` and the baseline: `\` as `\\`, a byte that is not UTF-8 as `\xNN`, and a second leading `/`.
 
-Bounds. The config scan runs after the skill, npm and bin roots and shares their budgets: 2,000 files and 256 MiB hashed per run, 10 s wall time, 64 MiB hashed per file. Per config root it opens at most 26 fixed file paths plus, in each of the 3 listed directories, at most 256 files out of at most 4,096 raw entries read. A rules file is checked for hidden characters only up to 1 MiB; a larger one is hashed and reported as an `over_size_cap` gap. Every path the budgets skip is a gap with its reason.
+Bounds. The config scan runs after the skill, npm and bin roots and shares their budgets: 2,560 files and 256 MiB hashed per run, 10 s wall time, 64 MiB hashed per file. Per config root it opens at most 26 fixed file paths plus, in each of the 3 listed directories, at most 256 files out of at most 4,096 raw entries read. A rules file is checked for hidden characters only up to 1 MiB; a larger one is hashed and reported as an `over_size_cap` gap. Every path the budgets skip is a gap with its reason.
 
 ## MCP servers
 
