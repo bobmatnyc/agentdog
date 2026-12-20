@@ -228,6 +228,7 @@ impl Scanner {
 
     /// What reading the plain file `path` takes from a purse: its size, 0 when it is over
     /// the per-file cap, and `None` when it will be refused before it is counted.
+    // #80: also when its permissions refuse it, or an unreadable file costs another owner.
     pub(super) fn price(&self, path: &Path) -> Option<u64> {
         let m = std::fs::symlink_metadata(path).ok()?;
         let size = if m.len() > self.limits.max_file_bytes {
@@ -235,7 +236,7 @@ impl Scanner {
         } else {
             m.len()
         };
-        (m.is_file() && m.nlink() == 1).then_some(size)
+        (m.is_file() && m.nlink() == 1 && !fsx::unreadable(path)).then_some(size)
     }
 
     /// The limits this scan runs under.

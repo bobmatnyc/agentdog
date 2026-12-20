@@ -319,6 +319,17 @@ pub fn open_resolved(r: &Resolved, policy: &Policy, want_dir: bool) -> Result<Fi
     open_canonical(&r.canonical, want_dir)
 }
 
+/// True when the permissions of `path` do not let this process read it. It opens nothing.
+/// Any other failure is `false`: the read then finds its own reason.
+pub fn unreadable(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated string.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::R_OK, libc::AT_EACCESS) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
+}
+
 /// Opens the manifest `name` inside the canonical directory `dir`.
 ///
 /// A manifest that is a link is never opened: it is `SensitivePath` when its target is a

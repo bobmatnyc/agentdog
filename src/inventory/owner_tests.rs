@@ -898,3 +898,40 @@ fn links_past_the_fixed_work_are_still_followed() {
         .find(|i| i["aliases"].as_array().unwrap().len() == 250);
     assert_eq!(new.unwrap()["path"], target.to_str().unwrap());
 }
+
+/// #80 (a): a known skill, and then a known repository, with 100 files that cannot be
+/// read, beside a known skill of 80 files. Known owners share 114 files.
+/// Expected verdict: each unreadable file is a `permission_denied` gap that names it, the
+/// other skill is read whole, and a change in its last file is named.
+#[test]
+fn unreadable_files_take_nothing_from_another_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    for (kind, root, folder) in [
+        (Kind::Skills, "other", "other/a"),
+        (Kind::Config, "repo", "repo/.claude/hooks"),
+    ] {
+        let mut t = Case::new(&format!("unreadable-{root}"));
+        t.root(kind, root);
+        t.root(Kind::Skills, "skills");
+        t.skill("skills/b", 80);
+        if kind == Kind::Skills {
+            t.file("other/a/SKILL.md", "x");
+        } else {
+            // Read, so that the repository is an owner in the baseline.
+            t.file("repo/.claude/settings.json", "{}");
+        }
+        let shut: Vec<PathBuf> = (0..100)
+            .map(|i| t.file(format!("{folder}/u{i:03}"), "x"))
+            .collect();
+        for path in &shut {
+            let none = std::fs::Permissions::from_mode(0o0);
+            std::fs::set_permissions(path, none).unwrap();
+        }
+        t.run(files(120));
+        let script = t.file("skills/b/f0079", "two");
+        let v = t.run(files(120));
+        assert_eq!(named(&v, "skill.file_changed"), [script]);
+        assert_eq!(gaps(&v, "permission_denied"), shut);
+        assert_eq!(v["gaps"].as_array().unwrap().len(), shut.len());
+    }
+}
