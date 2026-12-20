@@ -548,6 +548,42 @@ mod tests {
         }
     }
 
+    /// #75 (T13): the inventory baseline would pass its size limit, which only a limit
+    /// lowered here can cause. One gap event names the file and the reason, however many
+    /// ticks repeat it; nothing is written; the next tick that can write records it.
+    #[test]
+    fn baseline_over_its_limit_is_one_gap_event() {
+        let t = fixture("overlimit");
+        let home = t.join("home");
+        let env = move |k: &str| (k == "HOME").then(|| home.clone().into_os_string());
+        let dir = t.join("state");
+        let mut s = Sampler::open(opts(&t), dir.clone(), &env).unwrap();
+        let file = dir.join(inventory::BASELINE_FILE_NAME);
+        inventory::BASELINE_LIMIT_IN_TEST.set(Some(64));
+        for _ in 0..3 {
+            s.tick(true).unwrap();
+            assert!(!file.exists());
+        }
+        inventory::BASELINE_LIMIT_IN_TEST.set(None);
+        s.tick(true).unwrap();
+        assert!(file.exists());
+        let stored = crate::store::read_events(&dir, None, 1_000).unwrap().events;
+        let gaps: Vec<&Value> = stored
+            .iter()
+            .map(|e| &e["gap"])
+            .filter(|g| g["path"].is_string())
+            .collect();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0]["reason"], "baseline_over_limit");
+        assert!(
+            gaps[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("inventory-baseline.json")
+        );
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
     #[test]
     fn append_failure_leaves_cursors_enrolment_and_mcp_baseline_unchanged() {
         let t = fixture("appendfail");

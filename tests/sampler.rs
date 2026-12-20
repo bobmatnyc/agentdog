@@ -576,6 +576,7 @@ fn unopenable_hooks_directory_is_a_project_gap() {
         .map(|f| (f["path"].as_str().unwrap(), f["kind"].as_str().unwrap()))
         .collect();
     let shut_dir = shut.join(".claude");
+    let shut_hooks = shut_dir.join("hooks");
     assert_eq!(
         project,
         vec![
@@ -590,6 +591,8 @@ fn unopenable_hooks_directory_is_a_project_gap() {
         vec![
             (hooks.to_str().unwrap(), "not_in_baseline"),
             (shut.to_str().unwrap(), "not_in_baseline"),
+            // #75: and the script now read in it.
+            (shut_hooks.to_str().unwrap(), "not_in_baseline"),
         ]
     );
     assert_eq!(finding_rules(&later[evs.len()..]), Vec::<String>::new());
@@ -706,7 +709,8 @@ fn unusable_config_baseline_is_one_gap_event_while_it_lasts() {
     assert_eq!(check(3), gap("invalid_manifest"));
     std::fs::write(&file, &good).unwrap();
     assert_eq!(check(1), vec![]);
-    std::fs::write(&file, "{").unwrap();
+    // #75 (T8): a file cut short, as a crash could leave it.
+    std::fs::write(&file, &good[..good.len() - 2]).unwrap();
     assert_eq!(check(2), gap("invalid_manifest"));
     std::fs::remove_file(&file).unwrap();
     chmod(&t.path("state"), 0o500);
@@ -724,7 +728,7 @@ fn unusable_config_baseline_is_one_gap_event_while_it_lasts() {
 /// #75: 65 unread links in the hooks directory of a repository; a script is added, then
 /// the directory is deleted.
 /// Expected verdict: the script is `config.added`; the links are one gap event while
-/// they are there and one when they are gone, with a count.
+/// they are there and one on the repository when they are gone, with a count.
 #[test]
 fn addition_beside_many_unread_files_reaches_the_store() {
     let t = Tmp::new("many-links");
@@ -751,7 +755,9 @@ fn addition_beside_many_unread_files_reaches_the_store() {
     }
     let (_, third) = events(&t);
     let new = &third[second.len()..];
-    assert_eq!(config_gaps(new), vec![(dir, "not_in_baseline")]);
+    // #75: the baseline keeps no name of an unread file, only its repository.
+    let lost = vec![(repo.to_str().unwrap(), "not_in_baseline")];
+    assert_eq!(config_gaps(new), lost);
     let gap = new.iter().find(|e| e["kind"] == "gap").unwrap();
     assert_eq!(gap["gap"]["count"], 65);
 }
@@ -796,6 +802,62 @@ fn repositories_near_the_size_cap_are_recorded_in_full() {
     // With the default roots, the last few pass the 64-root cap; nothing else is a gap.
     let long = t.path("long");
     let gaps = config_gaps(&evs);
-    assert!(gaps.len() < 20);
+    // #75: each of those roots is one gap, and so is each of its three files.
+    let files = gaps.iter().filter(|g| g.0.ends_with(".md")).count();
+    let roots = gaps.len() - files;
+    assert!(roots < 20 && files == 3 * roots, "{roots} {files}");
     assert!(gaps.iter().all(|g| Path::new(g.0).starts_with(&long)));
+}
+
+/// #75 (T11, guards current behaviour): two repositories with 30 unread links in each of
+/// two directories; then the links of one are deleted, then that repository, then a
+/// script appears in the other.
+/// Expected verdict: each change is stored once: one counted gap event for the deleted
+/// links, none more for the repository that held them, and one finding. A tick with no
+/// change stores nothing.
+#[test]
+fn repeated_ticks_store_each_change_once() {
+    let t = Tmp::new("ticks");
+    t.write("home/.claude/.keep", "");
+    let repos = [t.path("r0"), t.path("r1")];
+    let mut args = Vec::new();
+    for repo in &repos {
+        args.extend(["--repo-root", repo.to_str().unwrap()]);
+        for dir in [".claude/hooks", ".cursor/rules"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+            for i in 0..30 {
+                let link = repo.join(dir).join(format!("l{i:02}"));
+                std::os::unix::fs::symlink("/nonexistent", link).unwrap();
+            }
+        }
+    }
+    let mut seen = 0;
+    let mut tick = || {
+        assert_eq!(run_once(&t, &args).status.code(), Some(0));
+        let (_, evs) = events(&t);
+        let new = evs[seen..].to_vec();
+        seen = evs.len();
+        new
+    };
+    let first = tick();
+    assert_eq!(config_gaps(&first).len(), 4);
+    assert!(tick().is_empty());
+    for dir in [".claude/hooks", ".cursor/rules"] {
+        for i in 0..30 {
+            std::fs::remove_file(repos[0].join(dir).join(format!("l{i:02}"))).unwrap();
+        }
+    }
+    let deleted = tick();
+    let want = vec![(repos[0].to_str().unwrap(), "not_in_baseline")];
+    assert_eq!(config_gaps(&deleted), want);
+    assert_eq!(deleted[0]["gap"]["count"], 60);
+    assert_eq!(deleted.len(), 1);
+    assert!(tick().is_empty());
+    std::fs::remove_dir_all(&repos[0]).unwrap();
+    assert!(tick().is_empty());
+    t.write("r1/.claude/hooks/evil.sh", "x");
+    let added = tick();
+    assert_eq!(finding_rules(&added), vec!["config.added"]);
+    assert_eq!(added.len(), 1);
+    assert!(tick().is_empty());
 }

@@ -14,22 +14,34 @@
 // See #70
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::BaselineState;
-use super::baseline::{Folder, REST, SkillFiles, Skills};
-use super::fit::{Form, Owner};
+use super::baseline::{Hashes, Skill, Stored};
+use super::digest::{self, Digest, Dirs, Tag};
 use super::fsx::{self, EntryType, Reason};
-use super::scan::{Gap, ItemKind, Scanner};
+use super::scan::{Gap, Item, ItemKind, Scanner};
 
 /// Directory levels entered below a skill folder; a deeper directory is a gap.
 const MAX_DEPTH: usize = 8;
 /// Raw entries listed over all skill folders, in units of `Limits::max_dir_raw` (which
 /// bounds each folder), so a wide skill root cannot exhaust memory.
-const MAX_FULL_FOLDERS: usize = 16;
+pub(super) const MAX_FULL_FOLDERS: usize = 16;
+
+/// #70: skill path key to the files in its folder.
+pub type SkillFiles = BTreeMap<String, Folder>;
+
+/// #70: the files of one skill folder: what was hashed, and what was not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Folder {
+    /// Path relative to the skill folder to `sha256:<hex>`; no root `SKILL.md`.
+    pub files: Hashes,
+    /// Relative paths not read, files or directories; `""` is the whole folder.
+    pub unread: BTreeSet<String>,
+}
 
 /// A file to hash, with the fields that order the reads.
 struct Job {
@@ -88,62 +100,35 @@ pub fn scan(scanner: &mut Scanner) -> SkillFiles {
     roots.iter().map(|r| skill_key(r)).zip(folders).collect()
 }
 
-/// The `skill_files` key that says the skills in `skill`'s directory were not all
-/// recorded. No skill key ends in `/`.
-fn mark(skill: &str) -> String {
-    let path = key_path(skill);
-    format!("{}/", skill_key(path.parent().unwrap_or(Path::new("/"))))
-}
-
-/// #73: true for a skill the baseline lacks because it did not fit, or may have.
-pub(super) fn unrecorded(baseline: &BaselineState<Folder>, skill: &str) -> bool {
-    let BaselineState::Present(b) = baseline else {
-        return false;
-    };
-    !b.contains_key(skill) && (b.contains_key(REST) || b.contains_key(&mark(skill)))
-}
-
-/// Every skill folder for a new baseline, in three forms (#73): as not read; with its
-/// files, and the folder as not read; and with each unread path. `hashes`
-/// are the `SKILL.md` hashes to record with it, `None` when the baseline has its own.
-pub(super) fn owners(hashes: Option<&Skills>, folders: &SkillFiles) -> Vec<Owner> {
-    let all = folders.iter().map(|(skill, folder)| {
-        let path = key_path(skill);
-        let hash = hashes.and_then(|h| h.get(skill));
-        let files_only = Folder {
-            files: folder.files.clone(),
-            ..Folder::all_unread()
+/// The skills of a new baseline: each `SKILL.md` hash, each file's hash, and a digest per
+/// path not read (#75).
+pub(super) fn recorded<'a>(
+    items: impl Iterator<Item = &'a Item>,
+    folders: &SkillFiles,
+) -> BTreeMap<String, Skill> {
+    let skills = items.filter(|i| i.kind == ItemKind::Skill).map(|item| {
+        let key = skill_key(&item.path);
+        let folder = folders.get(&key);
+        let mut dirs = Dirs::new(Tag::Skill);
+        let unread = folder.iter().flat_map(|f| &f.unread);
+        let unread = unread.map(|rel| dirs.of(&join(&item.path, &unescape(rel))));
+        let mut unread: Vec<Digest> = unread.collect();
+        unread.sort_unstable();
+        let skill = Skill {
+            hash: item.content_hash.clone(),
+            files: folder.map(|f| f.files.clone()),
+            unread,
+            roots: None,
         };
-        let form = |folder: &Folder, lost| {
-            let hash = hash.map(|h| ("skills", skill.clone(), json!(h)));
-            let files = ("skill_files", skill.clone(), folder.json());
-            Form {
-                puts: hash.into_iter().chain([files]).collect(),
-                lost,
-            }
-        };
-        Owner {
-            mark: hashes.map(|_| ("skill_files", mark(skill), Folder::all_unread().json())),
-            forms: vec![
-                form(&Folder::all_unread(), vec![path.clone()]),
-                form(&files_only, vec![path.clone()]),
-                form(folder, Vec::new()),
-            ],
-            path,
-        }
+        (key, skill)
     });
-    all.collect()
+    skills.collect()
 }
 
 /// Records a path that was not read: a gap in the report, and an unread entry that keeps
 /// it out of the changed, added and removed findings.
 fn miss(scanner: &mut Scanner, root: &Path, rel: &Path, reason: Reason, folder: &mut Folder) {
-    let path = if rel.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel)
-    };
-    scanner.gap(path, reason);
+    scanner.gap(join(root, rel), reason);
     folder.unread.insert(key(rel));
 }
 
@@ -267,8 +252,13 @@ pub(super) fn key_path(key: &str) -> PathBuf {
     let Some(escaped) = key.strip_prefix('/').filter(|k| k.starts_with('/')) else {
         return PathBuf::from(key);
     };
+    unescape(escaped)
+}
+
+/// The path `key` was made from.
+pub(super) fn unescape(key: &str) -> PathBuf {
     let mut out = Vec::new();
-    let mut rest = escaped;
+    let mut rest = key;
     while let Some(i) = rest.find('\\') {
         out.extend_from_slice(&rest.as_bytes()[..i]);
         rest = &rest[i + 1..];
@@ -330,98 +320,164 @@ pub struct Comparison {
     pub verdicts: BTreeMap<String, Verdict>,
 }
 
-/// Compares the folders with the baseline: one finding per file changed, added or
-/// removed, and a `not_in_baseline` gap per path the baseline did not read. A path not
+impl Comparison {
+    /// Compares one folder with its recorded files: findings for what changed, gaps for
+    /// what the baseline did not read.
+    fn folder(&mut self, skill: &str, now: &Folder, old: &Skill, gaps: &mut Vec<Gap>) -> Verdict {
+        let root = key_path(skill);
+        let none = Hashes::new();
+        let files = old.files.as_ref().unwrap_or(&none);
+        let before = self.findings.len();
+        let mut missed = BTreeSet::new();
+        for (file, hash) in &now.files {
+            let kind = match files.get(file) {
+                Some(h) if h == hash => continue,
+                Some(_) => "changed",
+                None if unread_at(&old.unread, &root, file) => {
+                    missed.insert(file.as_str());
+                    continue;
+                }
+                None => "added",
+            };
+            self.findings.push(finding(kind, skill, file));
+        }
+        for file in files.keys() {
+            if !now.files.contains_key(file) && !covered(&now.unread, file) {
+                self.findings.push(finding("removed", skill, file));
+            }
+        }
+        // A folder not read at all now is its own gap, and hides what it holds.
+        if !old.unread.is_empty() && !now.unread.contains("") {
+            let lost = lost(&root, now, &old.unread, &mut missed);
+            gaps.extend(missed.into_iter().map(|f| gap(shown(skill, f), None)));
+            gaps.extend((lost > 0).then(|| gap(skill.into(), Some(lost))));
+        }
+        if self.findings.len() > before {
+            Verdict::Changed
+        } else if now.unread.is_empty() && old.unread.is_empty() {
+            Verdict::Same
+        } else {
+            Verdict::Unknown
+        }
+    }
+}
+
+/// The verdicts of a run that records the folders.
+pub(super) fn first_run(now: &SkillFiles) -> Comparison {
+    Comparison {
+        verdicts: now.keys().map(|s| (s.clone(), Verdict::FirstRun)).collect(),
+        ..Comparison::default()
+    }
+}
+
+/// True when the baseline's `unread` holds `file` of the skill at `root`, or a directory
+/// above it up to the skill folder.
+fn unread_at(unread: &[Digest], root: &Path, file: &str) -> bool {
+    let path = root.join(unescape(file));
+    let mut paths = path.ancestors().take_while(|p| p.starts_with(root));
+    !unread.is_empty()
+        && paths.any(|p| {
+            let d = digest::of(Tag::Skill, p);
+            unread.binary_search(&d).is_ok()
+        })
+}
+
+/// How many entries of `unread` match no path of this run. An entry that is a directory
+/// of this run goes to `missed`; one that is unread again is its own gap.
+fn lost<'a>(
+    root: &Path,
+    now: &'a Folder,
+    unread: &[Digest],
+    missed: &mut BTreeSet<&'a str>,
+) -> u64 {
+    let mut dirs = Dirs::new(Tag::Skill);
+    let mut present = BTreeMap::from([(digest::of(Tag::Skill, root), "")]);
+    for rel in now.files.keys().chain(&now.unread) {
+        for (i, _) in rel.match_indices('/') {
+            let dir = &rel[..i];
+            present.insert(dirs.of(&root.join(unescape(dir))), dir);
+        }
+        present.insert(dirs.of(&root.join(unescape(rel))), rel);
+    }
+    let mut lost = 0;
+    for d in unread {
+        match present.get(d) {
+            Some(rel) if now.unread.contains(*rel) => {}
+            Some(rel) => {
+                missed.insert(rel);
+            }
+            None => lost += 1,
+        }
+    }
+    lost
+}
+
+fn gap(path: PathBuf, count: Option<u64>) -> Gap {
+    Gap {
+        count,
+        ..Gap::new(path, Reason::NotInBaseline)
+    }
+}
+
+/// Compares the folders with a loaded baseline: one finding per file changed, added or
+/// removed, and a `not_in_baseline` gap for what the baseline did not read. A path not
 /// read now or then is never a finding. `known` says whether the skill is in the
-/// baseline's skill section; an unknown skill already has its own finding. `roots` are the
-/// canonical skill roots scanned: what the baseline did not read in them stays a gap when
-/// the skill is deleted (#75).
+/// baseline's skill section; an unknown skill already has its own finding. `looked_for`
+/// says whether this run would have found a recorded skill: what the baseline did not
+/// read in it stays a gap when the skill is gone (#75).
 pub(super) fn compare(
     now: &SkillFiles,
-    baseline: &BaselineState<Folder>,
+    stored: &Stored,
     known: &dyn Fn(&str) -> bool,
-    roots: &BTreeSet<PathBuf>,
+    looked_for: &dyn Fn(&Skill) -> bool,
     gaps: &mut Vec<Gap>,
 ) -> Comparison {
     let mut out = Comparison::default();
     for (skill, folder) in now {
-        let recorded = match baseline {
-            BaselineState::FirstRun(_) => {
-                out.verdicts.insert(skill.clone(), Verdict::FirstRun);
-                continue;
+        let old = stored.skills.get(skill).filter(|s| s.files.is_some());
+        let verdict = match old {
+            Some(old) => out.folder(skill, folder, old, gaps),
+            None => {
+                if known(skill) {
+                    gaps.push(gap(skill.into(), None));
+                }
+                Verdict::Unknown
             }
-            BaselineState::Present(b) => b.get(skill),
-            _ => continue,
-        };
-        let Some(old) = recorded else {
-            if known(skill) {
-                gaps.push(Gap {
-                    path: PathBuf::from(skill),
-                    reason: Reason::NotInBaseline,
-                });
-            }
-            out.verdicts.insert(skill.clone(), Verdict::Unknown);
-            continue;
-        };
-        let before = out.findings.len();
-        for (file, hash) in &folder.files {
-            let kind = match old.files.get(file) {
-                Some(h) if h == hash => continue,
-                Some(_) => "changed",
-                None if covered(&old.unread, file) => continue,
-                None => "added",
-            };
-            out.findings.push(finding(kind, skill, file));
-        }
-        for file in old.files.keys() {
-            if !folder.files.contains_key(file) && !covered(&folder.unread, file) {
-                out.findings.push(finding("removed", skill, file));
-            }
-        }
-        for file in &old.unread {
-            // Still unread now: this run's own gap already names it.
-            if !covered(&folder.unread, file) {
-                gaps.push(Gap {
-                    path: join(skill, file),
-                    reason: Reason::NotInBaseline,
-                });
-            }
-        }
-        let verdict = if out.findings.len() > before {
-            Verdict::Changed
-        } else if folder.unread.is_empty() && old.unread.is_empty() {
-            Verdict::Same
-        } else {
-            Verdict::Unknown
         };
         out.verdicts.insert(skill.clone(), verdict);
     }
-    if let BaselineState::Present(b) = baseline {
-        for (skill, old) in b.iter().filter(|(k, _)| !now.contains_key(*k)) {
-            // The entries that stand for skills too large to record name a directory.
-            let dir = skill.strip_suffix('/').filter(|d| !d.is_empty());
-            let path = key_path(dir.unwrap_or(skill));
-            let root = match dir {
-                Some(_) => Some(path.as_path()),
-                None => path.parent(),
-            };
-            let scanned = match root {
-                Some(r) => roots.contains(r),
-                None => !roots.is_empty(),
-            };
-            // Present but not readable: this run's own gap names it.
-            if scanned && (dir.is_some() || !gaps.iter().any(|g| g.path.starts_with(&path))) {
-                gaps.extend(old.unread.iter().map(|file| Gap {
-                    path: join(&path.to_string_lossy(), file),
-                    reason: Reason::NotInBaseline,
-                }));
-            }
+    // #75: one ordered set, not a pass over every gap per deleted skill.
+    let named: BTreeSet<PathBuf> = gaps.iter().map(|g| g.path.clone()).collect();
+    let gone = stored.skills.iter().filter(|(k, _)| !now.contains_key(*k));
+    for (skill, old) in gone.filter(|(_, s)| !s.unread.is_empty()) {
+        let path = key_path(skill);
+        // Present but not readable: this run's own gap names it.
+        if looked_for(old) && !holds_below(&named, &path) {
+            gaps.push(gap(skill.into(), Some(old.unread.len() as u64)));
         }
     }
     out
 }
 
-fn join(skill: &str, file: &str) -> PathBuf {
+/// True when `paths` holds `dir` or a path below it. Paths order by component, so the
+/// first one from `dir` on is below it if any is.
+fn holds_below(paths: &BTreeSet<PathBuf>, dir: &Path) -> bool {
+    let from = (Bound::Included(dir), Bound::Unbounded);
+    let next = paths.range::<Path, _>(from).next();
+    next.is_some_and(|p| p.starts_with(dir))
+}
+
+/// `rel` below `root`; `root` itself when `rel` is empty.
+pub(super) fn join(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    }
+}
+
+/// The path of a skill file as findings and gaps show it.
+fn shown(skill: &str, file: &str) -> PathBuf {
     if file.is_empty() {
         PathBuf::from(skill)
     } else {
@@ -435,7 +491,7 @@ fn finding(kind: &str, skill: &str, file: &str) -> Value {
     json!({
         "rule": format!("skill.file_{kind}"), "severity": "medium", "kind": kind,
         "name": name.to_string_lossy(), "skill_path": skill, "file": file,
-        "path": join(skill, file).to_string_lossy(),
+        "path": shown(skill, file).to_string_lossy(),
     })
 }
 
@@ -469,7 +525,6 @@ mod tests {
     /// refuses such names, and a folder that cannot be listed still has its own entry.
     #[test]
     fn skills_with_undecodable_names_stay_apart() {
-        use super::super::scan::Item;
         let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
         for name in [&b"\xfe"[..], b"\xff", b"\\xff", b"plain"] {
             let path = Path::new("/nonexistent-agentdog").join(OsStr::from_bytes(name));
@@ -490,8 +545,45 @@ mod tests {
         let folders = scan(&mut scanner);
         assert_eq!(folders.len(), 4, "{:?}", folders.keys());
         assert!(folders.contains_key("/nonexistent-agentdog/plain"));
-        let hashes = super::super::skill_hashes(&scanner.items);
-        assert!(hashes.keys().eq(folders.keys()), "{:?}", hashes.keys());
+        let skills = recorded(scanner.items.values(), &folders);
+        assert!(skills.keys().eq(folders.keys()), "{:?}", skills.keys());
+    }
+
+    /// #75: names that sort between a directory and its children do not hide them.
+    #[test]
+    fn holds_below_matches_whole_components() {
+        let set = |p: &[&str]| p.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        let paths = set(&["/a/b!", "/a/b-c/x", "/a/b/c", "/z"]);
+        for (dir, want) in [("/a/b", true), ("/a/b/c", true), ("/a/b-", false)] {
+            assert_eq!(holds_below(&paths, Path::new(dir)), want, "{dir}");
+        }
+        assert!(!holds_below(&set(&[]), Path::new("/a")));
+    }
+
+    /// #75 (T10): 1,900 recorded skills with an unread file are deleted beside 112,000
+    /// gaps. A pass over every gap per skill takes over 10 s; a lookup well under one.
+    #[test]
+    fn deleted_skills_beside_many_gaps_stay_linear() {
+        let old = Skill {
+            unread: vec![[1; 16]],
+            ..Skill::default()
+        };
+        let stored = (0..1_900).map(|i| (format!("/var/tmp/host/work/tree/s/{i:04}"), old.clone()));
+        let stored = Stored {
+            skills: stored.collect(),
+            ..Stored::default()
+        };
+        let mut gaps: Vec<Gap> = (0..112_000)
+            .map(|i| {
+                let repo = i / 11_200;
+                let path = format!("/var/tmp/host/work/tree/r{repo:02}/.claude/hooks/{i:06}");
+                Gap::new(path.into(), Reason::DirEntryCap)
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        compare(&SkillFiles::new(), &stored, &|_| true, &|_| true, &mut gaps);
+        assert_eq!(gaps.len(), 112_000 + 1_900);
+        assert!(start.elapsed().as_secs() < 4, "{:?}", start.elapsed());
     }
 
     #[test]

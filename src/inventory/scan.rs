@@ -11,7 +11,7 @@
 //! Test: `budgets_emit_gaps_not_silence`, and the fixtures in `tests/inventory.rs`.
 // See #12
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
@@ -113,6 +113,20 @@ pub struct Item {
 pub struct Gap {
     pub path: PathBuf,
     pub reason: Reason,
+    /// #75: set when the gap stands for this many paths below `path` that the baseline
+    /// cannot name; `None` for the path itself.
+    pub count: Option<u64>,
+}
+
+impl Gap {
+    /// The gap of one path.
+    pub fn new(path: PathBuf, reason: Reason) -> Gap {
+        Gap {
+            path,
+            reason,
+            count: None,
+        }
+    }
 }
 
 /// How link entries fared: total, resolved, and unresolved by reason.
@@ -145,6 +159,11 @@ pub struct Scanner {
     pub oversize: BTreeMap<PathBuf, u64>,
     pub links: LinkTally,
     pub roots: Vec<RootStatus>,
+    /// #75: entries of a skill root that were not read and gave no skill or no hash, the
+    /// `SKILL.md` each such link led to, and
+    /// skill roots listed only in part; each is also a gap. An entry that led nowhere, or
+    /// had no `SKILL.md`, was read.
+    pub skill_unread: BTreeSet<PathBuf>,
 }
 
 impl Scanner {
@@ -161,6 +180,7 @@ impl Scanner {
             oversize: BTreeMap::new(),
             links: LinkTally::default(),
             roots: Vec::new(),
+            skill_unread: BTreeSet::new(),
         }
     }
 
@@ -171,7 +191,7 @@ impl Scanner {
 
     // #17: `gap`, `out_of_time` and `limits` are shared with the config scan.
     pub(super) fn gap(&mut self, path: PathBuf, reason: Reason) {
-        self.gaps.push(Gap { path, reason });
+        self.gaps.push(Gap::new(path, reason));
     }
 
     pub(super) fn out_of_time(&self) -> bool {
@@ -213,14 +233,32 @@ impl Scanner {
             Err(Reason::Dangling) if missing_ok => return Ok(false),
             Err(e) => return Err(e),
         };
+        let before = self.gaps.len();
         let candidates = self.candidates(&dir, &canonical, root.kind)?;
+        if root.kind == Kind::Skills {
+            let cut = self.gaps[before..].iter().map(|g| g.path.clone());
+            self.skill_unread.extend(cut);
+        }
         for (path, is_link) in candidates {
+            let before = self.gaps.len();
             if self.out_of_time() {
+                if root.kind == Kind::Skills {
+                    self.skill_unread.insert(path.clone());
+                }
                 self.gap(path, Reason::TimeBudget);
                 continue;
             }
             match root.kind {
-                Kind::Skills => self.skill(&path, is_link, root.class),
+                Kind::Skills => {
+                    self.skill(&path, is_link, root.class);
+                    let read = [Reason::Dangling, Reason::MissingManifest];
+                    if self.gaps[before..]
+                        .iter()
+                        .any(|g| !read.contains(&g.reason))
+                    {
+                        self.skill_unread.insert(path);
+                    }
+                }
                 Kind::Npm => self.npm_entry(&path, is_link, root.class),
                 Kind::Bin => self.launcher(&path, is_link, root.class),
                 Kind::Allow | Kind::Deny | Kind::Config => {}
@@ -309,12 +347,17 @@ impl Scanner {
             return;
         }
         let manifest = resolved.canonical.join("SKILL.md");
-        let (hash, prefix) =
-            match self.read_checked(&manifest, FRONT_MATTER_BYTES as u64, false, true) {
-                Ok(r) => r,
-                Err(Reason::Dangling) => return self.gap(manifest, Reason::MissingManifest),
-                Err(r) => return self.gap(manifest, r),
-            };
+        let read = self.read_checked(&manifest, FRONT_MATTER_BYTES as u64, false, true);
+        // #75: another link can lead here later, so a linked skill is known by its file too.
+        let unread = !matches!(read, Ok((Some(_), _)) | Err(Reason::Dangling));
+        if unread && resolved.canonical != path {
+            self.skill_unread.insert(manifest.clone());
+        }
+        let (hash, prefix) = match read {
+            Ok(r) => r,
+            Err(Reason::Dangling) => return self.gap(manifest, Reason::MissingManifest),
+            Err(r) => return self.gap(manifest, r),
+        };
         let (name, version) = front_matter(&prefix.unwrap_or_default());
         let fallback = || {
             field(

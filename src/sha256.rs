@@ -59,7 +59,17 @@ impl Sha256 {
     }
 
     /// Pads, finishes and returns the digest as 64 lowercase hex characters.
-    pub fn finish(mut self) -> String {
+    pub fn finish(self) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in self.finish_bytes() {
+            out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+            out.push(char::from(b"0123456789abcdef"[usize::from(byte & 0xf)]));
+        }
+        out
+    }
+
+    /// #75: pads, finishes and returns the digest.
+    pub fn finish_bytes(mut self) -> [u8; 32] {
         let bits = self.total.wrapping_mul(8);
         self.update(&[0x80]);
         while self.filled != 56 {
@@ -67,12 +77,9 @@ impl Sha256 {
         }
         self.update(&bits.to_be_bytes());
         debug_assert_eq!(self.filled, 0);
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            for byte in word.to_be_bytes() {
-                out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-                out.push(char::from(b"0123456789abcdef"[usize::from(byte & 0xf)]));
-            }
+        let mut out = [0; 32];
+        for (bytes, word) in out.chunks_exact_mut(4).zip(self.state) {
+            bytes.copy_from_slice(&word.to_be_bytes());
         }
         out
     }

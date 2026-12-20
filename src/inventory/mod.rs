@@ -21,8 +21,8 @@ mod adapters;
 mod baseline;
 mod catalog;
 mod config;
-// #73: which entries go into a baseline of bounded size.
-mod fit;
+// #75: fixed-size names for paths the baseline could not read.
+mod digest;
 mod fsx;
 mod manifest;
 pub mod mcp;
@@ -32,10 +32,12 @@ mod roots;
 mod scan;
 // #70: the files in a skill folder besides `SKILL.md`.
 mod skill_files;
+// #75: skill roots against the baseline: unread entries, deleted roots.
+mod skill_roots;
 
 /// #8: the sampler shares the state directory and must not reuse this name.
 #[cfg(test)]
-pub use baseline::FILE_NAME as BASELINE_FILE_NAME;
+pub use baseline::{FILE_NAME as BASELINE_FILE_NAME, LIMIT_IN_TEST as BASELINE_LIMIT_IN_TEST};
 pub(crate) use manifest::printable;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +53,7 @@ pub use roots::Kind;
 use roots::Root;
 pub use scan::Limits;
 use scan::{Item, ItemKind, Scanner};
+use skill_roots::SkillRoots;
 
 /// Parsed `inventory` options.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -119,52 +122,145 @@ pub fn default_roots(
         .collect()
 }
 
-/// The state of one baseline section, for the report. `V` is the value kept per path: a
-/// hash, or a `baseline::Folder` for the skill folder section (#70).
-enum BaselineState<V = String> {
+/// The state of one baseline section, for the report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
     NotConfigured,
     FirstRun(Result<(), fsx::Reason>),
-    Present(BTreeMap<String, V>),
+    Loaded,
     Unreadable(fsx::Reason),
 }
 
-impl<V> BaselineState<V> {
-    /// A stored section, or a first run of it when the baseline predates it.
-    fn section(
-        stored: Option<BTreeMap<String, V>>,
-        written: Result<(), fsx::Reason>,
-    ) -> BaselineState<V> {
-        stored.map_or(BaselineState::FirstRun(written), BaselineState::Present)
+/// The baseline of this run: the file as loaded, empty when there was none, and the
+/// state of each section.
+struct Baseline {
+    stored: baseline::Stored,
+    skills: Section,
+    config: Section,
+    files: Section,
+    /// #75: skills of this run that the baseline did not read, so they are not new.
+    unread: BTreeSet<String>,
+}
+
+impl Baseline {
+    fn all(section: Section) -> Baseline {
+        Baseline {
+            stored: baseline::Stored::default(),
+            skills: section,
+            config: section,
+            files: section,
+            unread: BTreeSet::new(),
+        }
+    }
+
+    /// Loads the baseline, and records what it lacks: all of it on a first run, or the
+    /// sections an older build did not write (#17, #70).
+    fn open(
+        dir: &Path,
+        scanner: &mut Scanner,
+        config: &config::ConfigScan,
+        skill_files: &skill_files::SkillFiles,
+        skill_roots: &SkillRoots,
+        capped_skills: &[digest::Digest],
+        at: String,
+    ) -> Baseline {
+        // `with_config` is false when the config section stays as an older build wrote it.
+        let found = |scanner: &Scanner, with_config: bool| {
+            let mut capped = capped_skills.to_vec();
+            capped.extend(config.capped_ids().filter(|_| with_config));
+            capped.sort_unstable();
+            capped.dedup();
+            let rest = capped.len() > MAX_CAPPED;
+            capped.truncate(MAX_CAPPED);
+            let mut new = baseline::Stored {
+                created_at: Some(at.clone()),
+                rest,
+                capped,
+                config: Some(config.recorded()),
+                skills: skill_files::recorded(scanner.items.values(), skill_files),
+                skill_files: true,
+                ..Default::default()
+            };
+            skill_roots.record(scanner, &mut new);
+            new
+        };
+        let mut loaded = baseline::load(dir);
+        if loaded == baseline::Loaded::FirstRun {
+            let new = found(scanner, true);
+            match record(&mut scanner.gaps, dir, &new, None) {
+                // #75: another process recorded the baseline first; compare with that one.
+                Ok(baseline::Published::Overtaken) => loaded = baseline::load(dir),
+                done => return Baseline::all(Section::FirstRun(done.map(|_| ()))),
+            }
+        }
+        let (stored, stamp) = match loaded {
+            baseline::Loaded::Present(stored, stamp) => (stored, stamp),
+            baseline::Loaded::Unreadable(r) => {
+                scanner.gap(dir.join(baseline::FILE_NAME), r);
+                return Baseline::all(Section::Unreadable(r));
+            }
+            // Recorded by another process and removed again since.
+            baseline::Loaded::FirstRun => {
+                let r = fsx::Reason::ChangedDuringScan;
+                scanner.gap(dir.join(baseline::FILE_NAME), r);
+                return Baseline::all(Section::Unreadable(r));
+            }
+        };
+        let mut out = Baseline::all(Section::Loaded);
+        if stored.config.is_none() || !stored.skill_files {
+            // The sections the file has are kept; each other one is a first run.
+            let full = stored.completed(found(scanner, stored.config.is_none()));
+            let written = match record(&mut scanner.gaps, dir, &full, Some(stamp)) {
+                Ok(baseline::Published::Written) => Ok(()),
+                Ok(baseline::Published::Overtaken) => Err(fsx::Reason::ChangedDuringScan),
+                Err(r) => Err(r),
+            };
+            if stored.config.is_none() {
+                out.config = Section::FirstRun(written);
+            }
+            if !stored.skill_files {
+                out.files = Section::FirstRun(written);
+            }
+        }
+        out.unread = skill_roots.unread_before(scanner, &stored);
+        let file = dir.join(baseline::FILE_NAME);
+        let lost = skill_roots.lost(scanner, &stored, &file);
+        scanner.gaps.extend(lost);
+        // A skill with a recorded folder and no hash; `skill_files::compare` names the rest.
+        let half = out.unread.iter().filter(|k| stored.skills.contains_key(*k));
+        let half = half.map(|k| scan::Gap::new(k.into(), fsx::Reason::NotInBaseline));
+        scanner.gaps.extend(half);
+        out.stored = stored;
+        out
     }
 }
 
-/// Writes the baseline; a failed write, and each path too large to record, is a gap.
+/// Writes the baseline; a failed write is a gap on the baseline file.
 fn record(
     gaps: &mut Vec<scan::Gap>,
     dir: &Path,
-    keep: &baseline::Stored,
-    new: &baseline::New,
-    at: &str,
-) -> Result<(), fsx::Reason> {
-    let (paths, reason, written) = match baseline::write(dir, keep, new, at) {
-        Ok(lost) => (lost, fsx::Reason::OverSizeCap, Ok(())),
-        Err(r) => (vec![dir.join(baseline::FILE_NAME)], r, Err(r)),
-    };
-    gaps.extend(paths.into_iter().map(|path| scan::Gap { path, reason }));
+    stored: &baseline::Stored,
+    loaded: Option<baseline::Stamp>,
+) -> Result<baseline::Published, fsx::Reason> {
+    let written = baseline::write(dir, stored, loaded);
+    if let Err(r) = written {
+        gaps.push(scan::Gap::new(dir.join(baseline::FILE_NAME), r));
+    }
     written
 }
+
+/// #75: digests of roots past the root cap kept in a baseline; more set its `rest` flag.
+const MAX_CAPPED: usize = 4_096;
 
 /// The finished inventory, ready to render.
 pub struct Report {
     scanner: Scanner,
     allow: Vec<Root>,
-    baseline: BaselineState,
-    /// #17: config files found (path, class, hash) and their baseline state.
+    baseline: Baseline,
+    /// #17: config files found (path, class, hash).
     config: config::ConfigScan,
-    config_baseline: BaselineState,
-    /// #70: files read in each skill folder, their baseline state, and the comparison.
-    skill_files: baseline::SkillFiles,
-    files_baseline: BaselineState<baseline::Folder>,
+    /// #70: files read in each skill folder, and the comparison.
+    skill_files: skill_files::SkillFiles,
     folders: BTreeMap<String, skill_files::Verdict>,
     findings: Vec<Value>,
     /// #18: discovered harnesses with no log adapter; kept apart from scanner gaps.
@@ -225,6 +321,8 @@ pub fn run(
         all.into_iter().partition(|r| r.kind == Kind::Deny);
     let dropped = all.split_off(all.len().min(limits.max_roots));
     // #73: the baseline records a config root past the cap as not read.
+    let capped_skills = dropped.iter().filter(|r| r.kind == Kind::Skills);
+    let capped_skills: Vec<PathBuf> = capped_skills.map(|r| r.path.clone()).collect();
     let capped = dropped.iter().filter(|r| r.kind == Kind::Config);
     let capped: Vec<PathBuf> = capped.map(|r| r.path.clone()).collect();
     // #17: config roots get a policy of their own; they never widen where a skill,
@@ -246,10 +344,7 @@ pub fn run(
     let policy = fsx::Policy::new(all.iter().filter_map(canonical).collect(), denied);
     let mut scanner = Scanner::new(limits, policy);
     for r in dropped {
-        scanner.gaps.push(scan::Gap {
-            path: r.path,
-            reason: fsx::Reason::RootCap,
-        });
+        scanner.gap(r.path, fsx::Reason::RootCap);
     }
     let (mut allow, scan_roots): (Vec<Root>, Vec<Root>) =
         all.into_iter().partition(|r| r.kind == Kind::Allow);
@@ -267,92 +362,45 @@ pub fn run(
     );
     // #70: skill folders last, so they only use budget that nothing else needed.
     let skill_files = skill_files::scan(&mut scanner);
-    // #73: the config paths a loaded baseline did not read.
-    let mut config_unread = None;
-    let (baseline, config_baseline, files_baseline) = match &opts.state_dir {
-        None => (
-            BaselineState::NotConfigured,
-            BaselineState::NotConfigured,
-            BaselineState::NotConfigured,
-        ),
+    let skill_roots = SkillRoots::new(&scanner);
+    let capped_skills = skill_roots.capped_ids(&capped_skills);
+    let baseline = match &opts.state_dir {
+        None => Baseline::all(Section::NotConfigured),
         Some(dir) => {
             let at = rfc3339(collected_at);
-            match baseline::load(dir) {
-                baseline::Loaded::FirstRun => {
-                    let skills = skill_hashes(&scanner.items);
-                    let new = baseline::New {
-                        config: Some(config.owners()),
-                        skills: Some(skill_files::owners(Some(&skills), &skill_files)),
-                    };
-                    let written = record(&mut scanner.gaps, dir, &Default::default(), &new, &at);
-                    (
-                        BaselineState::FirstRun(written),
-                        BaselineState::FirstRun(written),
-                        BaselineState::FirstRun(written),
-                    )
-                }
-                baseline::Loaded::Present(stored) => {
-                    // #17, #70: a baseline from before a section existed gains it once, as
-                    // a first run of that section; the sections it has are kept.
-                    let written = if stored.config.is_none() || stored.skill_files.is_none() {
-                        let files = stored.skill_files.is_none();
-                        let new = baseline::New {
-                            config: stored.config.is_none().then(|| config.owners()),
-                            skills: files.then(|| skill_files::owners(None, &skill_files)),
-                        };
-                        let at = stored.created_at.as_deref().unwrap_or(&at);
-                        record(&mut scanner.gaps, dir, &stored, &new, at)
-                    } else {
-                        Ok(())
-                    };
-                    let files = stored.config.map(|c| {
-                        config_unread = c.unread;
-                        c.files
-                    });
-                    (
-                        BaselineState::Present(stored.skills),
-                        BaselineState::section(files, written),
-                        BaselineState::section(stored.skill_files, written),
-                    )
-                }
-                baseline::Loaded::Unreadable(r) => {
-                    scanner.gap(dir.join(baseline::FILE_NAME), r);
-                    (
-                        BaselineState::Unreadable(r),
-                        BaselineState::Unreadable(r),
-                        BaselineState::Unreadable(r),
-                    )
-                }
-            }
+            Baseline::open(
+                dir,
+                &mut scanner,
+                &config,
+                &skill_files,
+                &skill_roots,
+                &capped_skills,
+                at,
+            )
         }
     };
-    let mut findings = findings(&scanner, &baseline, &files_baseline);
+    let stored = &baseline.stored;
+    let mut findings = findings(&scanner, &baseline);
     // #70: file findings name a skill and a file; never a hash or content.
-    // #73: a skill that did not fit in the baseline is a gap too, not a new skill.
+    // #73: a skill the baseline could not record is a gap too, not a new skill.
     let recorded = |s: &str| {
-        matches!(&baseline, BaselineState::Present(b) if b.contains_key(s))
-            || skill_files::unrecorded(&files_baseline, s)
+        stored.skills.get(s).is_some_and(|b| b.hash.is_some()) || baseline.unread.contains(s)
     };
-    let skill_roots = scanner.roots.iter();
-    let skill_roots = skill_roots
-        .filter(|r| r.root.kind == Kind::Skills && r.outcome == Ok(true))
-        .filter_map(|r| canonical(&r.root))
-        .collect();
-    let compared = skill_files::compare(
-        &skill_files,
-        &files_baseline,
-        &recorded,
-        &skill_roots,
-        &mut scanner.gaps,
-    );
+    let compared = match baseline.files {
+        Section::Loaded => skill_files::compare(
+            &skill_files,
+            stored,
+            &recorded,
+            &|skill| skill_roots.looked_for(skill),
+            &mut scanner.gaps,
+        ),
+        Section::FirstRun(_) => skill_files::first_run(&skill_files),
+        _ => Default::default(),
+    };
     findings.extend(compared.findings);
     // #17: config findings hold a path, kind, class and line; never a hash or a value.
-    findings.extend(config::findings(
-        &config,
-        &config_baseline,
-        config_unread.as_ref(),
-        &mut scanner.gaps,
-    ));
+    let recorded = (baseline.config == Section::Loaded).then_some(stored);
+    findings.extend(config::findings(&config, recorded, &mut scanner.gaps));
     // #19: unpinned MCP launches and advisory matches name a server and a file only.
     findings.extend(mcp::findings(&config.mcp));
     // #18: a harness agentdog cannot read logs for is a named coverage gap.
@@ -362,9 +410,7 @@ pub fn run(
         allow,
         baseline,
         config,
-        config_baseline,
         skill_files,
-        files_baseline,
         folders: compared.verdicts,
         findings,
         adapter_gaps,
@@ -411,7 +457,7 @@ pub fn config_check(
         .ok_or("HOME is unset or not an absolute path")?;
     let file = state_dir.join(baseline::FILE_NAME);
     // #73: a baseline that cannot be written is named, not left out.
-    let mut missing = fsx::Reason::NotInBaseline;
+    let mut unwritten = None;
     if !file.exists() {
         let mut roots = default_roots(env, &[Kind::Skills, Kind::Npm, Kind::Bin, Kind::Allow]);
         roots.push((Kind::Config, home.clone()));
@@ -421,8 +467,8 @@ pub fn config_check(
             roots,
             state_dir: Some(state_dir.to_path_buf()),
         };
-        if let BaselineState::FirstRun(Err(r)) = run(&opts, Limits::default(), env)?.baseline {
-            missing = r;
+        if let Section::FirstRun(Err(r)) = run(&opts, Limits::default(), env)?.baseline.skills {
+            unwritten = Some(r);
         }
     }
     let config_roots: Vec<Root> = std::iter::once(home)
@@ -440,25 +486,18 @@ pub fn config_check(
     let policy = fsx::Policy::new(allowed, project::deny_paths(env));
     let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
     let scan = config::scan(&mut scanner, config_roots, Vec::new(), &policy, true);
-    let (mut unread, mut failed) = (None, None);
-    let state = match baseline::load(state_dir) {
-        baseline::Loaded::Present(baseline::Stored {
-            config: Some(c), ..
-        }) => {
-            unread = c.unread;
-            BaselineState::Present(c.files)
-        }
-        baseline::Loaded::Unreadable(r) => {
-            failed = Some(r);
-            BaselineState::Unreadable(r)
-        }
+    let (stored, failed) = match baseline::load(state_dir) {
+        baseline::Loaded::Present(s, _) if s.config.is_some() => (Some(s), None),
+        baseline::Loaded::Unreadable(r) => (None, Some(r)),
         // Not written, or written before config tracking.
-        _ => {
-            failed = Some(missing);
-            BaselineState::NotConfigured
-        }
+        _ => (None, Some(unwritten.unwrap_or(fsx::Reason::NotInBaseline))),
     };
-    let mut findings = config::findings(&scan, &state, unread.as_ref(), &mut scanner.gaps);
+    // #75: in place and compared with, but a step after that failed.
+    let unsynced = unwritten.filter(|_| stored.is_some());
+    scanner
+        .gaps
+        .extend(unsynced.map(|r| scan::Gap::new(file.clone(), r)));
+    let mut findings = config::findings(&scan, stored.as_ref(), &mut scanner.gaps);
     findings.extend(mcp::findings(&scan.mcp));
     // #8: the MCP baseline update is committed by the caller after a durable append.
     let drift = mcp::drift::check(state_dir, &scan.mcp, repos, tool_files, env);
@@ -472,44 +511,41 @@ pub fn config_check(
 }
 
 /// The JSON status of a baseline section; `count` names the entry count when loaded.
-fn state_json<V>(state: &BaselineState<V>, count: &str) -> Value {
+fn state_json(state: Section, count: (&str, usize)) -> Value {
     match state {
-        BaselineState::NotConfigured => json!({"status": "not_configured"}),
-        BaselineState::FirstRun(w) => json!({"status": "first_run", "written": w.is_ok()}),
-        BaselineState::Present(s) => {
+        Section::NotConfigured => json!({"status": "not_configured"}),
+        Section::FirstRun(w) => json!({"status": "first_run", "written": w.is_ok()}),
+        Section::Loaded => {
             let mut v = json!({"status": "loaded"});
-            // #73: a key ending in `/` marks what did not fit; it is not an entry.
-            v[count] = json!(s.keys().filter(|k| !k.ends_with('/')).count());
+            v[count.0] = json!(count.1);
             v
         }
-        BaselineState::Unreadable(r) => json!({"status": "unreadable", "reason": r.as_str()}),
+        Section::Unreadable(r) => json!({"status": "unreadable", "reason": r.as_str()}),
     }
 }
 
-/// Skill canonical path to hash, for skills that have a hash.
-fn skill_hashes(items: &BTreeMap<(ItemKind, PathBuf), Item>) -> baseline::Skills {
-    items
-        .values()
-        .filter(|i| i.kind == ItemKind::Skill)
-        .filter_map(|i| Some((skill_files::skill_key(&i.path), i.content_hash.clone()?)))
-        .collect()
+/// One gap of the report; `count` only when it stands for paths it cannot name (#75).
+fn gap_json(g: &scan::Gap) -> Value {
+    let mut v = json!({"path": g.path.to_string_lossy(), "reason": g.reason.as_str()});
+    if let Some(n) = g.count {
+        v["count"] = json!(n);
+    }
+    v
 }
 
 /// A skill's `SKILL.md` provenance against the baseline.
-fn provenance(
-    item: &Item,
-    baseline: &BaselineState,
-    files: &BaselineState<baseline::Folder>,
-) -> &'static str {
-    match baseline {
-        BaselineState::NotConfigured => "unrecorded",
-        BaselineState::FirstRun(_) => "first_run",
-        BaselineState::Unreadable(_) => "unknown",
-        BaselineState::Present(skills) => {
+fn provenance(item: &Item, baseline: &Baseline) -> &'static str {
+    match baseline.skills {
+        Section::NotConfigured => "unrecorded",
+        Section::FirstRun(_) => "first_run",
+        Section::Unreadable(_) => "unknown",
+        Section::Loaded => {
+            let stored = &baseline.stored;
             let key = skill_files::skill_key(&item.path);
-            match (&item.content_hash, skills.get(&key)) {
+            let old = stored.skills.get(&key);
+            match (&item.content_hash, old.and_then(|s| s.hash.as_ref())) {
                 (None, _) => "unknown",
-                (Some(_), None) if skill_files::unrecorded(files, &key) => "unknown",
+                (Some(_), None) if baseline.unread.contains(&key) => "unknown",
                 (Some(_), None) => "new_since_baseline",
                 (Some(h), Some(b)) if h == b => "baseline",
                 (Some(_), Some(_)) => "changed_since_baseline",
@@ -522,12 +558,11 @@ fn provenance(
 /// every other file in the folder was read, now and in the baseline, and matches too.
 fn skill_provenance(
     item: &Item,
-    baseline: &BaselineState,
-    files: &BaselineState<baseline::Folder>,
+    baseline: &Baseline,
     folder: Option<skill_files::Verdict>,
 ) -> &'static str {
     use skill_files::Verdict;
-    match (provenance(item, baseline, files), folder) {
+    match (provenance(item, baseline), folder) {
         ("baseline" | "unknown", Some(Verdict::Changed)) => "changed_since_baseline",
         ("baseline", Some(Verdict::Same)) => "baseline",
         ("baseline", Some(Verdict::FirstRun)) => "first_run",
@@ -537,11 +572,7 @@ fn skill_provenance(
 }
 
 /// Advisory matches for packages, provenance findings for skills.
-fn findings(
-    scanner: &Scanner,
-    baseline: &BaselineState,
-    files: &BaselineState<baseline::Folder>,
-) -> Vec<Value> {
+fn findings(scanner: &Scanner, baseline: &Baseline) -> Vec<Value> {
     let mut out = Vec::new();
     for item in scanner.items.values() {
         let path = item.path.to_string_lossy();
@@ -557,18 +588,19 @@ fn findings(
                 }
             }
             ItemKind::Skill => {
-                let rule = match provenance(item, baseline, files) {
+                let rule = match provenance(item, baseline) {
                     "new_since_baseline" => "skill.unknown_provenance",
                     "changed_since_baseline" => "skill.changed_since_baseline",
                     _ => continue,
                 };
-                let BaselineState::Present(skills) = baseline else {
-                    continue;
-                };
+                let old = baseline
+                    .stored
+                    .skills
+                    .get(&skill_files::skill_key(&item.path));
                 out.push(json!({
                     "rule": rule, "severity": "medium", "name": item.name, "path": path,
                     "content_hash": item.content_hash,
-                    "baseline_hash": skills.get(&skill_files::skill_key(&item.path)),
+                    "baseline_hash": old.and_then(|s| s.hash.as_ref()),
                 }));
             }
             ItemKind::CliLauncher => {}
@@ -644,7 +676,21 @@ impl Report {
     }
 
     fn baseline_json(&self) -> Value {
-        state_json(&self.baseline, "skills")
+        let skills = self.baseline.stored.skills.values();
+        let hashed = skills.filter(|s| s.hash.is_some()).count();
+        state_json(self.baseline.skills, ("skills", hashed))
+    }
+
+    fn config_baseline_json(&self) -> Value {
+        let config = self.baseline.stored.config.as_ref();
+        let files = config.map_or(0, |c| c.files.len());
+        state_json(self.baseline.config, ("files", files))
+    }
+
+    fn files_baseline_json(&self) -> Value {
+        let skills = self.baseline.stored.skills.values();
+        let recorded = skills.filter(|s| s.files.is_some()).count();
+        state_json(self.baseline.files, ("skills", recorded))
     }
 
     fn item_json(&self, item: &Item) -> Value {
@@ -665,12 +711,7 @@ impl Report {
             ItemKind::Skill => {
                 let key = skill_files::skill_key(&item.path);
                 let verdict = self.folders.get(&key).copied();
-                v["provenance"] = json!(skill_provenance(
-                    item,
-                    &self.baseline,
-                    &self.files_baseline,
-                    verdict
-                ));
+                v["provenance"] = json!(skill_provenance(item, &self.baseline, verdict));
                 if let Some(f) = self.skill_files.get(&key) {
                     v["files"] = json!({"hashed": f.files.len(), "complete": f.unread.is_empty()});
                 }
@@ -726,14 +767,12 @@ impl Report {
                 "unresolved": unresolved},
             "items": s.items.values().map(|i| self.item_json(i)).collect::<Vec<_>>(),
             "findings": self.findings,
-            "gaps": s.gaps.iter().map(|g| json!({"path": g.path.to_string_lossy(),
-                "reason": g.reason.as_str()})).collect::<Vec<_>>(),
+            "gaps": s.gaps.iter().map(gap_json).collect::<Vec<_>>(),
         });
         // #17: tracked config files (path and class) and the config baseline status.
-        let config_baseline = state_json(&self.config_baseline, "files");
-        v["config"] = self.config.json(config_baseline);
+        v["config"] = self.config.json(self.config_baseline_json());
         // #70: whether the skill folder files were compared, or recorded this run.
-        v["skill_files"] = json!({"baseline": state_json(&self.files_baseline, "skills")});
+        v["skill_files"] = json!({"baseline": self.files_baseline_json()});
         // #19: each MCP server's harness, file, name, program, package and exact version.
         v["mcp_servers"] = mcp::json(&self.config.mcp);
         // #18: adapter gaps and the planned adapter order, beside `gaps`.
@@ -761,7 +800,7 @@ impl Report {
             self.baseline_json()["status"].as_str().unwrap_or("?")
         );
         // #17: config files tracked, and whether this run recorded their baseline.
-        let config_baseline = state_json(&self.config_baseline, "files");
+        let config_baseline = self.config_baseline_json();
         let _ = writeln!(
             out,
             "config files: {}  config baseline: {}",
@@ -769,7 +808,7 @@ impl Report {
             config_baseline["status"].as_str().unwrap_or("?")
         );
         // #70: says when the skill folder files were recorded, not compared.
-        let files_baseline = state_json(&self.files_baseline, "skills");
+        let files_baseline = self.files_baseline_json();
         let _ = writeln!(
             out,
             "skill files: {}  skill files baseline: {}",
@@ -818,9 +857,11 @@ impl Report {
         for g in &s.gaps {
             let _ = writeln!(
                 out,
-                "GAP {} {}",
+                "GAP {} {}{}",
                 g.reason.as_str(),
-                p(&g.path.to_string_lossy())
+                p(&g.path.to_string_lossy()),
+                g.count
+                    .map_or_else(String::new, |n| format!(" ({n} paths)"))
             );
         }
         // #18: name each adapter gap, so a run with no finding never reads as clean.
@@ -946,6 +987,125 @@ mod tests {
         .unwrap();
         let got: Vec<_> = r.scanner.gaps.iter().map(|g| g.reason.as_str()).collect();
         assert_eq!(got, vec!["root_cap"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A skill and a repository in a temp directory, and a lookup for its `HOME`.
+    fn small(tag: &str) -> (PathBuf, Options, impl Fn(&str) -> Option<OsString> + use<>) {
+        let d = std::fs::canonicalize(tmp(tag)).unwrap();
+        for p in ["home", "skills/one", "repo"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        for f in ["skills/one/SKILL.md", "skills/one/run.sh", "repo/CLAUDE.md"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let opts = Options {
+            roots: vec![
+                (Kind::Skills, d.join("skills")),
+                (Kind::Config, d.join("repo")),
+            ],
+            state_dir: Some(d.join("state")),
+            ..Options::default()
+        };
+        let home = d.join("home").into_os_string();
+        (d, opts, move |v: &str| (v == "HOME").then(|| home.clone()))
+    }
+
+    /// #75 (T16): two runs load one v0.8.1 baseline. The first completes it, files are
+    /// changed, and the second tries to publish what it scanned after the change.
+    /// Expected verdict: the second publishes nothing, so a later run names the changes.
+    #[test]
+    fn a_change_between_two_overlapping_runs_is_reported() {
+        let (d, opts, env) = small("overlap");
+        let state = d.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let old = r#"{"schema_version":1,"skills":{}}"#;
+        std::fs::write(state.join(baseline::FILE_NAME), old).unwrap();
+        let baseline::Loaded::Present(_, stamp) = baseline::load(&state) else {
+            panic!("not loaded");
+        };
+        let first = run(&opts, Limits::default(), &env).unwrap();
+        assert_eq!(first.baseline.config, Section::FirstRun(Ok(())));
+        for f in ["skills/one/run.sh", "repo/CLAUDE.md"] {
+            std::fs::write(d.join(f), "changed").unwrap();
+        }
+        // What a first run over the changed files records.
+        let other = Options {
+            state_dir: Some(d.join("other")),
+            ..opts.clone()
+        };
+        run(&other, Limits::default(), &env).unwrap();
+        let baseline::Loaded::Present(late, _) = baseline::load(&d.join("other")) else {
+            panic!("not loaded");
+        };
+        let published = baseline::write(&state, &late, Some(stamp));
+        assert_eq!(published, Ok(baseline::Published::Overtaken));
+        let r = run(&opts, Limits::default(), &env).unwrap();
+        let rules: Vec<_> = r.findings.iter().map(|f| f["rule"].clone()).collect();
+        for rule in ["skill.file_changed", "config.changed"] {
+            assert!(rules.contains(&json!(rule)), "{rules:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #75: another process publishes just before this run does, on a first run and when
+    /// a section is added to an older file.
+    /// Expected verdict: a first run compares with the other baseline, so a difference is
+    /// a finding; a run that adds a section says that it was not written. The other
+    /// process's file stays in both.
+    #[test]
+    fn a_baseline_published_by_another_process_first_stays() {
+        let (d, opts, env) = small("overtaken");
+        run(&opts, Limits::default(), &env).unwrap();
+        let file = d.join("state").join(baseline::FILE_NAME);
+        let theirs = std::fs::read(&file).unwrap();
+        let publish = |file: PathBuf, text: Vec<u8>| {
+            let other = move || {
+                let _ = std::fs::remove_file(&file);
+                std::fs::write(&file, text).unwrap();
+            };
+            baseline::BEFORE_PUBLISH_IN_TEST.set(Some(Box::new(other)));
+        };
+        std::fs::write(d.join("repo/CLAUDE.md"), "changed").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        publish(file.clone(), theirs.clone());
+        let r = run(&opts, Limits::default(), &env).unwrap();
+        let sections = [r.baseline.skills, r.baseline.config, r.baseline.files];
+        assert_eq!(sections, [Section::Loaded; 3]);
+        let rules: Vec<_> = r.findings.iter().map(|f| f["rule"].clone()).collect();
+        assert_eq!(rules, [json!("config.changed")]);
+        assert_eq!(std::fs::read(&file).unwrap(), theirs);
+
+        std::fs::write(&file, r#"{"schema_version":1,"skills":{}}"#).unwrap();
+        publish(file.clone(), theirs.clone());
+        let r = run(&opts, Limits::default(), &env).unwrap();
+        let unwritten = Section::FirstRun(Err(fsx::Reason::ChangedDuringScan));
+        assert_eq!([r.baseline.config, r.baseline.files], [unwritten; 2]);
+        assert_eq!(std::fs::read(&file).unwrap(), theirs);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #75: the baseline is in place but its directory cannot be synced.
+    /// Expected verdict: the inventory says it is not written; the sampler's check names
+    /// it once and compares with the file from then on.
+    #[test]
+    fn an_unsynced_baseline_is_a_named_gap() {
+        let (d, opts, env) = small("unsynced");
+        let state = d.join("state");
+        let file = state.join(baseline::FILE_NAME);
+        baseline::DIR_SYNC_FAILS_IN_TEST.set(true);
+        let r = run(&opts, Limits::default(), &env).unwrap();
+        assert_eq!(r.baseline_json()["written"], false);
+        assert_eq!(r.gap_list(), [(file.clone(), "io_error")]);
+        std::fs::remove_file(&file).unwrap();
+        let repos = [d.join("repo")];
+        let gap = (file.to_string_lossy().into_owned(), "io_error");
+        for want in [BTreeMap::from([(gap, 1)]), BTreeMap::new()] {
+            let check = config_check(&state, &repos, &[], &env).unwrap();
+            assert_eq!(check.gaps, want);
+            assert_eq!(check.no_baseline, None);
+        }
+        baseline::DIR_SYNC_FAILS_IN_TEST.set(false);
         let _ = std::fs::remove_dir_all(&d);
     }
 
