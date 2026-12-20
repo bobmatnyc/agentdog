@@ -2186,3 +2186,57 @@ fn config_files_with_undecodable_names_are_checked() {
     let reasons: Vec<String> = gap_reasons(&r).into_iter().map(|g| g.1).collect();
     assert_eq!(reasons, vec!["not_in_baseline"; 2]);
 }
+
+/// #73: a file name of 255 bytes that takes about 1,400 in JSON: control characters and
+/// a few of three bytes each.
+fn long_name(i: usize) -> String {
+    format!("{i:04}{}{}", "\u{4e00}".repeat(8), "\u{1}".repeat(227))
+}
+
+/// #73: the size of the stored baseline, which must be one `agentdog` loads.
+fn baseline_size(state: &Path) -> u64 {
+    let file = state.join("inventory-baseline.json");
+    let size = std::fs::metadata(file).expect("the baseline is written");
+    assert!(size.len() <= 4 * 1024 * 1024);
+    size.len()
+}
+
+/// #73: 1,410 skills with long names in six roots, whose paths alone pass the baseline's
+/// size cap, beside a skill with 100 files.
+/// Expected verdict: the baseline is written; a change in the other skill is named; a
+/// skill that did not fit is a `not_in_baseline` gap, not a new skill, and a new skill
+/// beside the other one is still reported.
+#[test]
+fn skills_too_large_for_the_baseline_cost_no_other_skill() {
+    let l = Layout::new("skill-fit");
+    let d = l.skill("helper", "---\nname: helper\n---\n");
+    for i in 0..100 {
+        repo_file(&d, &format!("scripts/run{i:03}.sh"), "one");
+    }
+    let many: Vec<PathBuf> = (0..6).map(|i| l.t.dir(&format!("many{i}"))).collect();
+    for root in &many {
+        for i in 0..235 {
+            repo_file(&root.join(long_name(i)), "SKILL.md", "x");
+        }
+    }
+    let mut args: Vec<&Path> = vec![&l.state, &l.skills];
+    args.extend(many.iter().map(PathBuf::as_path));
+    let mut flags = vec!["--state-dir"];
+    flags.resize(args.len(), "--skill-root");
+    let scan = || inventory(&l.t.0, &args, &flags).1;
+    let first = scan();
+    assert_eq!(first["baseline"]["written"], true);
+    baseline_size(&l.state);
+    let lost = gap_reasons(&first);
+    assert!(!lost.is_empty() && lost.iter().all(|g| g.1 == "over_size_cap"));
+    repo_file(&d, "scripts/run050.sh", "two");
+    l.skill("fresh", "---\nname: fresh\n---\n");
+    let r = scan();
+    assert_eq!(
+        rules(&r),
+        vec!["skill.unknown_provenance", "skill.file_changed"]
+    );
+    let gaps = gap_reasons(&r);
+    assert_eq!(gaps.len(), lost.len());
+    assert!(gaps.iter().all(|g| g.1 == "not_in_baseline"));
+}

@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::BaselineState;
-use super::baseline::{Folder, SkillFiles};
+use super::baseline::{Folder, REST, SkillFiles, Skills};
+use super::fit::{Form, Owner};
 use super::fsx::{self, EntryType, Reason};
 use super::scan::{Gap, ItemKind, Scanner};
 
@@ -85,6 +86,47 @@ pub fn scan(scanner: &mut Scanner) -> SkillFiles {
         }
     }
     roots.iter().map(|r| skill_key(r)).zip(folders).collect()
+}
+
+/// The `skill_files` key that says the skills in `skill`'s directory were not all
+/// recorded. No skill key ends in `/`.
+fn mark(skill: &str) -> String {
+    let path = key_path(skill);
+    format!("{}/", skill_key(path.parent().unwrap_or(Path::new("/"))))
+}
+
+/// #73: true for a skill the baseline lacks because it did not fit, or may have.
+pub(super) fn unrecorded(baseline: &BaselineState<Folder>, skill: &str) -> bool {
+    let BaselineState::Present(b) = baseline else {
+        return false;
+    };
+    !b.contains_key(skill) && (b.contains_key(REST) || b.contains_key(&mark(skill)))
+}
+
+/// Every skill folder for a new baseline: with its files, or as not read (#73). `hashes`
+/// are the `SKILL.md` hashes to record with it, `None` when the baseline has its own.
+pub(super) fn owners(hashes: Option<&Skills>, folders: &SkillFiles) -> Vec<Owner> {
+    let all = folders.iter().map(|(skill, folder)| {
+        let path = key_path(skill);
+        let hash = hashes.and_then(|h| h.get(skill));
+        let form = |folder: &Folder, lost| {
+            let hash = hash.map(|h| ("skills", skill.clone(), json!(h)));
+            let files = ("skill_files", skill.clone(), folder.json());
+            Form {
+                puts: hash.into_iter().chain([files]).collect(),
+                lost,
+            }
+        };
+        Owner {
+            mark: hashes.map(|_| ("skill_files", mark(skill), Folder::all_unread().json())),
+            forms: vec![
+                form(&Folder::all_unread(), vec![path.clone()]),
+                form(folder, Vec::new()),
+            ],
+            path,
+        }
+    });
+    all.collect()
 }
 
 /// Records a path that was not read: a gap in the report, and an unread entry that keeps
