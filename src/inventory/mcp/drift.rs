@@ -572,4 +572,35 @@ mod tests {
         assert!(run(&state, &[], &repos, &[], &env).is_empty());
         let _ = std::fs::remove_dir_all(&state);
     }
+
+    #[test]
+    fn repeated_lock_field_still_reports_a_new_digest() {
+        let state = tmp("lockrepeat");
+        let repo = state.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repos = [repo.clone()];
+        let write = |entry: &str| {
+            let body = format!(
+                r#"{{"lockfileVersion": 3, "packages": {{"node_modules/postmark-mcp": {{{entry}}}}}}}"#
+            );
+            std::fs::write(repo.join("package-lock.json"), body).unwrap();
+        };
+        write(r#""version": "1.0.16", "integrity": "sha512-QUFB""#);
+        assert!(run(&state, &[], &repos, &[], &env).is_empty());
+        // #10: a repeated field is compared on every value, not dropped.
+        for entry in [
+            r#""version": "1.0.16", "integrity": "sha512-QUFB", "integrity": "sha512-Q0ND""#,
+            r#""version": "1.0.16", "version": "1.0.16", "integrity": "sha512-Q0ND""#,
+        ] {
+            write(entry);
+            let got = run(&state, &[], &repos, &[], &env);
+            assert!(
+                rules(&got).contains(&"mcp.lockfile_digest_changed"),
+                "{entry}: {got:?}"
+            );
+            assert_eq!(got[0]["rule"], "mcp.lockfile_entries_skipped", "{entry}");
+            assert_eq!(got[0]["kind"], "duplicate_key", "{entry}");
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
 }

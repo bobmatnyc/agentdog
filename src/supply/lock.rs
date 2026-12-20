@@ -141,10 +141,11 @@ pub struct Lock {
 }
 
 /// The host of a URL `resolved` value, without user info; the MCP drift baseline holds
-/// this exact form (#8).
+/// this exact form (#8). The authority ends at the first `/`, `?`, `#` or `\`.
 pub fn registry_host(resolved: &str) -> Option<String> {
     let rest = resolved.split_once("://")?.1;
-    let authority = rest.split('/').next()?;
+    // #10: `https://evil.example#@registry.npmjs.org/` is fetched from evil.example.
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
     Some(authority.rsplit('@').next()?.to_ascii_lowercase())
 }
 
@@ -292,7 +293,8 @@ fn entry(lx: &mut Lexer, acc: &mut Acc, key: Option<String>) -> R<()> {
         integrity: None,
         flags: Flags::default(),
     };
-    let mut resolved = None;
+    // #10: every value of a repeated field is kept, so a twin cannot hide one.
+    let (mut versions, mut resolveds, mut integrities) = (Vec::new(), Vec::new(), Vec::new());
     let (mut seen, mut twice) = (0u16, false);
     if lx.open(b'{', b'}')? {
         loop {
@@ -306,16 +308,17 @@ fn entry(lx: &mut Lexer, acc: &mut Acc, key: Option<String>) -> R<()> {
                 seen |= 1 << i;
             }
             match i {
-                Some(0) => e.version = text(lx, acc)?,
-                Some(1) => resolved = text(lx, acc)?,
-                Some(2) => e.integrity = text(lx, acc)?,
-                Some(3) => e.flags.link = lx.flag()?,
-                Some(4) => e.flags.in_bundle = lx.flag()?,
-                Some(5) => e.flags.has_install_script = lx.flag()?,
-                Some(6) => e.flags.dev = lx.flag()?,
-                Some(7) => e.flags.optional = lx.flag()?,
-                Some(8) => e.flags.dev_optional = lx.flag()?,
-                Some(9) => e.flags.peer = lx.flag()?,
+                Some(0) => versions.push(text(lx, acc)?),
+                Some(1) => resolveds.push(text(lx, acc)?),
+                Some(2) => integrities.push(text(lx, acc)?),
+                // #10: a repeated flag is set when any of its values is `true`.
+                Some(3) => e.flags.link |= lx.flag()?,
+                Some(4) => e.flags.in_bundle |= lx.flag()?,
+                Some(5) => e.flags.has_install_script |= lx.flag()?,
+                Some(6) => e.flags.dev |= lx.flag()?,
+                Some(7) => e.flags.optional |= lx.flag()?,
+                Some(8) => e.flags.dev_optional |= lx.flag()?,
+                Some(9) => e.flags.peer |= lx.flag()?,
                 _ => lx.skip(4)?,
             }
             if !lx.more(b'}')? {
@@ -323,19 +326,38 @@ fn entry(lx: &mut Lexer, acc: &mut Acc, key: Option<String>) -> R<()> {
             }
         }
     }
-    // A field given twice has no one value; the entry is named, not guessed.
+    // #10: a field given twice is named, and the entry is compared once per value.
     if twice {
         acc.gap(Reason::DuplicateKey);
-        return Ok(());
     }
     // Both entries of a duplicate key are kept, so a benign twin cannot hide the other.
     if !acc.seen.insert(e.location.clone()) {
         acc.gap(Reason::DuplicateKey);
     }
-    e.host = resolved.as_deref().and_then(registry_host);
-    e.origin = origin(e.flags.link, resolved.as_deref());
-    acc.entries.push(e);
+    let n = versions
+        .len()
+        .max(resolveds.len())
+        .max(integrities.len())
+        .max(1);
+    for i in 0..n {
+        if acc.entries.len() >= MAX_ENTRIES {
+            acc.gap(Reason::EntryCap);
+            break;
+        }
+        let resolved = nth(&resolveds, i);
+        let mut v = e.clone();
+        v.version = nth(&versions, i);
+        v.integrity = nth(&integrities, i);
+        v.host = resolved.as_deref().and_then(registry_host);
+        v.origin = origin(v.flags.link, resolved.as_deref());
+        acc.entries.push(v);
+    }
     Ok(())
+}
+
+/// #10: value `i` of a repeated field, or its last value when it has fewer.
+fn nth(values: &[Option<String>], i: usize) -> Option<String> {
+    values.get(i).or(values.last()).cloned().flatten()
 }
 
 /// A kept string field: `None` when not a string, or over `MAX_VALUE` (named).

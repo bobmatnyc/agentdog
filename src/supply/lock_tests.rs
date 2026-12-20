@@ -172,8 +172,15 @@ fn duplicate_keys_keep_both_entries() {
         .iter()
         .map(|e| (e.location.as_str(), e.version.as_deref().unwrap_or("")))
         .collect();
-    let pm = "node_modules/postmark-mcp";
-    assert_eq!(got, vec![(pm, "1.0.16"), (pm, "1.0.15"), (pm, "1.0.14")]);
+    let (pm, x) = ("node_modules/postmark-mcp", "node_modules/x");
+    let want = [
+        (pm, "1.0.16"),
+        (pm, "1.0.15"),
+        (x, "1.0.0"),
+        (x, "2.0.0"),
+        (pm, "1.0.14"),
+    ];
+    assert_eq!(got, want);
     // Two repeated entry keys, the second `packages`, and the repeated field.
     assert_eq!(lock.gaps, BTreeMap::from([(Reason::DuplicateKey, 4)]));
 }
@@ -292,4 +299,60 @@ fn unreadable_documents_are_one_reason() {
     let lock = read(ok).unwrap();
     assert_eq!(lock.entries[0].name.as_deref(), Some("a"));
     assert_eq!(lock.entries[0].version.as_deref(), Some("1.0.0\t\u{1f600}"));
+}
+
+#[test]
+fn repeated_field_is_compared_on_every_value() {
+    let body = r#"{"lockfileVersion": 3, "packages": {"node_modules/a": {"version": "1.0.0",
+        "integrity": "sha512-QQ==", "integrity": "sha512-Qg==", "integrity": "sha512-Qw==",
+        "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz", "dev": true, "dev": false}}}"#;
+    let lock = read(body).unwrap();
+    let got: Vec<(Option<&str>, Option<&str>, Option<&str>, bool)> = lock
+        .entries
+        .iter()
+        .map(|e| {
+            let (v, i) = (e.version.as_deref(), e.integrity.as_deref());
+            (v, i, e.host.as_deref(), e.flags.dev)
+        })
+        .collect();
+    let host = Some("registry.npmjs.org");
+    let want = ["sha512-QQ==", "sha512-Qg==", "sha512-Qw=="]
+        .map(|i| (Some("1.0.0"), Some(i), host, true))
+        .to_vec();
+    assert_eq!(got, want);
+    assert_eq!(lock.gaps, BTreeMap::from([(Reason::DuplicateKey, 1)]));
+}
+
+#[test]
+fn registry_host_ends_at_any_url_delimiter() {
+    let cases = [
+        (
+            "https://evil.example#@registry.npmjs.org/a/-/a-1.tgz",
+            Some("evil.example"),
+        ),
+        (
+            "https://evil.example?@registry.npmjs.org/a/-/a-1.tgz",
+            Some("evil.example"),
+        ),
+        (
+            "https://evil.example\\@registry.npmjs.org/a/-/a-1.tgz",
+            Some("evil.example"),
+        ),
+        (
+            "https://registry.npmjs.org?token=x",
+            Some("registry.npmjs.org"),
+        ),
+        (
+            "https://registry.npmjs.org#frag",
+            Some("registry.npmjs.org"),
+        ),
+        (
+            "https://u:p@Registry.NPMJS.org/a/-/a-1.tgz",
+            Some("registry.npmjs.org"),
+        ),
+        ("registry.npmjs.org/a", None),
+    ];
+    for (url, want) in cases {
+        assert_eq!(registry_host(url).as_deref(), want, "{url}");
+    }
 }
