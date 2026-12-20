@@ -1001,3 +1001,42 @@ fn unreadable_files_take_nothing_from_another_owner() {
         assert_eq!(v["gaps"].as_array().unwrap().len(), shut.len());
     }
 }
+
+/// #80 (b, guard): the 16th of the bytes kept for new owners is not lent. Known owners
+/// share 2,400 of 2,560 bytes here, as they share 240 of 256 MiB.
+/// Expected verdict: three known skills of 800 bytes are read whole. At 820 bytes each,
+/// which fits the total and not their part, one file is a `byte_budget` gap that names
+/// it. A new skill changes nothing about that and is read from the reserve. A change in
+/// the file that is not read stays a gap, and one in a file that is read is named.
+#[test]
+fn known_bytes_over_their_part_are_named_gaps() {
+    let limits = Limits {
+        max_bytes: 2_560,
+        ..full()
+    };
+    for (size, cut) in [(799, false), (819, true)] {
+        let mut t = Case::new(&format!("reserve-{size}"));
+        t.root(Kind::Skills, "skills");
+        for name in ["a", "b", "c"] {
+            t.file(format!("skills/{name}/SKILL.md"), "x");
+            t.file(format!("skills/{name}/tool"), &"x".repeat(size));
+        }
+        let path = |name: &str| t.dir.join(format!("skills/{name}/tool"));
+        let want: Vec<PathBuf> = cut.then(|| path("a")).into_iter().collect();
+        assert_eq!(gaps(&t.run(limits), "byte_budget"), want);
+        let new = t.skill("skills/new", 9);
+        for name in ["a", "b"] {
+            std::fs::write(path(name), "y".repeat(size)).unwrap();
+        }
+        let v = t.run(limits);
+        assert_eq!(gaps(&v, "byte_budget"), want);
+        assert_eq!(v["gaps"].as_array().unwrap().len(), want.len());
+        let read = if cut {
+            vec![path("b")]
+        } else {
+            vec![path("a"), path("b")]
+        };
+        assert_eq!(named(&v, "skill.file_changed"), read);
+        assert_eq!(named(&v, "skill.unknown_provenance"), [new]);
+    }
+}
