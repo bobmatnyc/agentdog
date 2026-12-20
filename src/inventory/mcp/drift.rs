@@ -13,24 +13,31 @@
 //! `integrity` digest and registry host of `resolved` for each MCP-server entry of an
 //! enrolled repository's `package-lock.json` (`mcp.lockfile_digest_changed` for a new
 //! digest at the same version, `mcp.lockfile_publisher_changed` for another registry;
-//! a version change is recorded as the new baseline). The update is returned as
+//! a version change is recorded as the new baseline). The lock file is read by
+//! `supply::lock` (#10); a lock file that cannot be read or parsed is
+//! `mcp.lockfile_unreadable` with its reason, and entries the reader skipped are
+//! `mcp.lockfile_entries_skipped` per reason. The update is returned as
 //! `Pending` and written only after the caller stores the findings. A drifted entry keeps its
 //! baseline value, so it is reported until the operator deletes the baseline file.
 //! No hash, digest or argument appears in a finding.
 //! Test: `launch_drift_is_reported_once_recorded`, `tool_definitions_drift_by_hash`,
-//! `lockfile_mcp_entries_compare_digest_and_registry`.
+//! `lockfile_mcp_entries_compare_digest_and_registry`,
+//! `unparsable_or_v1_lock_is_a_named_gap`, `linked_or_hard_linked_lock_is_a_named_gap`.
 // See #8
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 
 use super::Server;
 use crate::event::sha256_hex;
-use crate::inventory::fsx::{self, Policy};
-use crate::inventory::project::{deny_paths, read_bounded};
+use crate::inventory::fsx::{self, Policy, Reason};
+use crate::inventory::project::{deny_paths, read_file};
+use crate::supply::lock;
 
 /// Largest baseline, tools file or lockfile read.
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -192,11 +199,18 @@ fn is_mcp_package(name: &str, configured: &BTreeSet<&str>) -> bool {
             .is_some_and(|n| n.split(['-', '_', '.']).any(|seg| seg == "mcp"))
 }
 
-/// Registry host of a `resolved` URL, without user info.
-fn registry(resolved: &str) -> Option<String> {
-    let rest = resolved.split_once("://")?.1;
-    let authority = rest.split('/').next()?;
-    Some(authority.rsplit('@').next()?.to_ascii_lowercase())
+/// #10: `package-lock.json` of `repo` through `policy`, `Ok(None)` when absent. One with
+/// more than one hard link is refused: its bytes may live under a denied path.
+fn read_lock(repo: &Path, policy: &Policy) -> Result<Option<Vec<u8>>, Reason> {
+    let f = match fsx::open_manifest(repo, OsStr::new("package-lock.json"), policy) {
+        Ok(f) => f,
+        Err(Reason::Dangling) => return Ok(None),
+        Err(r) => return Err(r),
+    };
+    if f.metadata().map_err(|e| Reason::from_io(&e))?.nlink() > 1 {
+        return Err(Reason::HardLinked);
+    }
+    read_file(f, MAX_BYTES).map(Some)
 }
 
 /// Lockfile comparison per enrolled repository.
@@ -213,33 +227,47 @@ fn lockfiles(
         .collect();
     for repo in repos {
         let lock_path = repo.join("package-lock.json");
-        let body = match read_bounded(repo, "package-lock.json", policy, MAX_BYTES) {
+        let unreadable = |kind: &str| {
+            let mut f = finding("mcp.lockfile_unreadable", "low");
+            f["path"] = json!(lock_path.to_string_lossy());
+            f["kind"] = json!(kind);
+            f
+        };
+        let body = match read_lock(repo, policy) {
             Ok(Some(b)) => b,
             Ok(None) => continue,
             Err(r) => {
-                let mut f = finding("mcp.lockfile_unreadable", "low");
-                f["path"] = json!(lock_path.to_string_lossy());
-                f["kind"] = json!(r.as_str());
-                out.push(f);
+                out.push(unreadable(r.as_str()));
                 continue;
             }
         };
-        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-            continue;
+        // #10: a lock file that does not parse, or is not version 2 or 3, is named.
+        let parsed = match lock::parse(&body, Instant::now() + lock::TIME_BUDGET) {
+            Ok(l) => l,
+            Err(r) => {
+                out.push(unreadable(r.as_str()));
+                continue;
+            }
         };
-        for (key, entry) in v["packages"].as_object().into_iter().flatten() {
-            let Some((_, name)) = key.rsplit_once("node_modules/") else {
+        // #10: an entry the reader skipped could be an MCP server's; named per reason.
+        for (reason, count) in &parsed.gaps {
+            let mut f = finding("mcp.lockfile_entries_skipped", "low");
+            f["path"] = json!(lock_path.to_string_lossy());
+            f["kind"] = json!(reason.as_str());
+            f["count"] = json!(count);
+            out.push(f);
+        }
+        for e in &parsed.entries {
+            let Some(name) = e.name.as_deref() else {
                 continue;
             };
             if !is_mcp_package(name, &configured) {
                 continue;
             }
-            let field = |k: &str| entry.get(k).and_then(Value::as_str);
             let now = json!({
-                "version": field("version"), "integrity": field("integrity"),
-                "registry": field("resolved").and_then(registry),
+                "version": e.version, "integrity": e.integrity, "registry": e.host,
             });
-            let id = format!("{}#{key}", lock_path.to_string_lossy());
+            let id = format!("{}#{}", lock_path.to_string_lossy(), e.location);
             let Some(old) = b.lock.get(&id) else {
                 b.lock.insert(id, now);
                 continue;
@@ -478,6 +506,70 @@ mod tests {
         );
         let dump = Value::Array(got).to_string();
         assert!(!dump.contains("pw") && !dump.contains("sha512"), "{dump}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn unparsable_or_v1_lock_is_a_named_gap() {
+        let state = tmp("lockgap");
+        let repo = state.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repos = [repo.clone()];
+        let v1 = json!({"lockfileVersion": 1,
+            "dependencies": {"postmark-mcp": {"version": "1.0.16"}}});
+        let bare = json!({"packages": {"node_modules/postmark-mcp": {"version": "1.0.16"}}});
+        let cases = [
+            ("{".to_string(), "invalid_manifest"),
+            (v1.to_string(), "unsupported_lockfile_version"),
+            (bare.to_string(), "unsupported_lockfile_version"),
+        ];
+        for (body, kind) in &cases {
+            std::fs::write(repo.join("package-lock.json"), body).unwrap();
+            let got = run(&state, &[], &repos, &[], &env);
+            assert_eq!(rules(&got), vec!["mcp.lockfile_unreadable"], "{body}");
+            assert_eq!(got[0]["kind"], *kind, "{body}");
+        }
+        // An entry the reader skips is named; the readable MCP entry is still recorded.
+        let body = json!({"lockfileVersion": 3, "packages": {
+            "node_modules/x/../node_modules/evil-mcp": {"version": "1.0.0"},
+            "node_modules/postmark-mcp": {"version": "1.0.16", "integrity": "sha512-QQ=="}}});
+        std::fs::write(repo.join("package-lock.json"), body.to_string()).unwrap();
+        let got = run(&state, &[], &repos, &[], &env);
+        assert_eq!(rules(&got), vec!["mcp.lockfile_entries_skipped"]);
+        let kind = (got[0]["kind"].as_str(), got[0]["count"].as_u64());
+        assert_eq!(kind, (Some("invalid_name"), Some(1)));
+        let file = state.join(crate::state::MCP_BASELINE_FILE);
+        let baseline = std::fs::read_to_string(file).unwrap();
+        assert!(baseline.contains("node_modules/postmark-mcp"), "{baseline}");
+        assert!(!baseline.contains("evil-mcp"), "{baseline}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn linked_or_hard_linked_lock_is_a_named_gap() {
+        let state = tmp("locklink");
+        let repo = state.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let real = state.join("real.json");
+        std::fs::write(&real, r#"{"lockfileVersion": 3, "packages": {}}"#).unwrap();
+        let lock = repo.join("package-lock.json");
+        let repos = [repo.clone()];
+        let kind = || {
+            let got = run(&state, &[], &repos, &[], &env);
+            assert_eq!(rules(&got), vec!["mcp.lockfile_unreadable"]);
+            got[0]["kind"].as_str().unwrap().to_string()
+        };
+        std::os::unix::fs::symlink(&real, &lock).unwrap();
+        assert_eq!(kind(), "linked_manifest");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::hard_link(&real, &lock).unwrap();
+        assert_eq!(kind(), "hard_linked");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert_eq!(kind(), "not_regular_file");
+        std::fs::remove_dir(&lock).unwrap();
+        std::fs::copy(&real, &lock).unwrap();
+        assert!(run(&state, &[], &repos, &[], &env).is_empty());
         let _ = std::fs::remove_dir_all(&state);
     }
 }

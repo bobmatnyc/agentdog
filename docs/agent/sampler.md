@@ -100,6 +100,8 @@ MCP drift (research gap 3) uses `mcp-baseline.json`. A first sighting is recorde
 
 An MCP-server lockfile entry is a package that a configured server launches, an `@modelcontextprotocol/` package, or a name with an `mcp` segment.
 
+The lockfile reader (#10) reads `package-lock.json` versions 2 and 3 only, in one pass, keeping per entry only the version, `integrity`, the registry host and the flags. A lockfile it cannot use is `mcp.lockfile_unreadable` (low) with `kind`: the reasons of a config path for a linked, hard-linked, oversized or unreadable file, `invalid_manifest` when it is not JSON or nests deeper than 128 levels, `unsupported_lockfile_version` for version 1 or no version, `duplicate_key` for two `lockfileVersion` keys, and `time_budget` past 2 seconds. Entries it skipped are `mcp.lockfile_entries_skipped` (low), one per `kind`, with a `count` that the store does not keep: `invalid_name` (a key with `..`, `.`, an empty segment, a backslash, a leading `/` or non-ASCII text, or a name npm does not publish), `name_too_long` (key over 1,024 bytes, name over 214), `entry_cap` (past 20,000 entries), `duplicate_key` (a key twice; both entries are compared) and `value_too_long` (a version, `resolved` or `integrity` over 2 KiB, dropped). The store keeps one incident per rule and lockfile, so a second `kind` at the same file shows in `agentdog inventory` only.
+
 ## Idle gate
 
 `scripts/sample-usage.sh sample PID CSV [INTERVAL] [DURATION]` records CPU ticks and RSS of a running sampler; `scripts/sample-usage.sh report CSV` prints the average CPU percent of one core and the p95 RSS, then PASS (below 0.5% and 32 MiB) or FAIL. The 24-hour gate run on the Linux test host:

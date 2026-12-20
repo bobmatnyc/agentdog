@@ -64,11 +64,16 @@ pub(super) fn read_bounded(
     policy: &Policy,
     max: u64,
 ) -> Result<Option<Vec<u8>>, Reason> {
-    let f = match fsx::open_manifest(dir, OsStr::new(name), policy) {
-        Ok(f) => f,
-        Err(Reason::Dangling) => return Ok(None),
-        Err(r) => return Err(r),
-    };
+    match fsx::open_manifest(dir, OsStr::new(name), policy) {
+        Ok(f) => read_file(f, max).map(Some),
+        Err(Reason::Dangling) => Ok(None),
+        Err(r) => Err(r),
+    }
+}
+
+/// Reads an open file with a size cap.
+// #10: shared with the lock file reader, which checks the link count first.
+pub(super) fn read_file(f: std::fs::File, max: u64) -> Result<Vec<u8>, Reason> {
     let mut body = Vec::new();
     f.take(max + 1)
         .read_to_end(&mut body)
@@ -76,7 +81,7 @@ pub(super) fn read_bounded(
     if body.len() as u64 > max {
         return Err(Reason::OverSizeCap);
     }
-    Ok(Some(body))
+    Ok(body)
 }
 
 /// The program name of a command line: the last path component of its first word.
