@@ -367,8 +367,11 @@ pub fn run(
 pub struct ConfigCheck {
     /// Finding objects with names, paths and rule ids only.
     pub findings: Vec<Value>,
-    /// #73: every config path not read or not comparable, as `(path, reason)`.
-    pub gaps: Vec<(String, &'static str)>,
+    /// #73: config paths not read or not comparable: how many, by path and reason. A
+    /// file in a listed directory counts under the directory.
+    pub gaps: BTreeMap<(String, &'static str), u64>,
+    /// #73: why nothing was compared: the baseline file and the reason.
+    pub no_baseline: Option<(String, &'static str)>,
     /// The pending MCP baseline update.
     pub pending: Option<mcp::drift::Pending>,
 }
@@ -396,7 +399,10 @@ pub fn config_check(
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or("HOME is unset or not an absolute path")?;
-    if !state_dir.join(baseline::FILE_NAME).exists() {
+    let file = state_dir.join(baseline::FILE_NAME);
+    // #73: a baseline that cannot be written is named, not left out.
+    let mut missing = fsx::Reason::NotInBaseline;
+    if !file.exists() {
         let mut roots = default_roots(env, &[Kind::Skills, Kind::Npm, Kind::Bin, Kind::Allow]);
         roots.push((Kind::Config, home.clone()));
         roots.extend(repos.iter().map(|r| (Kind::Config, r.clone())));
@@ -405,7 +411,9 @@ pub fn config_check(
             roots,
             state_dir: Some(state_dir.to_path_buf()),
         };
-        run(&opts, Limits::default(), env)?;
+        if let BaselineState::FirstRun(Err(r)) = run(&opts, Limits::default(), env)?.baseline {
+            missing = r;
+        }
     }
     let config_roots: Vec<Root> = std::iter::once(home)
         .chain(repos.iter().cloned())
@@ -422,7 +430,7 @@ pub fn config_check(
     let policy = fsx::Policy::new(allowed, project::deny_paths(env));
     let mut scanner = Scanner::new(Limits::default(), fsx::Policy::default());
     let scan = config::scan(&mut scanner, config_roots, Vec::new(), &policy, true);
-    let mut unread = None;
+    let (mut unread, mut failed) = (None, None);
     let state = match baseline::load(state_dir) {
         baseline::Loaded::Present(baseline::Stored {
             config: Some(c), ..
@@ -430,20 +438,25 @@ pub fn config_check(
             unread = c.unread;
             BaselineState::Present(c.files)
         }
-        baseline::Loaded::Unreadable(r) => BaselineState::Unreadable(r),
-        _ => BaselineState::NotConfigured,
+        baseline::Loaded::Unreadable(r) => {
+            failed = Some(r);
+            BaselineState::Unreadable(r)
+        }
+        // Not written, or written before config tracking.
+        _ => {
+            failed = Some(missing);
+            BaselineState::NotConfigured
+        }
     };
     let mut findings = config::findings(&scan, &state, unread.as_ref(), &mut scanner.gaps);
     findings.extend(mcp::findings(&scan.mcp));
     // #8: the MCP baseline update is committed by the caller after a durable append.
     let drift = mcp::drift::check(state_dir, &scan.mcp, repos, tool_files, env);
     findings.extend(drift.findings);
-    let gaps = scanner.gaps.iter();
     Ok(ConfigCheck {
         findings,
-        gaps: gaps
-            .map(|g| (skill_files::skill_key(&g.path), g.reason.as_str()))
-            .collect(),
+        gaps: scan.gap_counts(&scanner.gaps),
+        no_baseline: failed.map(|r| (skill_files::skill_key(&file), r.as_str())),
         pending: drift.pending,
     })
 }

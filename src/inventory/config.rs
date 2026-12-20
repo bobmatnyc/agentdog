@@ -456,6 +456,17 @@ impl ConfigScan {
             .max_by_key(|c| c.as_os_str().len())
     }
 
+    /// Gaps for the event store, with a count per directory and reason: the names in a
+    /// scanned directory never add events (#73).
+    pub(super) fn gap_counts(&self, gaps: &[Gap]) -> BTreeMap<(String, &'static str), u64> {
+        let mut out = BTreeMap::new();
+        for g in gaps {
+            let path = skill_key(self.dir_of(&g.path).unwrap_or(&g.path));
+            *out.entry((path, g.reason.as_str())).or_default() += 1;
+        }
+        out
+    }
+
     /// The listed table directory `path` is a file of.
     fn dir_of(&self, path: &Path) -> Option<&PathBuf> {
         path.parent().and_then(|d| self.listed.get(d))

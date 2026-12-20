@@ -257,13 +257,20 @@ impl Event {
     }
 
     /// #73: a `gap` event for a config path the sampler's config check could not read or
-    /// compare. The path passes through `redact`. The key is FNV-1a of the host, path and
-    /// reason, so a gap repeated on every tick is one event, and a new reason another.
+    /// compare. The path passes through `redact`. The key is FNV-1a of the host, path,
+    /// reason and `since`, so a gap repeated on every tick is one event, whatever its
+    /// `count`, and a new reason or `since` another.
     /// Test: `unlistable_config_directory_is_one_gap_event` in `tests/sampler.rs`.
-    pub fn config_gap(observed_at: String, host: &str, path: &str, reason: &'static str) -> Event {
+    pub fn config_gap(
+        observed_at: String,
+        host: &str,
+        (path, reason): (&str, &'static str),
+        count: u64,
+        since: &str,
+    ) -> Event {
         let path = crate::redact::redact(path).0;
-        let key = crate::fnv::key_hex(&["config_gap", host, &path, reason]);
-        let mut gap = Gap::new(reason, 1);
+        let key = crate::fnv::key_hex(&["config_gap", host, &path, reason, since]);
+        let mut gap = Gap::new(reason, count);
         gap.path = Some(path);
         let mut e = Event::gap(observed_at, gap);
         e.key = Some(key);

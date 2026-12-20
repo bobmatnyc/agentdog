@@ -616,3 +616,107 @@ fn repositories_past_the_root_cap_are_gaps_not_added() {
     assert!(gaps.contains(&(t.path("r69").to_str().unwrap(), "not_in_baseline")));
     assert!(gaps.iter().all(|g| g.1 == "not_in_baseline"), "{gaps:?}");
 }
+
+/// #73: an enrolled repository with three directories of 4,100 long names each, beside
+/// a clean one.
+/// Expected verdict: one gap event per directory and reason, with a count; more names add
+/// none; a change in the clean repository still reaches the store.
+#[test]
+fn many_unread_files_are_one_gap_event_per_directory() {
+    let t = Tmp::new("gap-flood");
+    t.write("home/.claude/.keep", "");
+    t.write("clean/CLAUDE.md", "one");
+    let (bad, clean) = (t.path("bad"), t.path("clean"));
+    let dirs = [".claude/hooks", ".cursor/rules", ".github/instructions"].map(|d| bad.join(d));
+    let name = |i: usize| format!("{i:04}{}", "\u{1}".repeat(240));
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+        for i in 0..4_100 {
+            std::fs::write(dir.join(name(i)), "").unwrap();
+        }
+    }
+    let args = [
+        "--repo-root",
+        bad.to_str().unwrap(),
+        "--repo-root",
+        clean.to_str().unwrap(),
+    ];
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let (_, first) = events(&t);
+    let gaps = config_gaps(&first);
+    let want: Vec<(&str, &str)> = dirs
+        .iter()
+        .map(|d| (d.to_str().unwrap(), "dir_entry_cap"))
+        .collect();
+    assert_eq!(gaps, want);
+    let counts = first.iter().filter_map(|e| e["gap"]["count"].as_u64());
+    assert!(counts.max().unwrap() > 3_000);
+    for dir in &dirs {
+        for i in 5_000..5_010 {
+            std::fs::write(dir.join(name(i)), "").unwrap();
+            std::fs::remove_file(dir.join(name(i - 5_000))).unwrap();
+        }
+    }
+    t.write("clean/CLAUDE.md", "two");
+    assert_eq!(run_once(&t, &args).status.code(), Some(0));
+    let (_, evs) = events(&t);
+    let new = &evs[first.len()..];
+    assert!(config_gaps(new).is_empty(), "{new:?}");
+    let changed = new.iter().filter(|e| {
+        e["finding"]["rule"] == "config.changed"
+            && e["finding"]["path"] == clean.join("CLAUDE.md").to_str().unwrap()
+    });
+    assert_eq!(changed.count(), 1);
+}
+
+/// #73: the config baseline cannot be read, works again, then cannot be read again; then
+/// it is gone and the state directory cannot be written.
+/// Expected verdict: one gap event naming the baseline file each time, however many
+/// checks repeat it.
+#[test]
+fn unusable_config_baseline_is_one_gap_event_while_it_lasts() {
+    if skip_as_root("unusable_config_baseline_is_one_gap_event_while_it_lasts") {
+        return;
+    }
+    let t = Tmp::new("no-baseline");
+    t.write("home/.claude/.keep", "");
+    t.write("repo/CLAUDE.md", "x\n");
+    let repo = t.path("repo");
+    let args = ["--repo-root", repo.to_str().unwrap()];
+    let file = t.path("state/inventory-baseline.json");
+    let mut seen = 0;
+    let mut check = |times: usize| {
+        for _ in 0..times {
+            assert_eq!(run_once(&t, &args).status.code(), Some(0));
+            // A check time has a resolution of one second.
+            std::thread::sleep(Duration::from_millis(1_100));
+        }
+        let (_, evs) = events(&t);
+        let new = config_gaps(&evs[seen..])
+            .iter()
+            .map(|(p, r)| (p.to_string(), r.to_string()))
+            .collect::<Vec<_>>();
+        seen = evs.len();
+        new
+    };
+    let gap = |reason: &str| vec![(file.to_string_lossy().into_owned(), reason.to_string())];
+    assert_eq!(check(1), vec![]);
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    assert_eq!(check(3), gap("invalid_manifest"));
+    std::fs::write(&file, &good).unwrap();
+    assert_eq!(check(1), vec![]);
+    std::fs::write(&file, "{").unwrap();
+    assert_eq!(check(2), gap("invalid_manifest"));
+    std::fs::remove_file(&file).unwrap();
+    chmod(&t.path("state"), 0o500);
+    let unwritten = check(2);
+    chmod(&t.path("state"), 0o700);
+    assert_eq!(unwritten, gap("permission_denied"));
+    // #73: a baseline from before config tracking has nothing to compare with.
+    t.write(
+        "state/inventory-baseline.json",
+        r#"{"schema_version":1,"skills":{}}"#,
+    );
+    assert_eq!(check(2), gap("not_in_baseline"));
+}
