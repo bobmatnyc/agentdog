@@ -14,13 +14,14 @@
 // See #70
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use super::BaselineState;
-use super::baseline::{Folder, SkillFiles};
+use super::baseline::{Folder, REST, SkillFiles, Skills};
+use super::fit::{Form, Owner};
 use super::fsx::{self, EntryType, Reason};
 use super::scan::{Gap, ItemKind, Scanner};
 
@@ -85,6 +86,53 @@ pub fn scan(scanner: &mut Scanner) -> SkillFiles {
         }
     }
     roots.iter().map(|r| skill_key(r)).zip(folders).collect()
+}
+
+/// The `skill_files` key that says the skills in `skill`'s directory were not all
+/// recorded. No skill key ends in `/`.
+fn mark(skill: &str) -> String {
+    let path = key_path(skill);
+    format!("{}/", skill_key(path.parent().unwrap_or(Path::new("/"))))
+}
+
+/// #73: true for a skill the baseline lacks because it did not fit, or may have.
+pub(super) fn unrecorded(baseline: &BaselineState<Folder>, skill: &str) -> bool {
+    let BaselineState::Present(b) = baseline else {
+        return false;
+    };
+    !b.contains_key(skill) && (b.contains_key(REST) || b.contains_key(&mark(skill)))
+}
+
+/// Every skill folder for a new baseline, in three forms (#73): as not read; with its
+/// files, and the folder as not read; and with each unread path. `hashes`
+/// are the `SKILL.md` hashes to record with it, `None` when the baseline has its own.
+pub(super) fn owners(hashes: Option<&Skills>, folders: &SkillFiles) -> Vec<Owner> {
+    let all = folders.iter().map(|(skill, folder)| {
+        let path = key_path(skill);
+        let hash = hashes.and_then(|h| h.get(skill));
+        let files_only = Folder {
+            files: folder.files.clone(),
+            ..Folder::all_unread()
+        };
+        let form = |folder: &Folder, lost| {
+            let hash = hash.map(|h| ("skills", skill.clone(), json!(h)));
+            let files = ("skill_files", skill.clone(), folder.json());
+            Form {
+                puts: hash.into_iter().chain([files]).collect(),
+                lost,
+            }
+        };
+        Owner {
+            mark: hashes.map(|_| ("skill_files", mark(skill), Folder::all_unread().json())),
+            forms: vec![
+                form(&Folder::all_unread(), vec![path.clone()]),
+                form(&files_only, vec![path.clone()]),
+                form(folder, Vec::new()),
+            ],
+            path,
+        }
+    });
+    all.collect()
 }
 
 /// Records a path that was not read: a gap in the report, and an unread entry that keeps
@@ -203,13 +251,41 @@ fn read(scanner: &mut Scanner, path: &Path, linked: bool) -> Result<Option<Strin
     Ok(scanner.read_open(file, path, 0, false)?.0)
 }
 
-/// A canonical skill path as a unique baseline key. A UTF-8 path is its own key, as in
+/// A canonical skill or config file path (#73) as a unique baseline key. A UTF-8 path is its own key, as in
 /// every baseline so far. Any other path is its `key` behind a second `/`, which no
 /// canonical path starts with, so the two forms never meet.
 // #70: a lossy conversion gave `\xfe` and `\xff` one key and lost one skill's results.
 pub(super) fn skill_key(path: &Path) -> String {
     path.to_str()
         .map_or_else(|| format!("/{}", key(path)), str::to_string)
+}
+
+/// The path a `skill_key` was made from.
+// #73: config paths are compared as paths, since a key and its parent's key can differ
+// in form.
+pub(super) fn key_path(key: &str) -> PathBuf {
+    let Some(escaped) = key.strip_prefix('/').filter(|k| k.starts_with('/')) else {
+        return PathBuf::from(key);
+    };
+    let mut out = Vec::new();
+    let mut rest = escaped;
+    while let Some(i) = rest.find('\\') {
+        out.extend_from_slice(&rest.as_bytes()[..i]);
+        rest = &rest[i + 1..];
+        let hex = rest.strip_prefix('x').and_then(|h| h.get(..2));
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                rest = &rest[3..];
+            }
+            None => {
+                out.push(b'\\');
+                rest = rest.strip_prefix('\\').unwrap_or(rest);
+            }
+        }
+    }
+    out.extend_from_slice(rest.as_bytes());
+    PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
 /// A relative path as a unique UTF-8 key: `\` doubles and a byte that is not UTF-8
@@ -257,11 +333,14 @@ pub struct Comparison {
 /// Compares the folders with the baseline: one finding per file changed, added or
 /// removed, and a `not_in_baseline` gap per path the baseline did not read. A path not
 /// read now or then is never a finding. `known` says whether the skill is in the
-/// baseline's skill section; an unknown skill already has its own finding.
+/// baseline's skill section; an unknown skill already has its own finding. `roots` are the
+/// canonical skill roots scanned: what the baseline did not read in them stays a gap when
+/// the skill is deleted (#75).
 pub(super) fn compare(
     now: &SkillFiles,
     baseline: &BaselineState<Folder>,
     known: &dyn Fn(&str) -> bool,
+    roots: &BTreeSet<PathBuf>,
     gaps: &mut Vec<Gap>,
 ) -> Comparison {
     let mut out = Comparison::default();
@@ -317,6 +396,28 @@ pub(super) fn compare(
         };
         out.verdicts.insert(skill.clone(), verdict);
     }
+    if let BaselineState::Present(b) = baseline {
+        for (skill, old) in b.iter().filter(|(k, _)| !now.contains_key(*k)) {
+            // The entries that stand for skills too large to record name a directory.
+            let dir = skill.strip_suffix('/').filter(|d| !d.is_empty());
+            let path = key_path(dir.unwrap_or(skill));
+            let root = match dir {
+                Some(_) => Some(path.as_path()),
+                None => path.parent(),
+            };
+            let scanned = match root {
+                Some(r) => roots.contains(r),
+                None => !roots.is_empty(),
+            };
+            // Present but not readable: this run's own gap names it.
+            if scanned && (dir.is_some() || !gaps.iter().any(|g| g.path.starts_with(&path))) {
+                gaps.extend(old.unread.iter().map(|file| Gap {
+                    path: join(&path.to_string_lossy(), file),
+                    reason: Reason::NotInBaseline,
+                }));
+            }
+        }
+    }
     out
 }
 
@@ -351,6 +452,16 @@ mod tests {
         assert_eq!(k(b"a\xffb"), "a\\xffb");
         assert_eq!(k(b"a\\xffb"), "a\\\\xffb");
         assert_ne!(k(b"a\xff"), k(b"a\xfe"));
+        // #73: a key leads back to its path, whichever form it has.
+        for b in [
+            &b"/r/a\\xff"[..],
+            b"/r/a\xff",
+            b"/r\xfe/\\x41\\\xff\\/b",
+            b"/r/\xc3\xa9",
+        ] {
+            let path = Path::new(OsStr::from_bytes(b));
+            assert_eq!(key_path(&skill_key(path)).as_os_str(), path.as_os_str());
+        }
     }
 
     /// #70: sibling skills whose names are not UTF-8 keep a folder and a key each, apart

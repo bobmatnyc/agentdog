@@ -16,14 +16,16 @@
 //! in `tests/sampler.rs`.
 // See #8
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::config::plain_dirs;
 use super::fsx::{self, EntryType, Policy, Reason};
 use super::roots::{self, Kind};
+use super::skill_files::skill_key;
 
 /// Largest settings file read.
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
@@ -62,7 +64,7 @@ pub(super) fn read_bounded(
     policy: &Policy,
     max: u64,
 ) -> Result<Option<Vec<u8>>, Reason> {
-    let f = match fsx::open_manifest(dir, name, policy) {
+    let f = match fsx::open_manifest(dir, OsStr::new(name), policy) {
         Ok(f) => f,
         Err(Reason::Dangling) => return Ok(None),
         Err(r) => return Err(r),
@@ -157,9 +159,11 @@ fn settings_findings(repo: &str, path: &str, v: &Value, out: &mut Vec<Value>) {
 /// Evaluates the project settings of `repo`; see the module doc.
 ///
 /// What: one finding per hook command, hook script, auto-approval and base-URL override;
-/// a settings file that cannot be read or parsed is a `project.settings_gap` finding
-/// with the reason, so a refusal is never silent. A missing file is no finding.
-/// Test: `project_settings_findings_name_programs_and_hosts_only`.
+/// a settings file that cannot be read or parsed, or a hooks directory that cannot be
+/// opened or listed (#73), is a `project.settings_gap` finding with the reason, so a
+/// refusal is never silent. A missing file or directory is no finding.
+/// Test: `project_settings_findings_name_programs_and_hosts_only`, and
+/// `unopenable_hooks_directory_is_a_project_gap` in `tests/sampler.rs`.
 pub fn evaluate(repo: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<Value> {
     let mut out = Vec::new();
     let Ok(resolved) = fsx::resolve(repo) else {
@@ -177,13 +181,14 @@ pub fn evaluate(repo: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<Valu
         return out;
     }
     let dir = root.join(".claude");
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.file_type().is_symlink() => {
-            out.push(gap(&dir, Reason::LinkedManifest));
+    // #73: a missing directory is silent; a linked or unreadable one is a gap.
+    match plain_dirs(&root, Path::new(".claude"), &policy) {
+        Ok(None) => {}
+        Ok(Some(_)) => return out,
+        Err((p, r)) => {
+            out.push(gap(&p, r));
             return out;
         }
-        Ok(m) if m.is_dir() => {}
-        _ => return out,
     }
     for name in SETTINGS {
         let path = dir.join(name);
@@ -198,20 +203,26 @@ pub fn evaluate(repo: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<Valu
         }
     }
     let hooks = dir.join("hooks");
-    let listed = fsx::open_canonical(&hooks, true).map(|f| fsx::list_dir(&f, 4096));
-    // #70: a listing that fails partway is a gap, not a shorter list of scripts.
-    if let Ok(Err(r)) = listed {
-        out.push(gap(&hooks, r));
-    }
-    if let Ok(Ok((entries, _))) = listed {
-        let names = entries
-            .into_iter()
-            .filter(|(n, t)| !n.to_string_lossy().starts_with('.') && *t != Ok(EntryType::Dir))
-            .take(MAX_HOOK_SCRIPTS);
-        for (name, _) in names {
-            out.push(json!({"rule": "project.hook_script", "severity": "medium",
-                "repo": repo_s, "path": hooks.join(&name).to_string_lossy(),
-                "name": name.to_string_lossy()}));
+    let listed = match plain_dirs(&dir, Path::new("hooks"), &policy) {
+        Ok(Some(_)) => return out,
+        Ok(None) => fsx::open_canonical(&hooks, true).and_then(|f| fsx::list_dir(&f, 4096)),
+        Err((_, r)) => Err(r),
+    };
+    match listed {
+        // #70, #73: a directory that cannot be opened, or whose listing fails partway, is
+        // a gap, not a shorter list of scripts.
+        Err(r) => out.push(gap(&hooks, r)),
+        Ok((entries, _)) => {
+            let names = entries
+                .into_iter()
+                .filter(|(n, t)| !n.to_string_lossy().starts_with('.') && *t != Ok(EntryType::Dir))
+                .take(MAX_HOOK_SCRIPTS);
+            // #73: `skill_key` keeps two names that are not UTF-8 two findings.
+            for (name, _) in names {
+                out.push(json!({"rule": "project.hook_script", "severity": "medium",
+                    "repo": repo_s, "path": skill_key(&hooks.join(&name)),
+                    "name": name.to_string_lossy()}));
+            }
         }
     }
     out

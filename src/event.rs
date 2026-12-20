@@ -144,6 +144,8 @@ pub struct Gap {
     /// A record-derived name, such as an unknown record type.
     pub subject: Option<Token>,
     pub detail: Option<Excerpt>,
+    /// #73: the config path not read, redacted; set only by `Event::config_gap`.
+    path: Option<String>,
 }
 
 impl Gap {
@@ -156,6 +158,7 @@ impl Gap {
             seq_range: None,
             subject: None,
             detail: None,
+            path: None,
         }
     }
 }
@@ -250,6 +253,27 @@ impl Event {
     pub fn gap(observed_at: String, gap: Gap) -> Event {
         let mut e = Event::new(Kind::Gap, observed_at);
         e.gap = Some(gap);
+        e
+    }
+
+    /// #73: a `gap` event for a config path the sampler's config check could not read or
+    /// compare. The path passes through `redact`. The key is FNV-1a of the host, path,
+    /// reason and `since`, so a gap repeated on every tick is one event, whatever its
+    /// `count`, and a new reason or `since` another.
+    /// Test: `unlistable_config_directory_is_one_gap_event` in `tests/sampler.rs`.
+    pub fn config_gap(
+        observed_at: String,
+        host: &str,
+        (path, reason): (&str, &'static str),
+        count: u64,
+        since: &str,
+    ) -> Event {
+        let path = crate::redact::redact(path).0;
+        let key = crate::fnv::key_hex(&["config_gap", host, &path, reason, since]);
+        let mut gap = Gap::new(reason, count);
+        gap.path = Some(path);
+        let mut e = Event::gap(observed_at, gap);
+        e.key = Some(key);
         e
     }
 
@@ -360,6 +384,9 @@ impl Event {
                 }
                 if let Some(d) = &g.detail {
                     v["detail"] = json!(d.0);
+                }
+                if let Some(p) = &g.path {
+                    v["path"] = json!(p);
                 }
                 v
             }),

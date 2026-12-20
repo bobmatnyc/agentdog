@@ -53,7 +53,7 @@ Claude Code writes no hook log of its own, and agentdog installs no hook. To get
 
 `<state>/events/seg-NNNNNNNN.jsonl`, one JSON event per line, 4 MiB segments, 100 MiB in total. When a new segment would pass the cap, the oldest segments are deleted and a `store_evicted` gap names the lost sequence range. A torn last line is truncated at start and recorded as a `store` event. On a full filesystem nothing is appended, `meta.json` says `degraded`, cursors stay where they were, and the next tick retries.
 
-Each tool event and finding has a `key`. A `(key, outcome)` pair already stored is not stored again, so a replayed log, a restart or a repeated config finding adds nothing. An outcome change (`requested`, then `denied`) adds one event with the same key.
+Each tool event and finding has a `key`. A gap from the config check has one too, made of its path and reason. A `(key, outcome)` pair already stored is not stored again, so a replayed log, a restart or a repeated config finding or gap adds nothing. An outcome change (`requested`, then `denied`) adds one event with the same key.
 
 The store never holds tool input, tool output, prompts, thinking, config values or command lines. Tool events keep identifiers that fit a short token alphabet, a SHA-256 of the raw line with its length and offset, and the redaction rule ids that matched the dropped fields. Findings keep rule, severity, path and name fields only, each passed through the credential redactor.
 
@@ -67,13 +67,17 @@ A repository is evaluated once, before it is enrolled, because a cloned reposito
 - `project.hook_script` (medium): each file in `.claude/hooks/`.
 - `project.mcp_auto_approval` (high): `enableAllProjectMcpServers: true`, and each server in `enabledMcpjsonServers`.
 - `project.base_url_override` (high): `ANTHROPIC_BASE_URL` and the Bedrock, Vertex and Foundry variants in `env`, host only.
-- `project.settings_gap` (low): a settings file that is a link, unparsable, over 1 MiB or unreadable.
+- `project.settings_gap` (low): a settings file that is a link, unparsable, over 1 MiB or unreadable, or a `.claude` or `.claude/hooks` directory that is a link, not a directory, or cannot be opened or listed. A missing file or directory is not a gap.
 
 After the findings are stored, the repository is written to `enrolled-repos.json` (at most 256) and is a config root from then on.
 
 ## Config and MCP checks
 
 The config check reuses `agentdog inventory` (research gap 1). If `inventory-baseline.json` does not exist yet, the sampler first runs a full inventory over the default roots and the enrolled repositories, which records the baseline. Each config tick then reports `config.added`, `config.changed`, `config.removed` and `config.hidden_character` against that baseline, and `mcp.unpinned_launch` and `package.advisory_match`, as `docs/agent/inventory.md` describes. To accept the current state, delete `inventory-baseline.json`.
+
+Each config path the check could not read, or that the baseline did not read (`not_in_baseline`), is a `gap` event with the inventory's `reason` and the `path`, redacted. A file in `.claude/hooks`, `.cursor/rules` or `.github/instructions` counts under its directory: `path` is the directory and `count` the number of files when the event was stored. The event is stored once per path and reason, not once per check, and a changed count adds none; a gap that clears and comes back with the same reason is not stored again. `agentdog inventory` names each file; a deleted file or directory that the baseline did not read is counted the same way.
+
+When there is nothing to compare config with, because `inventory-baseline.json` cannot be written, read or parsed, or was written before config tracking (`not_in_baseline`), the baseline file is the `path` of a `gap` event. It is stored once while that lasts, and again if it happens after a check that did compare. `meta.json` holds the time of that check in `last_config_compared`.
 
 MCP drift (research gap 3) uses `mcp-baseline.json`. A first sighting is recorded; a later difference is reported and stays reported until the file is deleted:
 

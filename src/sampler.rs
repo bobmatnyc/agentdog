@@ -34,6 +34,9 @@ const MAX_LOG_FILES: usize = 10_000;
 /// Most repositories enrolled for the config check.
 const MAX_ENROLLED: usize = 256;
 
+/// The `meta.json` field that holds `Sampler::compared_at`.
+const COMPARED_AT: &str = "last_config_compared";
+
 /// Set by the SIGTERM and SIGINT handler.
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -199,7 +202,15 @@ pub struct Sampler<'a> {
     store: Store,
     tailer: Tailer,
     enrolled: BTreeSet<PathBuf>,
+    /// #73: when config was last compared with a baseline; empty for never.
+    compared_at: String,
     env: &'a dyn Fn(&str) -> Option<OsString>,
+}
+
+fn load_compared_at(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    v[COMPARED_AT].as_str().unwrap_or_default().to_string()
 }
 
 fn load_enrolled(path: &Path) -> BTreeSet<PathBuf> {
@@ -231,6 +242,7 @@ impl<'a> Sampler<'a> {
         Ok(Sampler {
             tailer: Tailer::load(&dir.join(CURSORS_FILE)),
             enrolled: load_enrolled(&dir.join(ENROLLED_FILE)),
+            compared_at: load_compared_at(&dir.join(state::META_FILE)),
             opts,
             dir,
             claude,
@@ -323,16 +335,30 @@ impl<'a> Sampler<'a> {
         }
         // #8 (gap 1, gap 3): config integrity and MCP drift, reusing the inventory checks.
         let mut pending = None;
+        let mut compared = false;
         if slow {
             let repos: Vec<PathBuf> = self.enrolled.iter().chain(&fresh).cloned().collect();
             match inventory::config_check(&self.dir, &repos, &self.opts.mcp_tools, self.env) {
-                Ok((findings, p)) => {
-                    events.extend(
-                        findings
-                            .iter()
-                            .map(|f| Event::finding(now.clone(), &self.host, f)),
-                    );
-                    pending = p;
+                Ok(check) => {
+                    let found = check.findings.iter();
+                    events.extend(found.map(|f| Event::finding(now.clone(), &self.host, f)));
+                    // #73: what the check could not read is a gap, once per path and reason.
+                    // No comparison at all is one gap per episode: since the last one.
+                    let gaps = check.gaps.iter();
+                    events.extend(gaps.map(|((p, r), n)| {
+                        Event::config_gap(now.clone(), &self.host, (p, r), *n, "")
+                    }));
+                    match &check.no_baseline {
+                        Some((p, r)) => events.push(Event::config_gap(
+                            now.clone(),
+                            &self.host,
+                            (p, r),
+                            1,
+                            &self.compared_at,
+                        )),
+                        None => compared = true,
+                    }
+                    pending = check.pending;
                 }
                 Err(why) => {
                     let mut g = Gap::new("config_check_unavailable", 1);
@@ -371,7 +397,12 @@ impl<'a> Sampler<'a> {
             self.store.append(vec![Event::gap(now.clone(), g)])?;
         }
         if slow {
-            self.store.write_meta(&json!({"last_config_check": now}))?;
+            if compared {
+                self.compared_at.clone_from(&now);
+            }
+            let compared_at = &self.compared_at;
+            let status = json!({"last_config_check": now, COMPARED_AT: compared_at});
+            self.store.write_meta(&status)?;
         }
         Ok(stats)
     }
