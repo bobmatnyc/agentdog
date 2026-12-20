@@ -11,13 +11,18 @@
 // See #76
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::baseline::Stored;
 use super::config::possible_roots;
 use super::digest::{self, Digest, Tag, given};
 use super::fsx;
 use super::skill_files::{key_path, skill_key};
+
+/// Most parts, `/` included, of a known path that a link may name without paying for it.
+// #80: the check of one path looks up each folder above it, so its cost grows with the
+// square of the depth. Deeper ones are followed within the fixed work for links.
+const MAX_NAMED_PARTS: usize = 33;
 
 /// The owners of a loaded baseline.
 pub struct Known<'a> {
@@ -53,6 +58,40 @@ impl<'a> Known<'a> {
     pub fn skill(&self, path: &Path) -> bool {
         self.stored
             .is_none_or(|s| s.skills.contains_key(&skill_key(path)))
+    }
+
+    /// The known skill that the text of the link `path` names, when the target is some
+    /// `..` and then plain names. The folder of `path` must be canonical. `None` when the
+    /// baseline names no owner, or the skill is deeper than `MAX_NAMED_PARTS`.
+    ///
+    /// This is what the text says, not where the link leads: a part of the target can be
+    /// a link itself. `Scanner::known_link` checks that.
+    // #80: told from one `readlink`, so it needs none of the fixed work for links.
+    pub fn named_by(&self, path: &Path) -> Option<PathBuf> {
+        // Not `skill`: without an owner it is true for every path, and each link could
+        // name another folder to check.
+        let skills = &self.stored?.skills;
+        let target = std::fs::read_link(path).ok()?;
+        let mut at = path.parent()?.to_path_buf();
+        let mut down = false;
+        for c in target.components() {
+            match c {
+                Component::RootDir => at = PathBuf::from("/"),
+                // Above `/`, or back out of a name that can be a link: not told here.
+                Component::ParentDir => {
+                    if down || !at.pop() {
+                        return None;
+                    }
+                }
+                Component::Normal(n) => {
+                    down = true;
+                    at.push(n);
+                }
+                _ => {}
+            }
+        }
+        let shallow = at.components().count() <= MAX_NAMED_PARTS;
+        (shallow && skills.contains_key(&skill_key(&at))).then_some(at)
     }
 
     /// True when the config root given as `path` claims its budget before new owners. It

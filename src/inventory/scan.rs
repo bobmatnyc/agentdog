@@ -11,7 +11,7 @@
 //! Test: `budgets_emit_gaps_not_silence`, and the fixtures in `tests/inventory.rs`.
 // See #12
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
@@ -71,6 +71,8 @@ impl Default for Limits {
 /// the known skills are read.
 // #76: an ordinary link takes under 1,000, so this is enough for more than 4,000 links.
 // At 20 bytes or more a path, all of it is at most some 200,000 `lstat` calls.
+// #80: the text of each target counts too. A link that names a known skill directly needs
+// none of this (`Scanner::known_link`).
 pub(super) const LINK_WORK: u64 = 4 * 1024 * 1024;
 
 /// What an item is.
@@ -162,6 +164,9 @@ pub struct Scanner {
     purse: Purse,
     /// #76: what is left of `LINK_WORK`.
     pub(super) link_work: u64,
+    /// #80: the known skills that a link named, and whether each is a plain folder under
+    /// the policy. Each is checked once, so a flood of links to one costs no more.
+    pub(super) named_folders: HashMap<PathBuf, bool>,
     policy: Policy,
     pub items: BTreeMap<(ItemKind, PathBuf), Item>,
     pub gaps: Vec<Gap>,
@@ -186,6 +191,7 @@ impl Scanner {
             limits,
             purse: Purse::whole(&limits),
             link_work: LINK_WORK,
+            named_folders: HashMap::new(),
             start: Instant::now(),
             files: 0,
             bytes: 0,
@@ -228,6 +234,7 @@ impl Scanner {
 
     /// What reading the plain file `path` takes from a purse: its size, 0 when it is over
     /// the per-file cap, and `None` when it will be refused before it is counted.
+    // #80: also when its permissions refuse it, or an unreadable file costs another owner.
     pub(super) fn price(&self, path: &Path) -> Option<u64> {
         let m = std::fs::symlink_metadata(path).ok()?;
         let size = if m.len() > self.limits.max_file_bytes {
@@ -235,7 +242,7 @@ impl Scanner {
         } else {
             m.len()
         };
-        (m.is_file() && m.nlink() == 1).then_some(size)
+        (m.is_file() && m.nlink() == 1 && !fsx::unreadable(path)).then_some(size)
     }
 
     /// The limits this scan runs under.
@@ -346,11 +353,7 @@ impl Scanner {
         if links.len() > cap {
             if let Some(known) = known {
                 links.sort_by_cached_key(|(path, is_link)| {
-                    let mut target = || match fsx::resolve_within(path, &mut self.link_work) {
-                        Some(Ok(r)) => known.skill(&r.canonical),
-                        _ => false,
-                    };
-                    !(known.skill(path) || *is_link && target())
+                    !(known.skill(path) || *is_link && self.leads_to_known(path, known))
                 });
             }
             for (path, _) in links.split_off(cap) {

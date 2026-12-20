@@ -898,3 +898,145 @@ fn links_past_the_fixed_work_are_still_followed() {
         .find(|i| i["aliases"].as_array().unwrap().len() == 250);
     assert_eq!(new.unwrap()["path"], target.to_str().unwrap());
 }
+
+/// #80: 150 known skills of 10 files and one of 40 reached only through a link. Then
+/// slow links that sort before it, and 250 new folders of 7 files. A slow link is a chain
+/// of 7 with long targets; 50 of them take more than `LINK_WORK`. In the last case the
+/// text of each slow link names a known skill, whose folder is now a link to the chain.
+/// Expected verdict: the change in the linked skill is named, and no known skill has a gap.
+#[test]
+fn slow_links_cost_a_linked_known_skill_nothing() {
+    use std::os::unix::fs::symlink;
+    for (slow, moved) in [(50, false), (300, false), (300, true)] {
+        let mut t = Case::new(&format!("linked-{slow}-{moved}"));
+        t.root(Kind::Allow, "allow");
+        t.root(Kind::Skills, "r0");
+        t.root(Kind::Skills, "r1");
+        std::fs::create_dir(t.dir.join("r1")).unwrap();
+        let good = t.skill("allow/store/good", 40);
+        let known = t.skill("allow/store/moved", 1);
+        for i in 0..150 {
+            t.skill(&format!("r0/p{i:03}"), 10);
+        }
+        for name in ["good", "moved"] {
+            let target = format!("../allow/store/{name}");
+            symlink(target, t.dir.join("r0").join(name)).unwrap();
+        }
+        assert_eq!(t.run(full())["gaps"], json!([]));
+
+        // A long name, so that the work does not depend on the temp directory.
+        let x = "x".repeat(250);
+        std::fs::create_dir_all(t.dir.join("allow").join(&x).join("a")).unwrap();
+        t.skill("allow/t", 3);
+        for i in 0..7 {
+            let next = match i {
+                6 => "../t".to_string(),
+                _ => format!("c{}", i + 1),
+            };
+            let target = format!("{}{next}", "a/../".repeat(60));
+            symlink(target, t.dir.join(format!("allow/{x}/c{i}"))).unwrap();
+        }
+        let mut target = format!("../allow/{x}/c0");
+        if moved {
+            std::fs::remove_dir_all(&known).unwrap();
+            symlink(format!("../{x}/c1"), &known).unwrap();
+            target = "../allow/store/moved".to_string();
+        }
+        for i in 0..slow {
+            symlink(&target, t.dir.join(format!("r0/a{i:04}"))).unwrap();
+        }
+        for i in 0..250 {
+            t.skill(&format!("r1/n{i:04}"), 7);
+        }
+        let script = t.file("allow/store/good/f0039", "two");
+        let v = t.run(full());
+        assert_eq!(named(&v, "skill.file_changed"), [script]);
+        let all = v["gaps"].as_array().unwrap().iter();
+        let cut: Vec<PathBuf> = all
+            .map(|g| PathBuf::from(g["path"].as_str().unwrap()))
+            .filter(|p| p.starts_with(&good) || p.starts_with(t.dir.join("r0/good")))
+            .collect();
+        assert_eq!(cut, [] as [PathBuf; 0]);
+        let plain = t.dir.join("r0/p");
+        let plain = plain.to_str().unwrap();
+        for g in v["gaps"].as_array().unwrap() {
+            assert!(!g["path"].as_str().unwrap().starts_with(plain), "{g}");
+        }
+    }
+}
+
+/// #80 (a): a known skill, and then a known repository, with 100 files that cannot be
+/// read, beside a known skill of 80 files. Known owners share 114 files.
+/// Expected verdict: each unreadable file is a `permission_denied` gap that names it, the
+/// other skill is read whole, and a change in its last file is named.
+#[test]
+fn unreadable_files_take_nothing_from_another_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    for (kind, root, folder) in [
+        (Kind::Skills, "other", "other/a"),
+        (Kind::Config, "repo", "repo/.claude/hooks"),
+    ] {
+        let mut t = Case::new(&format!("unreadable-{root}"));
+        t.root(kind, root);
+        t.root(Kind::Skills, "skills");
+        t.skill("skills/b", 80);
+        if kind == Kind::Skills {
+            t.file("other/a/SKILL.md", "x");
+        } else {
+            // Read, so that the repository is an owner in the baseline.
+            t.file("repo/.claude/settings.json", "{}");
+        }
+        let shut: Vec<PathBuf> = (0..100)
+            .map(|i| t.file(format!("{folder}/u{i:03}"), "x"))
+            .collect();
+        for path in &shut {
+            let none = std::fs::Permissions::from_mode(0o0);
+            std::fs::set_permissions(path, none).unwrap();
+        }
+        t.run(files(120));
+        let script = t.file("skills/b/f0079", "two");
+        let v = t.run(files(120));
+        assert_eq!(named(&v, "skill.file_changed"), [script]);
+        assert_eq!(gaps(&v, "permission_denied"), shut);
+        assert_eq!(v["gaps"].as_array().unwrap().len(), shut.len());
+    }
+}
+
+/// #80 (b, guard): the 16th of the bytes kept for new owners is not lent. Known owners
+/// share 2,400 of 2,560 bytes here, as they share 240 of 256 MiB.
+/// Expected verdict: three known skills of 800 bytes are read whole. At 820 bytes each,
+/// which fits the total and not their part, one file is a `byte_budget` gap that names
+/// it. A new skill changes nothing about that and is read from the reserve. A change in
+/// the file that is not read stays a gap, and one in a file that is read is named.
+#[test]
+fn known_bytes_over_their_part_are_named_gaps() {
+    let limits = Limits {
+        max_bytes: 2_560,
+        ..full()
+    };
+    for (size, cut) in [(799, false), (819, true)] {
+        let mut t = Case::new(&format!("reserve-{size}"));
+        t.root(Kind::Skills, "skills");
+        for name in ["a", "b", "c"] {
+            t.file(format!("skills/{name}/SKILL.md"), "x");
+            t.file(format!("skills/{name}/tool"), &"x".repeat(size));
+        }
+        let path = |name: &str| t.dir.join(format!("skills/{name}/tool"));
+        let want: Vec<PathBuf> = cut.then(|| path("a")).into_iter().collect();
+        assert_eq!(gaps(&t.run(limits), "byte_budget"), want);
+        let new = t.skill("skills/new", 9);
+        for name in ["a", "b"] {
+            std::fs::write(path(name), "y".repeat(size)).unwrap();
+        }
+        let v = t.run(limits);
+        assert_eq!(gaps(&v, "byte_budget"), want);
+        assert_eq!(v["gaps"].as_array().unwrap().len(), want.len());
+        let read = if cut {
+            vec![path("b")]
+        } else {
+            vec![path("a"), path("b")]
+        };
+        assert_eq!(named(&v, "skill.file_changed"), read);
+        assert_eq!(named(&v, "skill.unknown_provenance"), [new]);
+    }
+}
