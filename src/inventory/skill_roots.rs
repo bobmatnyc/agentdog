@@ -8,8 +8,9 @@
 //! no skill. `record` adds both to a new baseline. `unread_before` names the skills of
 //! this run that the baseline could not read, `lost` the gaps for entries that are gone,
 //! and `looked_for` whether a recorded skill would have been found.
-//! Test: `skills_unread_at_baseline_are_gaps_not_new`, `deleted_roots_and_links_keep_their_gaps`
-//! and `deleted_roots_match_however_they_are_given` in `tests/baseline.rs`.
+//! Test: `skills_unread_at_baseline_are_gaps_not_new`, `deleted_roots_and_links_keep_their_gaps`,
+//! `deleted_roots_match_however_they_are_given` and
+//! `an_absent_root_past_the_cap_is_not_unread` in `tests/baseline.rs`.
 // See #75
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -89,11 +90,11 @@ impl SkillRoots {
     }
 
     /// The identities of the roots `past_cap`, without each one listed under another
-    /// spelling: that one was read.
+    /// spelling, which was read, and each one that does not exist (#76), which is absent.
     pub(super) fn capped_ids(&self, past_cap: &[PathBuf]) -> Vec<Digest> {
-        let unread = past_cap.iter().filter(|p| {
-            let canonical = fsx::resolve(p).map(|r| r.canonical);
-            !canonical.is_ok_and(|c| self.listed.contains_key(&c))
+        let unread = past_cap.iter().filter(|p| match fsx::resolve(p) {
+            Ok(r) => !self.listed.contains_key(&r.canonical),
+            Err(reason) => reason != Reason::Dangling,
         });
         unread.flat_map(|p| ids(p)).collect()
     }
