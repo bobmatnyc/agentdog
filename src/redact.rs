@@ -227,35 +227,68 @@ fn find(s: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .map(|p| from + p)
 }
 
-/// Redacts every credential match in `text`; returns the new text and the rule ids hit.
+/// One credential match: the rule and its byte range `start..end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub rule: &'static str,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Every credential match in `s`, in order and not overlapping.
 ///
-/// What: scans left to right; at each position the first matching rule wins and its
-/// whole match becomes `[REDACTED:<rule-id>]`. Rule ids are deduplicated in hit order.
-/// Test: `redact_replaces_each_rule_family`, `redact_leaves_plain_text_alone`.
-pub fn redact(text: &str) -> (String, Vec<&'static str>) {
-    let s = text.as_bytes();
-    let mut out = Vec::with_capacity(s.len());
-    let mut hits: Vec<&'static str> = Vec::new();
+/// Why: a caller that stores only where a match is needs its offsets, and Git blobs may
+/// not be UTF-8.
+/// What: scans left to right; at each position the first matching rule wins and the scan
+/// resumes after its match. In UTF-8 text each span lies on char boundaries: a match
+/// starts on an ASCII byte and ends after one, before one, or at the end of the text.
+/// Test: `find_all_gives_rule_and_offsets_in_bytes_that_are_not_utf8`,
+/// `redact_equals_the_loop_it_replaced`.
+// #9: the Git scan needs match offsets, which `redact` does not return.
+pub fn find_all(s: &[u8]) -> Vec<Span> {
+    let mut spans = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let hit = RULES
             .iter()
             .find_map(|(id, m)| m(s, i).filter(|&n| n > 0).map(|n| (*id, n)));
         match hit {
-            Some((id, n)) => {
-                out.extend_from_slice(format!("[REDACTED:{id}]").as_bytes());
-                if !hits.contains(&id) {
-                    hits.push(id);
-                }
+            Some((rule, n)) => {
+                spans.push(Span {
+                    rule,
+                    start: i,
+                    end: i + n,
+                });
                 i += n;
             }
-            None => {
-                out.push(s[i]);
-                i += 1;
-            }
+            None => i += 1,
         }
     }
-    // Matches start and end on ASCII bytes, so UTF-8 boundaries are preserved.
+    spans
+}
+
+/// Redacts every credential match in `text`; returns the new text and the rule ids hit.
+///
+/// What: each match of `find_all` becomes `[REDACTED:<rule-id>]`. Rule ids are
+/// deduplicated in hit order.
+/// Test: `redact_replaces_each_rule_family`, `redact_leaves_plain_text_alone`,
+/// `redact_equals_the_loop_it_replaced`.
+pub fn redact(text: &str) -> (String, Vec<&'static str>) {
+    let s = text.as_bytes();
+    let mut out = Vec::with_capacity(s.len());
+    let mut hits: Vec<&'static str> = Vec::new();
+    let mut at = 0;
+    // #9: one matching loop, in `find_all`.
+    for Span { rule, start, end } in find_all(s) {
+        out.extend_from_slice(&s[at..start]);
+        out.extend_from_slice(format!("[REDACTED:{rule}]").as_bytes());
+        if !hits.contains(&rule) {
+            hits.push(rule);
+        }
+        at = end;
+    }
+    out.extend_from_slice(&s[at..]);
+    // Spans lie on char boundaries, so the rest is still UTF-8.
     (String::from_utf8_lossy(&out).into_owned(), hits)
 }
 
@@ -359,5 +392,151 @@ pub(crate) mod tests {
         let (e, rules) = excerpt(&format!("{}{secret}", "x ".repeat(80)));
         assert_eq!(rules, vec!["aws_access_key"]);
         assert!(!e.0.contains("Z7Q2"), "{}", e.0);
+    }
+
+    /// #9: the loop `redact` had before `find_all`, unchanged, as the reference.
+    fn old_redact(text: &str) -> (String, Vec<&'static str>) {
+        let s = text.as_bytes();
+        let mut out = Vec::with_capacity(s.len());
+        let mut hits: Vec<&'static str> = Vec::new();
+        let mut i = 0;
+        while i < s.len() {
+            let hit = RULES
+                .iter()
+                .find_map(|(id, m)| m(s, i).filter(|&n| n > 0).map(|n| (*id, n)));
+            match hit {
+                Some((id, n)) => {
+                    out.extend_from_slice(format!("[REDACTED:{id}]").as_bytes());
+                    if !hits.contains(&id) {
+                        hits.push(id);
+                    }
+                    i += n;
+                }
+                None => {
+                    out.push(s[i]);
+                    i += 1;
+                }
+            }
+        }
+        // Matches start and end on ASCII bytes, so UTF-8 boundaries are preserved.
+        (String::from_utf8_lossy(&out).into_owned(), hits)
+    }
+
+    /// #9: checks one input against the old loop, and its spans; returns the spans.
+    fn check_against_old(text: &str) -> Vec<Span> {
+        assert_eq!(redact(text), old_redact(text), "input {text:?}");
+        let spans = find_all(text.as_bytes());
+        let mut at = 0;
+        for s in &spans {
+            assert!(at <= s.start && s.start < s.end, "{spans:?} in {text:?}");
+            assert!(text.get(s.start..s.end).is_some(), "{s:?} in {text:?}");
+            at = s.end;
+        }
+        spans
+    }
+
+    #[test]
+    fn redact_equals_the_loop_it_replaced() {
+        let secrets: Vec<String> = samples().into_iter().map(|(_, s)| s).collect();
+        let glue = [
+            "",
+            " ",
+            "\n",
+            "|",
+            "\u{e9}",
+            "\u{65e5}\u{672c}",
+            "\u{1f511}",
+            "\u{0}",
+            "x",
+            "9",
+            "-",
+            "\"",
+            "@",
+            ":",
+            "://",
+            "://\u{e9}:\u{e9}",
+            "key-",
+            "token = ",
+            "password=\"",
+            "Bearer ",
+            "-----BEGIN ",
+            "-----BEGIN PRIVATE ",
+            "KEY-----",
+            "-----END ",
+            "eyJ",
+            "eyJaaaa.",
+            "sk-",
+            "ABSK",
+            "&Version=",
+        ];
+        // xorshift64 with a fixed seed: the same inputs on every run.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut piece = |text: &mut String| match next(4) {
+            0 => text.push_str(&secrets[next(secrets.len())]),
+            // A sample cut at either end; samples are ASCII.
+            1 => {
+                let s = &secrets[next(secrets.len())];
+                let cut = next(s.len() + 1);
+                text.push_str(if next(2) == 0 { &s[..cut] } else { &s[cut..] });
+            }
+            _ => text.push_str(glue[next(glue.len())]),
+        };
+        let mut seen: Vec<&str> = Vec::new();
+        let mut adjacent = 0;
+        assert!(check_against_old("").is_empty());
+        for round in 0..4000 {
+            let mut text = String::new();
+            for _ in 0..=(round % 12) {
+                piece(&mut text);
+            }
+            let spans = check_against_old(&text);
+            adjacent += spans.windows(2).filter(|w| w[0].end == w[1].start).count();
+            seen.extend(spans.iter().map(|s| s.rule));
+        }
+        // The inputs reach every rule and matches with nothing between them.
+        for (rule, _) in RULES {
+            assert!(seen.contains(&rule), "no generated match for {rule}");
+        }
+        assert!(adjacent > 0);
+        let mut long = String::new();
+        while long.len() < 200_000 {
+            piece(&mut long);
+        }
+        check_against_old(&long);
+        for hostile in ["key-", "eyJ-", "-----BEGIN ", "://a:", "bearer "] {
+            check_against_old(&hostile.repeat(1000));
+        }
+    }
+
+    #[test]
+    fn find_all_gives_rule_and_offsets_in_bytes_that_are_not_utf8() {
+        let mut blob: Vec<u8> = Vec::new();
+        let mut want = Vec::new();
+        for (rule, secret) in samples() {
+            // Bytes that are not UTF-8 around each sample.
+            blob.extend_from_slice(b"\xff\xfe ");
+            let at = blob.len();
+            blob.extend_from_slice(secret.as_bytes());
+            blob.extend_from_slice(b" \x80\n");
+            // Only the user and password part of a URL is the match.
+            let (from, to) = match rule {
+                "url_userinfo" => (secret.find("://").unwrap(), secret.find('@').unwrap()),
+                _ => (0, secret.len()),
+            };
+            want.push(Span {
+                rule,
+                start: at + from,
+                end: at + to,
+            });
+        }
+        assert!(std::str::from_utf8(&blob).is_err());
+        assert_eq!(find_all(&blob), want);
+        assert!(find_all(b"").is_empty() && find_all(b"\xff\x00plain").is_empty());
     }
 }

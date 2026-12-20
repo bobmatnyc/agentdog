@@ -57,6 +57,17 @@ Each tool event and finding has a `key`. A gap from the config check has one too
 
 The store never holds tool input, tool output, prompts, thinking, config values or command lines. Tool events keep identifiers that fit a short token alphabet, a SHA-256 of the raw line with its length and offset, and the redaction rule ids that matched the dropped fields. Findings keep rule, severity, path and name fields only, each passed through the credential redactor.
 
+A finding can also hold four typed fields. `line` is in `config.hidden_character` findings now; the other three are reserved for findings about Git content, which no check makes yet.
+
+| Field | Value |
+| --- | --- |
+| `commit` | full commit id, 40 or 64 lowercase hex digits |
+| `stage` | `staged` or `committed` |
+| `line` | line number, 1 or more |
+| `would_block` | `true` or `false`: whether a blocking hook would stop the commit |
+
+A value in any other form is not stored; the finding is kept, and `redaction.dropped_fields` names the field. In a finding with a `commit` or a `stage`, the `key` also covers `commit`, `stage` and `line`, so two secrets on different lines of one file are two incidents. In every other finding, `line` is not part of the key.
+
 State directory files: `events/`, `cursors.json`, `lock`, `meta.json`, `enrolled-repos.json`, `mcp-baseline.json`, and the inventory's `inventory-baseline.json`. All are mode 0600 in a 0700 directory.
 
 ## New repositories

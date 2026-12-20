@@ -531,6 +531,43 @@ mod tests {
     }
 
     #[test]
+    fn git_findings_are_one_incident_per_line_beside_old_records() {
+        let t = TempDir::new("store-git");
+        let now = || "2026-01-01T00:00:00Z".to_string();
+        drop(Store::open(t.path(), Limits::default()).unwrap());
+        // #9: a finding record in the form before the Git fields, with its key then.
+        let old = r#"{"finding":{"class":"rules","line":3,"line_count":1,"lines":[3],"name":"rules","path":"/r/CLAUDE.md","rule":"config.hidden_character"},"key":"ca3c9c6b18fdfd9f","kind":"finding","observed_at":"2025-12-01T00:00:00Z","seq":1,"v":1}"#;
+        let events = t.path().join("events");
+        let seg = events.join(segment_name(
+            *list_segments(&events).unwrap().last().unwrap(),
+        ));
+        fs::write(seg, format!("{old}\n")).unwrap();
+        let old: Value = serde_json::from_str(old).unwrap();
+        let git = |line: u64| {
+            let f = json!({"rule": "git.github_token", "repo": "/r", "path": "a", "line": line,
+                "stage": "staged", "would_block": true});
+            Event::finding(now(), "h", &f)
+        };
+        let batch = || vec![Event::finding(now(), "h", &old["finding"]), git(1), git(2)];
+        for written in [2, 0] {
+            let mut s = Store::open(t.path(), Limits::default()).unwrap();
+            let got = s.append(batch()).unwrap();
+            let duplicates = 3 - written;
+            assert_eq!(
+                got,
+                Appended {
+                    written,
+                    duplicates
+                }
+            );
+        }
+        let lines = all_lines(t.path());
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], old);
+        assert_eq!(lines[2]["finding"]["line"], 2);
+    }
+
+    #[test]
     fn second_writer_is_refused() {
         let t = TempDir::new("store-lock");
         let _first = Store::open(t.path(), Limits::default()).unwrap();
