@@ -301,13 +301,17 @@ fn unreadable_documents_are_one_reason() {
     assert_eq!(lock.entries[0].version.as_deref(), Some("1.0.0\t\u{1f600}"));
 }
 
+/// Version, integrity, host and `dev` flag of one entry.
+// #10: a named type keeps clippy's `type_complexity` quiet.
+type Seen<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>, bool);
+
 #[test]
 fn repeated_field_is_compared_on_every_value() {
     let body = r#"{"lockfileVersion": 3, "packages": {"node_modules/a": {"version": "1.0.0",
         "integrity": "sha512-QQ==", "integrity": "sha512-Qg==", "integrity": "sha512-Qw==",
         "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz", "dev": true, "dev": false}}}"#;
     let lock = read(body).unwrap();
-    let got: Vec<(Option<&str>, Option<&str>, Option<&str>, bool)> = lock
+    let got: Vec<Seen> = lock
         .entries
         .iter()
         .map(|e| {
