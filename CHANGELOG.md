@@ -17,6 +17,7 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 ### Fixed
 
+- `inventory` reports a directory whose listing fails partway as a gap; before, the entries read so far passed for the whole directory, so a tracked config file could be reported removed. Skills whose names are not UTF-8 no longer share one baseline entry on Linux; such a skill in an older baseline is reported as new until the baseline is recorded again. ([#70](https://github.com/bobmatnyc/agentdog/issues/70))
 - `inventory --json` escapes invisible formatting characters, such as bidirectional overrides, in file names and paths; `--text` also escapes line separators and Unicode tag characters. ([#70](https://github.com/bobmatnyc/agentdog/issues/70))
 - The `explain` receipt withholds the home directory and the user name from `transport.path`, `transport.version`, `managed_policy` paths and `error.detail`, with the plugin-list path rule; the first-run assist report does the same for its `transport.path` and `detail`. ([#63](https://github.com/bobmatnyc/agentdog/issues/63))
 

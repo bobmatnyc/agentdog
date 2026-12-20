@@ -62,6 +62,7 @@ Fixed per run: 2,000 files hashed, 256 MiB hashed, 64 MiB per file, 1 MiB per `p
 
 - **Candidate cap.** Links are processed before directories, so the 256-candidate cap never hides a link. Every candidate past the cap is listed with `dir_entry_cap`.
 - **Raw-entry cap.** Listing stops after 4,096 entries in the order the OS returns them, before candidates are selected. The directory itself gets one `dir_entry_cap` gap; the entries not read are not named, because they were never seen.
+- **Read error.** A listing that fails partway is discarded: the directory is a gap with its reason, usually `io_error`, and nothing in it is reported added, changed or removed.
 
 ## Output
 
@@ -109,7 +110,7 @@ Skill folders are read last, after every root and the config scan, so they use o
 - `skill.file_added`: the file is not in the baseline.
 - `skill.file_removed`: a baseline file is gone.
 
-In `file`, `\` is written `\\` and a byte that is not UTF-8 `\xNN`.
+In `file`, `\` is written `\\` and a byte that is not UTF-8 `\xNN`. A skill path that is not UTF-8 is written the same way in `skill_path` and the baseline, with a second leading `/`.
 
 A path not read this run, or below a directory not fully listed, is never reported removed or changed. A path the baseline could not read is never reported added: it is a `not_in_baseline` gap on every run until the baseline is deleted and recorded again. When more than 64 paths of a skill were not read, the baseline records its whole folder that way. A new skill raises `skill.unknown_provenance`, not a finding per file.
 
