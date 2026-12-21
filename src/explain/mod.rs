@@ -32,7 +32,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "cloud-account")]
+// #9: `git` uses the bounded child in every build, so the re-export is not feature-gated.
 pub(crate) use child::{ChildError, run as run_bounded};
 pub use config::Provider;
 // #38: `first-run` names the keys a config sets in its payload.
