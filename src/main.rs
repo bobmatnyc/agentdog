@@ -16,6 +16,8 @@ mod explain;
 // #38: detection, consent and the decline path.
 mod first_run;
 mod fnv;
+// #9: read-only system Git at a fixed path, for the Git pilot.
+mod git;
 mod health;
 mod inventory;
 mod json;

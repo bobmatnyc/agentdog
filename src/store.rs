@@ -152,6 +152,20 @@ fn lock_exclusive(f: &File) -> Result<(), StoreError> {
     }
 }
 
+// #9: the `flock` belongs to the open file description, and every child forked while the
+// store is open holds a copy of the lock descriptor until it execs (`O_CLOEXEC` closes it
+// only then). Closing our descriptor alone would leave the lock held by such a child, so a
+// store reopened at that moment in this process, or a sampler restarted at once, would
+// read `Locked`. `LOCK_UN` releases the lock for every copy.
+impl Drop for Store {
+    /// Releases the single-instance lock before the descriptor closes.
+    /// Test: `reopen_is_not_blocked_by_a_forked_child`.
+    fn drop(&mut self) {
+        // SAFETY: flock on the descriptor this store owns; no memory access.
+        unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl Store {
     /// Opens (creating if needed) the store under `root`, taking the single-instance lock.
     ///
@@ -565,6 +579,81 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], old);
         assert_eq!(lines[2]["finding"]["line"], 2);
+    }
+
+    /// A pipe whose two ends close on exec; `(read, write)`.
+    fn cloexec_pipe() -> (libc::c_int, libc::c_int) {
+        let mut fds: [libc::c_int; 2] = [0; 2];
+        // SAFETY: pipe fills the two descriptors of `fds`; fcntl only sets their flags.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            for fd in fds {
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+        }
+        (fds[0], fds[1])
+    }
+
+    /// #9: a child forked while the store is open, and not yet exec'd, holds a copy of the
+    /// lock descriptor; dropping the store must still release the lock at once.
+    ///
+    /// What: the child signals on `forked` from `pre_exec` and then blocks on `release`, so
+    /// its copy lives until the reopen has been tried, however loaded the host is. The
+    /// parent waits at most `WAIT_MS` for the signal, so a spawn that fails before
+    /// `pre_exec` fails the test instead of hanging it; the child is always released and
+    /// reaped.
+    #[test]
+    fn reopen_is_not_blocked_by_a_forked_child() {
+        use std::os::unix::process::CommandExt;
+        const WAIT_MS: libc::c_int = 5000;
+        let t = TempDir::new("store-fork");
+        let s = Store::open(t.path(), Limits::default()).unwrap();
+        let (forked_rd, forked_wr) = cloexec_pipe();
+        let (release_rd, release_wr) = cloexec_pipe();
+        let child = std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "exit 0"]).env_clear();
+            // SAFETY: after fork the closure calls only write(2) and read(2), both
+            // async-signal-safe, on descriptors this test owns; no allocation, no std call.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let mut b = [0u8; 1];
+                    libc::write(forked_wr, b"x".as_ptr().cast(), 1);
+                    libc::read(release_rd, b.as_mut_ptr().cast(), 1);
+                    Ok(())
+                });
+            }
+            cmd.status()
+        });
+        let mut poll = libc::pollfd {
+            fd: forked_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, a bounded wait.
+        let forked = unsafe { libc::poll(&mut poll, 1, WAIT_MS) } == 1;
+        let held = if forked {
+            drop(s);
+            let reopened = Store::open(t.path(), Limits::default());
+            reopened.as_ref().err().map(|e| e.to_string())
+        } else {
+            None
+        };
+        // SAFETY: one byte from a static buffer; releases the child whether or not it forked.
+        unsafe { libc::write(release_wr, b"x".as_ptr().cast(), 1) };
+        let status = child.join().expect("spawn thread panicked");
+        // SAFETY: closes the four pipe descriptors this test opened.
+        unsafe {
+            for fd in [forked_rd, forked_wr, release_rd, release_wr] {
+                libc::close(fd);
+            }
+        }
+        assert!(
+            forked,
+            "the child did not reach pre_exec within {WAIT_MS} ms"
+        );
+        assert!(status.as_ref().is_ok_and(|st| st.success()), "{status:?}");
+        assert_eq!(held, None, "the forked child's copy kept the lock");
     }
 
     #[test]
