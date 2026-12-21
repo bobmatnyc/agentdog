@@ -64,6 +64,17 @@ Commands:
                             store; see docs/agent/sampler.md
   events [--state-dir DIR] [--since RFC3339] [--limit N]
                             Print stored events as JSON lines, oldest first
+  git enroll --pilot --repo DIR [--state-dir DIR]
+                            PILOT ONLY: enroll one Git repository; installs a
+                            pre-commit hook that never rejects a commit and runs
+                            the hook that was there before, and records it. A
+                            second repository is refused; without --pilot it is
+                            refused (it needs the settings unlock). See
+                            docs/agent/git-pilot.md
+  git undo --pilot [--state-dir DIR]
+                            PILOT ONLY: remove the pilot hook, put the earlier
+                            hook back and drop the record; anything changed
+                            since enroll is left in place and named
 ";
 
 // #38 (d): the accept path exists only in the default build.
@@ -159,6 +170,8 @@ enum Command {
     FirstRun(first_run::Options),
     Run(sampler::Options),
     Events(sampler::EventsOptions),
+    GitEnroll(git::pilot::Options),
+    GitUndo(git::pilot::UndoOptions),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -187,6 +200,9 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         // #8: the sampler service and its store reader.
         ["run", ..] => sampler::parse(&args[1..]).map(Command::Run),
         ["events", ..] => sampler::parse_events(&args[1..]).map(Command::Events),
+        // #9: the one-repository pilot and its undo.
+        ["git", "enroll", ..] => git::pilot::parse_enroll(&args[2..]).map(Command::GitEnroll),
+        ["git", "undo", ..] => git::pilot::parse_undo(&args[2..]).map(Command::GitUndo),
         _ => Err(()),
     }
 }
@@ -340,6 +356,21 @@ fn main() -> ExitCode {
             }
             Err(message) => fail("events", &message, 1),
         },
+        // #9: exit 0 when enrolled or fully undone; 1 for a refusal or a gap left by undo.
+        Ok(Command::GitEnroll(opts)) => match git::pilot::run_enroll(&opts) {
+            Ok(report) => {
+                emit(&format!("{report:#}\n"));
+                ExitCode::SUCCESS
+            }
+            Err(refusal) => fail("git enroll", &refusal.message(), 1),
+        },
+        Ok(Command::GitUndo(opts)) => match git::pilot::run_undo(&opts) {
+            Ok((report, clean)) => {
+                emit(&format!("{report:#}\n"));
+                ExitCode::from(if clean { 0 } else { 1 })
+            }
+            Err(refusal) => fail("git undo", &refusal.message(), 1),
+        },
         Err(()) => {
             eprint!("{}", usage());
             ExitCode::from(2)
@@ -376,6 +407,18 @@ mod tests {
         for (input, want) in cases {
             let args: Vec<String> = input.iter().map(|s| s.to_string()).collect();
             assert_eq!(parse_args(&args), want, "args={input:?}");
+        }
+    }
+
+    /// #9: both pilot commands are marked pilot only in the help text.
+    #[test]
+    fn help_marks_the_git_commands_pilot_only() {
+        let help = usage();
+        for cmd in ["git enroll --pilot", "git undo --pilot"] {
+            let at = help.find(cmd).unwrap_or_else(|| panic!("{cmd} missing"));
+            let rest = &help[at..];
+            let next = rest[1..].find("\n  git ").map_or(rest.len(), |n| n + 1);
+            assert!(rest[..next].contains("PILOT ONLY"), "{cmd}");
         }
     }
 
