@@ -86,11 +86,32 @@ pub(super) fn system_git(test: &str) -> Option<Git> {
     }
 }
 
+/// `-c` settings for fixture Git: no background work after the command returns.
+///
+/// Why: #9. A porcelain `git commit` runs `git maintenance run --auto`, detached since Git
+/// 2.49, which can create `.git/objects/maintenance.lock` while a test snapshots the
+/// repository. A fixture command leaves nothing running.
+pub(super) const NO_BACKGROUND: [&str; 12] = [
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "maintenance.autoDetach=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "gc.autoDetach=false",
+    "-c",
+    "fetch.writeCommitGraph=false",
+    "-c",
+    "core.fsmonitor=false",
+];
+
 /// Runs the system Git to build a fixture; never the code under test.
 pub(super) fn setup(git: &Git, repo: &Path, args: &[&str]) -> Vec<u8> {
     let out = Command::new(&git.program)
         .env_clear()
         .envs(ENV)
+        .args(NO_BACKGROUND)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
         .args([
             "-c",

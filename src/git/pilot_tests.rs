@@ -3,7 +3,7 @@
 // See #9
 
 use super::*;
-use crate::git::tests::{Tmp, setup, system_git, write_exec};
+use crate::git::tests::{NO_BACKGROUND, Tmp, setup, system_git, write_exec};
 use crate::git::{ENV, Git};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -82,6 +82,7 @@ fn commit(git: &Git, repo: &Path, msg: &str) -> Output {
         let out = Command::new(&git.program)
             .env_clear()
             .envs(ENV)
+            .args(NO_BACKGROUND)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
             .args(["-c", "commit.gpgsign=false"])
             .arg("-C")
