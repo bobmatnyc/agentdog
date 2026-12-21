@@ -6,6 +6,7 @@ use super::*;
 use crate::git::tests::{Tmp, setup, system_git, write_exec};
 use crate::git::{ENV, Git};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, symlink};
@@ -62,7 +63,6 @@ fn pilot(repo: &Path) -> Options {
     Options {
         pilot: true,
         repo: repo.to_path_buf(),
-        state_dir: None,
     }
 }
 
@@ -110,11 +110,17 @@ fn parse_needs_one_explicit_repo() {
     assert_eq!(parse_enroll(&w(&["--pilot", "--repo", ""])), Err(()));
     let general = parse_enroll(&w(&["--repo", "a"])).unwrap();
     assert!(!general.pilot);
-    let p = parse_enroll(&w(&["--pilot", "--repo", "a", "--state-dir", "s"])).unwrap();
+    let p = parse_enroll(&w(&["--repo", "a", "--pilot"])).unwrap();
     assert!(p.pilot && p.repo == Path::new("a"));
-    assert_eq!(p.state_dir.as_deref(), Some(Path::new("s")));
+    // The lock is per user: no flag moves it.
+    assert_eq!(
+        parse_enroll(&w(&["--pilot", "--repo", "a", "--state-dir", "s"])),
+        Err(())
+    );
+    assert_eq!(parse_undo(&w(&["--pilot", "--state-dir", "s"])), Err(()));
     assert_eq!(parse_undo(&w(&[])), Err(()));
-    assert_eq!(parse_undo(&w(&["--pilot"])), Ok(UndoOptions::default()));
+    assert_eq!(parse_undo(&w(&["--pilot", "--pilot"])), Err(()));
+    assert_eq!(parse_undo(&w(&["--pilot"])), Ok(UndoOptions));
 }
 
 /// #9: enroll installs the hook and a record, both marked pilot only, and the report says
@@ -364,6 +370,24 @@ fn hostile_hooks_are_refused_without_writes() {
     let hooks = dir_fd(&r.join(".git/hooks"));
     assert_eq!(check_hooks(&hooks), Err(Refusal::NameTaken(PRIOR)));
 
+    // An existing hook that reads its own name would run as PRIOR and could pass silently.
+    for (i, body) in [
+        "#!/bin/sh\nhook=$(basename \"$0\")\nexec run \"$hook\"\n",
+        "#!/bin/sh\nexec run \"${0##*/}\"\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = bare_hooks(&t, &format!("own-name-{i}"));
+        fs::write(hook_path(&r, HOOK_NAME), body).unwrap();
+        let hooks = dir_fd(&r.join(".git/hooks"));
+        assert_eq!(
+            check_hooks(&hooks),
+            Err(Refusal::PriorReadsOwnName),
+            "{body}"
+        );
+    }
+
     // The config sends Git to another hooks directory.
     for name in ["config", "config.worktree"] {
         let r = bare_hooks(&t, &format!("hookspath-{name}"));
@@ -470,4 +494,107 @@ fn state_failure_is_named_and_writes_nothing_in_the_repo() {
     let before = snapshot(&r);
     assert_eq!(enroll(&pilot(&r), &state, Git::system), Err(Refusal::State));
     assert_eq!(snapshot(&r), before);
+}
+
+/// The lock directory for `HOME` = `home`.
+fn want_lock(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/agentdog")
+    } else {
+        home.join(".local/state/agentdog")
+    }
+}
+
+/// An environment with `HOME`, `AGENTDOG_STATE_DIR` and `XDG_STATE_HOME` set.
+fn env_with(home: &Path, state: &Path, xdg: &Path) -> impl Fn(&str) -> Option<OsString> {
+    let vars = [
+        ("HOME", home.as_os_str().to_owned()),
+        ("AGENTDOG_STATE_DIR", state.as_os_str().to_owned()),
+        ("XDG_STATE_HOME", xdg.as_os_str().to_owned()),
+    ];
+    move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+}
+
+/// #9: the one-repository lock is per user: two state directories (the variable or the
+/// XDG one) give the same lock, so the second repository is refused.
+#[test]
+fn the_lock_is_per_user_not_per_state_dir() {
+    let t = Tmp::new("pilot-lock");
+    let home = t.p("home");
+    let (s1, s2, xdg) = (t.p("s1"), t.p("s2"), t.p("xdg"));
+    let e1 = env_with(&home, &s1, &xdg);
+    let e2 = env_with(&home, &s2, &t.p("xdg2"));
+    assert_eq!(lock_dir(&e1), Some(want_lock(&home)));
+    assert_eq!(lock_dir(&e2), Some(want_lock(&home)));
+    let none = |_: &str| -> Option<OsString> { None };
+    assert_eq!(lock_dir(&none), None);
+    let relative = |k: &str| match k {
+        "HOME" => Some(OsString::from("rel")),
+        _ => None,
+    };
+    assert_eq!(lock_dir(&relative), None);
+    assert_eq!(run_undo(&none), Err(Refusal::LockDir));
+
+    let Some(git) = system_git("the_lock_is_per_user_not_per_state_dir") else {
+        return;
+    };
+    let (a, b) = (repo(&git, &t, "a"), repo(&git, &t, "b"));
+    run_enroll(&pilot(&a), &e1).unwrap();
+    let before = snapshot(&b);
+    assert_eq!(run_enroll(&pilot(&b), &e2), Err(Refusal::AlreadyEnrolled));
+    assert_eq!(snapshot(&b), before);
+    assert!(want_lock(&home).join(RECORD_FILE).exists());
+    assert!(!s1.exists() && !s2.exists() && !xdg.exists());
+    let (v, clean) = run_undo(&e2).unwrap();
+    assert!(clean, "{v}");
+    assert!(!want_lock(&home).join(RECORD_FILE).exists());
+}
+
+/// #9: a failed install rolls back: the mid-install layout goes back to the exact
+/// earlier one, a missing prior hook is a named gap, and an enroll whose record write
+/// fails leaves the repository as it was and no record.
+#[test]
+fn a_failed_install_rolls_back_to_the_exact_layout() {
+    let t = Tmp::new("pilot-rollback");
+    // Mid-install: NEW written, the prior hook moved aside, pre-commit not placed yet.
+    let r = bare_hooks(&t, "mid");
+    write_exec(&hook_path(&r, HOOK_NAME), "#!/bin/sh\nexit 0\n");
+    let before = snapshot(&r);
+    fs::rename(hook_path(&r, HOOK_NAME), hook_path(&r, PRIOR)).unwrap();
+    fs::write(hook_path(&r, NEW), HOOK).unwrap();
+    let out = restore(&dir_fd(&r.join(".git/hooks")), true);
+    assert!(out.gaps.is_empty(), "{:?}", out.gaps);
+    assert_eq!(
+        out.done,
+        vec!["partial_hook_removed", "prior_hook_restored"]
+    );
+    assert_eq!(snapshot(&r), before);
+
+    // The pilot hook is in place but the prior hook it chains is gone.
+    let r = bare_hooks(&t, "missing");
+    fs::write(hook_path(&r, HOOK_NAME), HOOK).unwrap();
+    let out = restore(&dir_fd(&r.join(".git/hooks")), true);
+    assert_eq!(out.done, vec!["hook_removed"]);
+    assert_eq!(out.gaps, vec!["prior_hook_missing"]);
+
+    let Some(git) = system_git("a_failed_install_rolls_back_to_the_exact_layout") else {
+        return;
+    };
+    let r = repo(&git, &t, "repo");
+    write_exec(&hook_path(&r, HOOK_NAME), "#!/bin/sh\nexit 0\n");
+    let lock = t.p("lock");
+    // The final record write goes through `<record>.tmp`; a directory there fails it
+    // after the hook is placed and the prior hook moved.
+    fs::create_dir_all(lock.join(format!("{RECORD_FILE}.tmp"))).unwrap();
+    let before = snapshot(&r);
+    let got = enroll(&pilot(&r), &lock, Git::system);
+    assert_eq!(
+        got,
+        Err(Refusal::Install {
+            step: "record",
+            gaps: Vec::new()
+        })
+    );
+    assert_eq!(snapshot(&r), before);
+    assert!(!lock.join(RECORD_FILE).exists());
 }

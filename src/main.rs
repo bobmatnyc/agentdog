@@ -64,14 +64,14 @@ Commands:
                             store; see docs/agent/sampler.md
   events [--state-dir DIR] [--since RFC3339] [--limit N]
                             Print stored events as JSON lines, oldest first
-  git enroll --pilot --repo DIR [--state-dir DIR]
+  git enroll --pilot --repo DIR
                             PILOT ONLY: enroll one Git repository; installs a
                             pre-commit hook that never rejects a commit and runs
-                            the hook that was there before, and records it. A
-                            second repository is refused; without --pilot it is
-                            refused (it needs the settings unlock). See
-                            docs/agent/git-pilot.md
-  git undo --pilot [--state-dir DIR]
+                            the hook that was there before, and records it in a
+                            per-user file. A second repository is refused;
+                            without --pilot it is refused (it needs the settings
+                            unlock). See docs/agent/git-pilot.md
+  git undo --pilot
                             PILOT ONLY: remove the pilot hook, put the earlier
                             hook back and drop the record; anything changed
                             since enroll is left in place and named
@@ -357,20 +357,26 @@ fn main() -> ExitCode {
             Err(message) => fail("events", &message, 1),
         },
         // #9: exit 0 when enrolled or fully undone; 1 for a refusal or a gap left by undo.
-        Ok(Command::GitEnroll(opts)) => match git::pilot::run_enroll(&opts) {
-            Ok(report) => {
-                emit(&format!("{report:#}\n"));
-                ExitCode::SUCCESS
+        Ok(Command::GitEnroll(opts)) => {
+            let env = |k: &str| std::env::var_os(k);
+            match git::pilot::run_enroll(&opts, &env) {
+                Ok(report) => {
+                    emit(&format!("{report:#}\n"));
+                    ExitCode::SUCCESS
+                }
+                Err(refusal) => fail("git enroll", &refusal.message(), 1),
             }
-            Err(refusal) => fail("git enroll", &refusal.message(), 1),
-        },
-        Ok(Command::GitUndo(opts)) => match git::pilot::run_undo(&opts) {
-            Ok((report, clean)) => {
-                emit(&format!("{report:#}\n"));
-                ExitCode::from(if clean { 0 } else { 1 })
+        }
+        Ok(Command::GitUndo(_)) => {
+            let env = |k: &str| std::env::var_os(k);
+            match git::pilot::run_undo(&env) {
+                Ok((report, clean)) => {
+                    emit(&format!("{report:#}\n"));
+                    ExitCode::from(if clean { 0 } else { 1 })
+                }
+                Err(refusal) => fail("git undo", &refusal.message(), 1),
             }
-            Err(refusal) => fail("git undo", &refusal.message(), 1),
-        },
+        }
         Err(()) => {
             eprint!("{}", usage());
             ExitCode::from(2)

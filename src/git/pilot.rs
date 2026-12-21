@@ -7,8 +7,9 @@
 //! stays behind the settings unlock, which this build does not have.
 //! What: `enroll` refuses without `--pilot`, checks the repository with the fixed-path
 //! Git call (`Git::head`), and refuses a repository whose config sets `core.hooksPath`
-//! (the hook would never run). It then creates the record [`RECORD_FILE`] in the state
-//! directory exclusively, so a second repository is refused, and installs [`HOOK`] as
+//! (the hook would never run) or whose existing hook reads its own name. It then creates
+//! the record [`RECORD_FILE`] in the per-user lock directory exclusively, so a second
+//! repository is refused, and installs [`HOOK`] as
 //! `.git/hooks/pre-commit`. An existing hook is renamed to [`PRIOR`], never rewritten,
 //! and [`HOOK`] hands over to it, so its decision stands. `undo` removes a hook only while
 //! its bytes are still [`HOOK`], renames the prior hook back, and removes the record last;
@@ -16,12 +17,13 @@
 //! repository goes through directory handles opened without following links, and no
 //! rename replaces an existing name.
 //! Limits: the scan is not built, so the hook only runs the prior hook (`scan_not_built`).
-//! Between renaming the prior hook away and renaming [`HOOK`] in, a commit in another
-//! process runs no pre-commit hook. A `core.hooksPath` in the user's global config is not
-//! read and also skips the hook.
+//! Between renaming the prior hook away and renaming [`HOOK`] in (and back, in undo), a
+//! commit in another process runs no pre-commit hook. A `core.hooksPath` from anywhere but
+//! the repository's own config files is not read and also skips the hook.
 //! Test: see `pilot_tests.rs`, one test per guard.
 // See #9
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
@@ -41,7 +43,7 @@ use crate::state;
 #[path = "pilot_tests.rs"]
 mod tests;
 
-/// The pilot record in the state directory.
+/// The pilot record, in the per-user lock directory (`lock_dir`).
 const RECORD_FILE: &str = "git-pilot.json";
 /// The hook Git runs before a commit.
 const HOOK_NAME: &str = "pre-commit";
@@ -54,6 +56,8 @@ const MARKER: &str = "# agentdog git pilot hook";
 /// Shown in the record and every report.
 const PILOT_NOTE: &str = "pilot only: one repository; enrolling more needs the settings \
                               unlock, which this build does not have";
+/// Text in an existing hook that shows it reads its own name.
+const OWN_NAME: [&[u8]; 3] = [b"$0", b"${0", b"basename"];
 /// Largest `config` read for the `core.hooksPath` check.
 const CONFIG_MAX: usize = 1024 * 1024;
 /// Largest record read by `undo`.
@@ -80,14 +84,11 @@ pub struct Options {
     /// `--pilot` was given.
     pub pilot: bool,
     pub repo: PathBuf,
-    pub state_dir: Option<PathBuf>,
 }
 
 /// `git undo` options; `--pilot` is required to parse.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct UndoOptions {
-    pub state_dir: Option<PathBuf>,
-}
+pub struct UndoOptions;
 
 /// Parses the words after `git enroll`; exactly one `--repo` is required.
 ///
@@ -105,11 +106,7 @@ pub fn parse_enroll(args: &[String]) -> Result<Options, ()> {
                     it.next().filter(|v| !v.is_empty()).ok_or(())?,
                 ));
             }
-            "--state-dir" if o.state_dir.is_none() => {
-                o.state_dir = Some(PathBuf::from(
-                    it.next().filter(|v| !v.is_empty()).ok_or(())?,
-                ));
-            }
+            // #9: no `--state-dir`: the pilot lock is per user (see `lock_dir`).
             _ => return Err(()),
         }
     }
@@ -121,24 +118,11 @@ pub fn parse_enroll(args: &[String]) -> Result<Options, ()> {
 ///
 /// Test: `parse_needs_one_explicit_repo`.
 pub fn parse_undo(args: &[String]) -> Result<UndoOptions, ()> {
-    let mut o = UndoOptions::default();
-    let mut pilot = false;
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        match flag.as_str() {
-            "--pilot" if !pilot => pilot = true,
-            "--state-dir" if o.state_dir.is_none() => {
-                o.state_dir = Some(PathBuf::from(
-                    it.next().filter(|v| !v.is_empty()).ok_or(())?,
-                ));
-            }
-            _ => return Err(()),
-        }
+    // #9: exactly `--pilot`; no `--state-dir` (see `lock_dir`).
+    match args {
+        [flag] if flag == "--pilot" => Ok(UndoOptions),
+        _ => Err(()),
     }
-    if !pilot {
-        return Err(());
-    }
-    Ok(o)
 }
 
 /// Why `enroll` did nothing (or rolled back). Each is named; none is a silent success.
@@ -164,8 +148,15 @@ pub enum Refusal {
     HookAlreadyInstalled,
     /// A name the pilot needs (`PRIOR`, `NEW`) already exists.
     NameTaken(&'static str),
-    /// The state directory or the record could not be written or read.
+    /// The pilot lock directory or the record could not be written or read.
     State,
+    /// `HOME` is unset, empty or relative, so there is no per-user lock directory.
+    LockDir,
+    /// The record exists but cannot be read or parsed.
+    RecordUnreadable,
+    /// The existing `pre-commit` reads its own name (`$0`, `basename`); run under the
+    /// renamed path it could pass silently.
+    PriorReadsOwnName,
     /// A write in the repository failed at `step`; the rollback left `gaps`.
     Install {
         step: &'static str,
@@ -188,6 +179,9 @@ impl Refusal {
             Refusal::HookAlreadyInstalled => "hook_already_installed",
             Refusal::NameTaken(_) => "hook_name_taken",
             Refusal::State => "state_unavailable",
+            Refusal::LockDir => "lock_dir_unavailable",
+            Refusal::RecordUnreadable => "record_unreadable",
+            Refusal::PriorReadsOwnName => "prior_hook_reads_own_name",
             Refusal::Install { .. } => "install_failed",
         }
     }
@@ -205,6 +199,14 @@ impl Refusal {
                     .to_string()
             }
             Refusal::NameTaken(n) => format!("{n} already exists in the hooks directory"),
+            Refusal::State | Refusal::RecordUnreadable => format!(
+                "the pilot record {RECORD_FILE} in the per-user lock directory cannot be \
+                 used; see Recovery in docs/agent/git-pilot.md"
+            ),
+            Refusal::LockDir => "HOME must be an absolute path".to_string(),
+            Refusal::PriorReadsOwnName => "the existing pre-commit hook reads its own name \
+                                           ($0 or basename); it would run under another name"
+                .to_string(),
             Refusal::Install { step, gaps } => {
                 format!("{step} failed; rollback gaps: {}", gaps_text(gaps))
             }
@@ -222,15 +224,36 @@ fn gaps_text(gaps: &[&str]) -> String {
     }
 }
 
-/// `enroll` with the state directory and Git resolved the default way.
-pub fn run_enroll(o: &Options) -> Result<Value, Refusal> {
-    let dir = state::resolve_dir(o.state_dir.as_deref()).ok_or(Refusal::State)?;
+/// The per-user directory that holds the pilot record, which is the one-repository lock.
+///
+/// Why: #9. The lock must hold per user. `--state-dir`, `AGENTDOG_STATE_DIR` and
+/// `XDG_STATE_HOME` each move the state directory, so two of them could enroll two
+/// repositories; none is read here.
+/// What: `$HOME/Library/Application Support/agentdog` on macOS and
+/// `$HOME/.local/state/agentdog` on Linux (the default state directory with no override).
+/// `None` when `HOME` is unset, empty or relative.
+/// Test: `the_lock_is_per_user_not_per_state_dir`.
+fn lock_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = PathBuf::from(env("HOME")?);
+    if !home.is_absolute() {
+        return None;
+    }
+    Some(if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/agentdog")
+    } else {
+        home.join(".local/state/agentdog")
+    })
+}
+
+/// `enroll` with the per-user lock directory and the system Git.
+pub fn run_enroll(o: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Value, Refusal> {
+    let dir = lock_dir(env).ok_or(Refusal::LockDir)?;
     enroll(o, &dir, Git::system)
 }
 
-/// `undo` with the state directory resolved the default way.
-pub fn run_undo(o: &UndoOptions) -> Result<(Value, bool), Refusal> {
-    let dir = state::resolve_dir(o.state_dir.as_deref()).ok_or(Refusal::State)?;
+/// `undo` with the per-user lock directory.
+pub fn run_undo(env: &dyn Fn(&str) -> Option<OsString>) -> Result<(Value, bool), Refusal> {
+    let dir = lock_dir(env).ok_or(Refusal::LockDir)?;
     undo(&dir)
 }
 
@@ -243,7 +266,7 @@ pub fn run_undo(o: &UndoOptions) -> Result<(Value, bool), Refusal> {
 /// `general_enroll_refuses_without_the_unlock`, `a_second_repository_is_refused`.
 pub fn enroll(
     o: &Options,
-    state_dir: &Path,
+    lock: &Path,
     git: impl FnOnce() -> Result<Git, Gap>,
 ) -> Result<Value, Refusal> {
     // #9: outside the pilot, enrolling needs the settings unlock, which this build lacks.
@@ -276,8 +299,8 @@ pub fn enroll(
             "scan": "not_built",
         })
     };
-    create_record(state_dir, &rec("installing"))?;
-    let record = state_dir.join(RECORD_FILE);
+    create_record(lock, &rec("installing"))?;
+    let record = lock.join(RECORD_FILE);
     let installed = install(&hooks, chained).and_then(|()| {
         let bytes = serde_json::to_vec_pretty(&rec("enrolled")).map_err(|_| "record")?;
         state::write_atomic(&record, &bytes).map_err(|_| "record")
@@ -285,7 +308,7 @@ pub fn enroll(
     if let Err(step) = installed {
         let mut out = restore(&hooks, chained);
         let removed = if out.gaps.is_empty() {
-            remove_record(state_dir)
+            remove_record(lock)
         } else {
             Ok(())
         };
@@ -316,9 +339,9 @@ pub fn enroll(
 /// recorded repository, and the record is removed only when it left no gap.
 /// Test: `enroll_then_undo_is_byte_identical`, `undo_is_idempotent_and_finishes_a_stopped_undo`,
 /// `undo_leaves_what_changed_and_names_it`.
-pub fn undo(state_dir: &Path) -> Result<(Value, bool), Refusal> {
+pub fn undo(lock: &Path) -> Result<(Value, bool), Refusal> {
     let mut text = Vec::new();
-    match File::open(state_dir.join(RECORD_FILE)) {
+    match File::open(lock.join(RECORD_FILE)) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let v = json!({"pilot_only": true, "action": "undo", "status": "not_enrolled",
                            "done": [], "gaps": []});
@@ -328,16 +351,18 @@ pub fn undo(state_dir: &Path) -> Result<(Value, bool), Refusal> {
         Ok(f) => {
             f.take(RECORD_MAX)
                 .read_to_end(&mut text)
-                .map_err(|_| Refusal::State)?;
+                .map_err(|_| Refusal::RecordUnreadable)?;
         }
     }
-    let rec: Value = serde_json::from_slice(&text).map_err(|_| Refusal::State)?;
-    let repo = rec["repo"].as_str().ok_or(Refusal::State)?;
-    let hook_sha = rec["hook"]["sha256"].as_str().ok_or(Refusal::State)?;
+    let rec: Value = serde_json::from_slice(&text).map_err(|_| Refusal::RecordUnreadable)?;
+    let repo = rec["repo"].as_str().ok_or(Refusal::RecordUnreadable)?;
+    let hook_sha = rec["hook"]["sha256"]
+        .as_str()
+        .ok_or(Refusal::RecordUnreadable)?;
     let chained = match &rec["hook"]["prior"] {
         Value::Null => false,
         Value::String(p) if p == PRIOR => true,
-        _ => return Err(Refusal::State),
+        _ => return Err(Refusal::RecordUnreadable),
     };
     let mut out = Outcome::default();
     if hook_sha != digest(HOOK.as_bytes()) {
@@ -352,7 +377,7 @@ pub fn undo(state_dir: &Path) -> Result<(Value, bool), Refusal> {
     }
     // #9: the record goes last, and only when the repository is back as it was.
     let removed = if out.gaps.is_empty() {
-        remove_record(state_dir)
+        remove_record(lock)
     } else {
         Ok(())
     };
@@ -526,6 +551,11 @@ fn check_hooks(hooks: &OwnedFd) -> Result<bool, Refusal> {
             // #9: chaining the pilot hook to itself would loop on every commit.
             if b.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()) {
                 return Err(Refusal::HookAlreadyInstalled);
+            }
+            // #9: a hook that dispatches on its own name would run as PRIOR and could pass
+            // silently (husky 4, yorkie); refused rather than chained.
+            if OWN_NAME.iter().any(|n| b.windows(n.len()).any(|w| w == *n)) {
+                return Err(Refusal::PriorReadsOwnName);
             }
             true
         }

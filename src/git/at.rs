@@ -6,6 +6,9 @@
 //! What: every call takes an open directory handle and one name in it (`openat`,
 //! `fstatat`, `unlinkat`, and `renameat2` / `renameatx_np` with no-replace), with
 //! `O_NOFOLLOW` on every open.
+//! Limits: `unlink_same` compares the device and inode of the name with those of the file
+//! it read, then unlinks the name; a file swapped in between those two calls would be
+//! removed. POSIX has no unlink-if-same-inode call, so the window stays one system call.
 //! Test: `hostile_hooks_are_refused_without_writes`, `renames_never_replace` in
 //! `pilot_tests.rs`.
 // See #9
