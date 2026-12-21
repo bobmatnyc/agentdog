@@ -28,7 +28,7 @@
 //! (environment and `-c` overrides) and hold under such a race.
 //! Test: see `tests.rs`, one test per guard.
 // See #9
-// #9: the pilot's one-repository command (issue #9) is the first caller; until then only tests call this.
+// #9: the pilot command calls `head`; the diff calls wait for the scan, so only tests call them.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::ffi::OsString;
@@ -41,6 +41,9 @@ use std::time::Duration;
 
 use crate::explain::{ChildError, run_bounded};
 
+// #9: `agentdog git enroll --pilot` and `agentdog git undo --pilot`.
+mod at;
+pub mod pilot;
 #[cfg(test)]
 mod tests;
 

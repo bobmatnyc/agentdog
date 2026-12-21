@@ -11,17 +11,17 @@ use std::process::Command;
 use std::time::Instant;
 
 /// A scratch directory, removed on drop.
-struct Tmp(PathBuf);
+pub(super) struct Tmp(PathBuf);
 
 impl Tmp {
-    fn new(name: &str) -> Tmp {
+    pub(super) fn new(name: &str) -> Tmp {
         let d = std::env::temp_dir().join(format!("agentdog-git-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         Tmp(d)
     }
 
-    fn p(&self, rel: &str) -> PathBuf {
+    pub(super) fn p(&self, rel: &str) -> PathBuf {
         self.0.join(rel)
     }
 }
@@ -42,7 +42,7 @@ impl Drop for Tmp {
 /// What: the body goes to a side file; a child `/bin/cp`, waited for, writes the
 /// executable, so the only write handle lived and died in that child; the side file is
 /// removed.
-fn write_exec(path: &Path, body: &str) {
+pub(super) fn write_exec(path: &Path, body: &str) {
     let name = path.file_name().unwrap().to_string_lossy();
     let side = path.with_file_name(format!(".{name}.body"));
     fs::write(&side, body).unwrap();
@@ -76,7 +76,7 @@ fn fake(t: &Tmp, body: &str, timeout: Duration, max_out: usize) -> (Git, PathBuf
 }
 
 /// The system Git, or `None` with the reason printed.
-fn system_git(test: &str) -> Option<Git> {
+pub(super) fn system_git(test: &str) -> Option<Git> {
     match Git::system() {
         Ok(g) => Some(g),
         Err(gap) => {
@@ -86,11 +86,32 @@ fn system_git(test: &str) -> Option<Git> {
     }
 }
 
+/// `-c` settings for fixture Git: no background work after the command returns.
+///
+/// Why: #9. A porcelain `git commit` runs `git maintenance run --auto`, detached since Git
+/// 2.49, which can create `.git/objects/maintenance.lock` while a test snapshots the
+/// repository. A fixture command leaves nothing running.
+pub(super) const NO_BACKGROUND: [&str; 12] = [
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "maintenance.autoDetach=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "gc.autoDetach=false",
+    "-c",
+    "fetch.writeCommitGraph=false",
+    "-c",
+    "core.fsmonitor=false",
+];
+
 /// Runs the system Git to build a fixture; never the code under test.
-fn setup(git: &Git, repo: &Path, args: &[&str]) -> Vec<u8> {
+pub(super) fn setup(git: &Git, repo: &Path, args: &[&str]) -> Vec<u8> {
     let out = Command::new(&git.program)
         .env_clear()
         .envs(ENV)
+        .args(NO_BACKGROUND)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
         .args([
             "-c",
