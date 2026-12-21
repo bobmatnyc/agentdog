@@ -283,6 +283,9 @@ fn undo_is_idempotent_and_finishes_a_stopped_undo() {
     assert_eq!(snapshot(&r), before);
 }
 
+/// A named change to the installed hook and the gap undo must report for it.
+type Case<'a> = (&'a str, &'a dyn Fn(&Path), &'a str);
+
 /// #9: undo never removes or overwrites a hook that changed after enroll; it names the
 /// gap, leaves the prior hook where it is, and keeps the record.
 #[test]
@@ -294,7 +297,7 @@ fn undo_leaves_what_changed_and_names_it() {
     let outside = t.p("outside.sh");
     fs::write(&outside, "keep\n").unwrap();
     let edited = format!("{HOOK}# edited by the user\n");
-    let cases: [(&str, &dyn Fn(&Path), &str); 2] = [
+    let cases: [Case; 2] = [
         (
             "edited",
             &|p: &Path| fs::write(p, edited.as_bytes()).unwrap(),
