@@ -523,7 +523,8 @@ fn the_lock_is_per_user_not_per_state_dir() {
     let home = t.p("home");
     let (s1, s2, xdg) = (t.p("s1"), t.p("s2"), t.p("xdg"));
     let e1 = env_with(&home, &s1, &xdg);
-    let e2 = env_with(&home, &s2, &t.p("xdg2"));
+    let xdg2 = t.p("xdg2");
+    let e2 = env_with(&home, &s2, &xdg2);
     assert_eq!(lock_dir(&e1), Some(want_lock(&home)));
     assert_eq!(lock_dir(&e2), Some(want_lock(&home)));
     let none = |_: &str| -> Option<OsString> { None };
