@@ -11,7 +11,7 @@ agentdog git undo --pilot
 
 - `--repo`: the repository's top directory. Exactly one is required; there is no default.
 
-The record `git-pilot.json` is the one-repository lock, so it lives in one place per user: `$HOME/Library/Application Support/agentdog` on macOS and `$HOME/.local/state/agentdog` on Linux. These are the default state directories with no override. `--state-dir`, `AGENTDOG_STATE_DIR` and `XDG_STATE_HOME` are not read: each can point at a different directory, and two directories would allow two repositories. `HOME` unset, empty or relative is the refusal `lock_dir_unavailable`.
+The record `git-pilot.json` is the one-repository lock, so it lives in one place per user: `$HOME/Library/Application Support/agentdog` on macOS and `$HOME/.local/state/agentdog` on Linux. These are the default state directories with no override. `--state-dir`, `AGENTDOG_STATE_DIR` and `XDG_STATE_HOME` are not read: each can point at a different directory, and two directories would allow two repositories. The lock follows `HOME`: a process run with another `HOME` has another lock. `HOME` unset, empty or relative is the refusal `lock_dir_unavailable`.
 
 Exit codes: 0 when enrolled, or when undo left nothing to undo; 1 for a refusal, or when undo left a gap; 2 for a usage error. Both commands print one JSON object with `"pilot_only": true`. A refusal prints `pilot only: refused (<reason>): ...` on stderr.
 
