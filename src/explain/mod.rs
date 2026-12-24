@@ -43,15 +43,16 @@ pub(crate) use config::keys_set;
 pub(crate) use claude::Outcome as SetupOutcome;
 #[cfg(feature = "hosted-explain")]
 pub(crate) use config::parse as parse_config;
-// #26: the account cloud readers reuse the config value parser.
-#[cfg(feature = "cloud-account")]
-pub(crate) use config::{Val, abs_path, parse_value, string};
-// #38: first-run reads the current value of a key it proposes to change.
-#[cfg(any(feature = "cloud-account", feature = "hosted-explain"))]
-pub(crate) use config::strip_comment;
+// #26: the account cloud readers reuse the config value parser; #38: first-run reads
+// the current value of a key it proposes to change. The watchdog config parser uses
+// them in every build.
+pub(crate) use config::{Val, abs_path, parse_value, string, strip_comment};
 #[cfg(feature = "cloud-account")]
 pub(crate) use http::{SYSTEM_CURL, discover_curl};
 use incident::Explanation;
+// The watchdog's tests check that its incident files parse as incident v1.
+#[cfg(test)]
+pub(crate) use incident::parse_incident;
 pub use receipt::Receipt;
 // #63: first-run's tests plant managed-policy files through the `Host` seam.
 #[cfg(all(test, feature = "hosted-explain"))]
