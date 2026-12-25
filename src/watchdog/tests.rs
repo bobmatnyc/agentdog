@@ -478,8 +478,10 @@ fn impossible_footprint_is_traced_only() {
 
 #[test]
 fn impossible_jump_is_traced_only() {
+    // Cooldown 0: every rejection is traced, so a repeated one is visible here.
     let mut wd = Watchdog::new(Config {
         max_growth_rate: Some(gib(1)),
+        cooldown: 0,
         ..cfg()
     });
     wd.tick(&with_52(0, gib(2), 1.0));
