@@ -112,3 +112,7 @@ scripts/sample-usage.sh sample "$(systemctl --user show -p MainPID --value agent
 systemctl --user stop agentdog-gate
 scripts/sample-usage.sh report usage.csv
 ```
+
+## Watchdog
+
+`agentdog run` also runs the runaway-process watchdog, in observe mode by default. It is idle on a host with no limits. Config and rules: [watchdog.md](watchdog.md).

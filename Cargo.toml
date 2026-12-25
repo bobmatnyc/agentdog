@@ -23,6 +23,9 @@ default = ["cloud-account", "hosted-explain"]
 cloud-account = []
 # `explain` providers that call a hosted model (HTTP over curl, `claude -p`).
 hosted-explain = []
+# Fixture proof of the watchdog's TERM/KILL path against processes it spawned itself;
+# never in a release build. Docs: docs/agent/watchdog.md#fixture-proof.
+watchdog-proof = []
 
 [profile.release]
 codegen-units = 1

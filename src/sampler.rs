@@ -28,6 +28,7 @@ use crate::inventory;
 use crate::state::{self, CURSORS_FILE, ENROLLED_FILE};
 use crate::store::{self, Store, StoreError};
 use crate::time::rfc3339;
+use crate::watchdog;
 
 /// Most transcript files tailed; more are a gap.
 const MAX_LOG_FILES: usize = 10_000;
@@ -52,6 +53,8 @@ pub struct Options {
     pub hook_logs: Vec<PathBuf>,
     pub repos: Vec<PathBuf>,
     pub mcp_tools: Vec<PathBuf>,
+    /// Watchdog config; default `<state dir>/watchdog.conf`.
+    pub watchdog_config: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -65,6 +68,7 @@ impl Default for Options {
             hook_logs: Vec::new(),
             repos: Vec::new(),
             mcp_tools: Vec::new(),
+            watchdog_config: None,
         }
     }
 }
@@ -106,6 +110,9 @@ pub fn parse(args: &[String]) -> Result<Options, ()> {
             "--hook-log" => o.hook_logs.push(absolute(value)),
             "--repo-root" => o.repos.push(absolute(value)),
             "--mcp-tools" => o.mcp_tools.push(absolute(value)),
+            "--watchdog-config" if o.watchdog_config.is_none() => {
+                o.watchdog_config = Some(absolute(value));
+            }
             _ => return Err(()),
         }
     }
@@ -213,7 +220,8 @@ fn load_compared_at(path: &Path) -> String {
     v[COMPARED_AT].as_str().unwrap_or_default().to_string()
 }
 
-fn load_enrolled(path: &Path) -> BTreeSet<PathBuf> {
+/// The enrolled repositories; the watchdog reads them as known owners.
+pub(crate) fn load_enrolled(path: &Path) -> BTreeSet<PathBuf> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     v["repos"]
@@ -412,11 +420,19 @@ impl<'a> Sampler<'a> {
 pub fn run(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(), (u8, String)> {
     let dir = state::resolve_dir(opts.state_dir.as_deref())
         .ok_or((2, "no state directory: HOME is unset".to_string()))?;
-    let mut sampler = match Sampler::open(opts.clone(), dir, env) {
+    // The watchdog config is read before anything starts: `enforce` and any other bad
+    // value stop `run` with exit 2.
+    let wd_path = opts
+        .watchdog_config
+        .clone()
+        .unwrap_or_else(|| dir.join(watchdog::service::CONFIG_FILE));
+    let wd_config = watchdog::config::load(&wd_path).map_err(|e| (2, e))?;
+    let mut sampler = match Sampler::open(opts.clone(), dir.clone(), env) {
         Ok(s) => s,
         Err(StoreError::Locked) => return Err((1, StoreError::Locked.to_string())),
         Err(e) => return Err((1, e.to_string())),
     };
+    let mut wd = watchdog::Service::start(wd_config, &dir);
     install_signals();
     let mut last_slow: Option<Instant> = None;
     loop {
@@ -427,6 +443,11 @@ pub fn run(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(),
         if let Err(e) = sampler.tick(slow) {
             // Degraded or I/O: cursors were not saved, so nothing is lost; retry next tick.
             eprintln!("agentdog run: {}", crate::redact::redact(&e.to_string()).0);
+        }
+        if let Some(w) = wd.as_mut()
+            && w.due()
+        {
+            w.tick();
         }
         if opts.once {
             return Ok(());

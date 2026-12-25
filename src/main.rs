@@ -31,6 +31,8 @@ mod store;
 // #10: npm lock file reader for supply-chain observation.
 mod supply;
 mod time;
+// The runaway-process watchdog, observe mode only.
+mod watchdog;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -58,10 +60,11 @@ Commands:
                             otherwise); see docs/agent/first-run.md
   run [--once] [--interval SECS] [--config-interval SECS] [--state-dir DIR]
       [--claude-config DIR] [--hook-log FILE]... [--repo-root DIR]...
-      [--mcp-tools FILE]...
+      [--mcp-tools FILE]... [--watchdog-config FILE]
                             Sampler service: tail Claude Code transcripts and hook
                             logs, check agent config, and keep events in a bounded
-                            store; see docs/agent/sampler.md
+                            store; see docs/agent/sampler.md. The watchdog in it
+                            observes and alerts only; see docs/agent/watchdog.md
   events [--state-dir DIR] [--since RFC3339] [--limit N]
                             Print stored events as JSON lines, oldest first
   git enroll --pilot --repo DIR
@@ -172,6 +175,11 @@ enum Command {
     Events(sampler::EventsOptions),
     GitEnroll(git::pilot::Options),
     GitUndo(git::pilot::UndoOptions),
+    /// Feature `watchdog-proof` only; not in the help text.
+    #[cfg(feature = "watchdog-proof")]
+    WatchdogProof(std::path::PathBuf),
+    #[cfg(feature = "watchdog-proof")]
+    WatchdogFixture(bool),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -203,6 +211,15 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         // #9: the one-repository pilot and its undo.
         ["git", "enroll", ..] => git::pilot::parse_enroll(&args[2..]).map(Command::GitEnroll),
         ["git", "undo", ..] => git::pilot::parse_undo(&args[2..]).map(Command::GitUndo),
+        #[cfg(feature = "watchdog-proof")]
+        ["watchdog-proof", "--scratch", dir] if dir.starts_with('/') => {
+            Ok(Command::WatchdogProof(std::path::PathBuf::from(*dir)))
+        }
+        #[cfg(feature = "watchdog-proof")]
+        [
+            watchdog::proof::FIXTURE_COMMAND,
+            mode @ ("--obey" | "--ignore"),
+        ] => Ok(Command::WatchdogFixture(*mode == "--ignore")),
         _ => Err(()),
     }
 }
@@ -376,6 +393,16 @@ fn main() -> ExitCode {
                 }
                 Err(refusal) => fail("git undo", &refusal.message(), 1),
             }
+        }
+        #[cfg(feature = "watchdog-proof")]
+        Ok(Command::WatchdogProof(dir)) => match watchdog::proof::run(dir) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => fail("watchdog-proof", "an outcome was not as expected", 1),
+            Err(e) => fail("watchdog-proof", &e, 2),
+        },
+        #[cfg(feature = "watchdog-proof")]
+        Ok(Command::WatchdogFixture(ignore)) => {
+            ExitCode::from(u8::try_from(watchdog::proof::fixture(ignore)).unwrap_or(1))
         }
         Err(()) => {
             eprint!("{}", usage());
