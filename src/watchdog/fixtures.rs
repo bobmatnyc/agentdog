@@ -8,8 +8,6 @@
 //! missing. Dropping the guard kills and waits for every child (one already reaped is
 //! skipped by its own `kill_and_wait`).
 //! Test: `early_return_kills_and_waits_every_fixture`.
-// Only the tests and the `watchdog-proof` feature use this module.
-#![cfg_attr(not(any(test, feature = "watchdog-proof")), allow(dead_code))]
 
 use super::Snapshot;
 
@@ -17,6 +15,7 @@ use super::Snapshot;
 pub trait Fixture {
     fn pid(&self) -> i32;
     /// Reaps the child if it has exited.
+    #[cfg(feature = "watchdog-proof")]
     fn reap(&mut self);
     /// Kills the child if it is still running, then waits for it.
     fn kill_and_wait(&mut self);
@@ -28,6 +27,7 @@ pub struct Fixtures<F: Fixture> {
 }
 
 impl<F: Fixture> Fixtures<F> {
+    #[cfg(feature = "watchdog-proof")]
     pub fn reap(&mut self) {
         for c in &mut self.children {
             c.reap();

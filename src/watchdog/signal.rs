@@ -12,8 +12,6 @@
 //! use a recording fake.
 //! Test: `term_obeyed_sends_no_kill`, `term_ignored_kills_after_grace_and_recheck`,
 //! `reused_pid_during_grace_is_never_killed`, `impossible_reading_never_signals`.
-// Nothing outside tests calls into this module in this build (enforce is unreachable).
-#![cfg_attr(not(any(test, feature = "watchdog-proof")), allow(dead_code))]
 
 use std::time::Duration;
 
@@ -183,9 +181,11 @@ pub fn terminate(
     a
 }
 
-/// The real sender, for a later enforcing build. Nothing in this build constructs it.
+/// The real sender; only the `watchdog-proof` fixture proof uses it in this build.
+#[cfg(feature = "watchdog-proof")]
 pub struct RealSignaller;
 
+#[cfg(feature = "watchdog-proof")]
 impl Signaller for RealSignaller {
     fn send(&mut self, pid: i32, sig: Sig) -> Result<(), String> {
         if pid <= 1 {
@@ -205,9 +205,11 @@ impl Signaller for RealSignaller {
     }
 }
 
-/// Wall-clock sleep, for a later enforcing build.
+/// Wall-clock sleep, for the fixture proof.
+#[cfg(feature = "watchdog-proof")]
 pub struct RealClock;
 
+#[cfg(feature = "watchdog-proof")]
 impl Clock for RealClock {
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);

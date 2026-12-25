@@ -29,6 +29,7 @@ const MAX_DEPTH: usize = 64;
 const CHAIN_MAX: usize = 16;
 const ARGV_MAX: usize = 512;
 
+#[cfg(any(test, target_os = "macos"))]
 const MACOS_SYSTEM: [&str; 6] = [
     "/System/",
     "/usr/libexec/",
@@ -37,7 +38,9 @@ const MACOS_SYSTEM: [&str; 6] = [
     "/usr/bin/",
     "/bin/",
 ];
+#[cfg(any(test, target_os = "linux"))]
 const LINUX_UID_MIN: u32 = 1000;
+#[cfg(any(test, target_os = "macos"))]
 const MACOS_UID_MIN: u32 = 501;
 
 const AGENTS: [&str; 4] = ["claude", "codex", "tm", "trusty-mpm"];
@@ -246,6 +249,7 @@ impl<'a> Table<'a> {
     /// The OS system rules.
     fn system(&self, p: &Proc) -> Option<&'static str> {
         match self.snap.os {
+            #[cfg(any(test, target_os = "macos"))]
             Os::Macos => {
                 let Some(exe) = &p.exe else {
                     return Some("exe_unknown");
@@ -255,6 +259,7 @@ impl<'a> Table<'a> {
                 }
                 (p.ppid == 1 && p.uid < MACOS_UID_MIN).then_some("system_launchd")
             }
+            #[cfg(any(test, target_os = "linux"))]
             Os::Linux => {
                 if p.uid < LINUX_UID_MIN {
                     return Some("system_uid");

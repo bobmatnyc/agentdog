@@ -10,12 +10,13 @@
 //! limits from config), the protection rules (deny by default), and the alert. Every alert
 //! states whether host pressure was normal. `would_act` in a trace says what an enforcing
 //! build would have done; this build has no enforce mode (config refuses it), and the code
-//! that would send a signal ([`signal::terminate`]) sits behind the `Signaller` trait with
+//! that would send a signal (`signal::terminate`) sits behind the `Signaller` trait with
 //! no production caller. Docs: docs/agent/watchdog.md.
 //! Test: `src/watchdog/tests.rs`.
 
 pub mod alert;
 pub mod config;
+#[cfg(any(test, feature = "watchdog-proof"))]
 mod fixtures;
 mod procs;
 #[cfg(feature = "watchdog-proof")]
@@ -23,6 +24,7 @@ pub mod proof;
 mod protect;
 mod sanity;
 pub mod service;
+#[cfg(any(test, feature = "watchdog-proof"))]
 pub mod signal;
 #[cfg(test)]
 mod tests;
@@ -44,7 +46,9 @@ pub const GIB: u64 = 1 << 30;
 /// The OS whose rules apply to a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
+    #[cfg(any(test, target_os = "macos"))]
     Macos,
+    #[cfg(any(test, target_os = "linux"))]
     Linux,
 }
 
@@ -113,7 +117,8 @@ pub struct Proc {
     pub exe: Option<String>,
     pub argv: Option<Vec<String>>,
     pub cwd: Option<String>,
-    /// Linux cgroup path (`0::` line); `None` on macOS or when unreadable.
+    /// Linux cgroup path (`0::` line); `None` when unreadable. Linux (and tests) only.
+    #[cfg(any(test, target_os = "linux"))]
     pub cgroup: Option<String>,
     /// Footprint in bytes: macOS `phys_footprint`, Linux PSS plus swap.
     pub footprint: Option<u64>,
@@ -247,10 +252,14 @@ impl Watchdog {
         };
         match snap.os {
             // kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical.
-            Os::Macos if raw == 1.0 => Pressure::Normal,
-            Os::Macos if raw == 2.0 => Pressure::Warn,
-            Os::Macos if raw == 4.0 => Pressure::Critical,
-            Os::Macos => Pressure::Unknown,
+            #[cfg(any(test, target_os = "macos"))]
+            Os::Macos => match raw {
+                1.0 => Pressure::Normal,
+                2.0 => Pressure::Warn,
+                4.0 => Pressure::Critical,
+                _ => Pressure::Unknown,
+            },
+            #[cfg(any(test, target_os = "linux"))]
             Os::Linux => match (self.cfg.linux_warn, self.cfg.linux_critical) {
                 (Some(_), Some(c)) if raw >= c => Pressure::Critical,
                 (Some(w), Some(_)) if raw >= w => Pressure::Warn,
@@ -522,7 +531,7 @@ impl Watchdog {
     /// sane reading still over hard, an eligible process and pressure still critical.
     /// Callers: the tests (recording fake) and the feature-gated fixture proof
     /// (`proof.rs`, own spawned processes only). `agentdog run` never calls it.
-    #[cfg_attr(not(any(test, feature = "watchdog-proof")), allow(dead_code))]
+    #[cfg(any(test, feature = "watchdog-proof"))]
     pub(crate) fn act(
         &self,
         out: &Outcome,

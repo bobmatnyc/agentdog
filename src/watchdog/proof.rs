@@ -102,7 +102,9 @@ fn fixtures_only(spawned: &[(i32, u64)]) -> Result<Snapshot, String> {
     s.procs
         .retain(|p| spawned.iter().any(|&(pid, _)| pid == p.pid));
     s.host.pressure_raw = Some(match s.os {
+        #[cfg(any(test, target_os = "macos"))]
         Os::Macos => 4.0,
+        #[cfg(any(test, target_os = "linux"))]
         Os::Linux => 100.0,
     });
     Ok(s)

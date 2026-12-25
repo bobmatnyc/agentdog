@@ -933,6 +933,7 @@ impl super::fixtures::Fixture for FakeFixture {
         self.0
     }
 
+    #[cfg(feature = "watchdog-proof")]
     fn reap(&mut self) {}
 
     fn kill_and_wait(&mut self) {

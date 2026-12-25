@@ -70,7 +70,7 @@ impl ProcSource for SystemProcs {
 }
 
 /// Parses a `KERN_PROCARGS2` buffer: argc, the exec path, NUL padding, then argv.
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg(any(test, target_os = "macos"))]
 pub fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
     let argc = usize::try_from(argc).ok().filter(|&n| n <= 4096)?;
@@ -87,7 +87,7 @@ pub fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
 }
 
 /// `(comm, ppid, start ticks)` from `/proc/<pid>/stat`.
-#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_linux_stat(text: &str) -> Option<(String, i32, u64)> {
     let open = text.find('(')?;
     let close = text.rfind(')')?;
@@ -101,7 +101,7 @@ pub fn parse_linux_stat(text: &str) -> Option<(String, i32, u64)> {
 
 /// `(real uid, RSS + swap bytes)` from `/proc/<pid>/status`; the bytes are `None` for a
 /// kernel thread or a malformed line.
-#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_linux_status(text: &str) -> (Option<u32>, Option<u64>) {
     let mut uid = None;
     let (mut rss, mut swap) = (None, None);
@@ -122,7 +122,7 @@ pub fn parse_linux_status(text: &str) -> (Option<u32>, Option<u64>) {
 }
 
 /// PSS plus swapped PSS (or swap) in bytes from `/proc/<pid>/smaps_rollup`.
-#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_linux_rollup(text: &str) -> Option<u64> {
     let (mut pss, mut swap_pss, mut swap) = (None, None, None);
     for line in text.lines() {
@@ -138,6 +138,7 @@ pub fn parse_linux_rollup(text: &str) -> Option<u64> {
 }
 
 /// `"  1234 kB"` -> bytes; anything else (a negative number included) is `None`.
+#[cfg(any(test, target_os = "linux"))]
 fn kib(v: &str) -> Option<u64> {
     let mut it = v.split_whitespace();
     let n: u64 = it.next()?.parse().ok()?;
@@ -339,6 +340,7 @@ mod macos {
             exe: exe(pid),
             argv: argv(pid, args),
             cwd: cwd(pid),
+            #[cfg(test)]
             cgroup: None,
             footprint,
             readable,
