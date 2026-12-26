@@ -1,8 +1,11 @@
 //! Watchdog tests. No test sends a signal to any process: the only `Signaller` here is
-//! the recording fake, and every snapshot is a fixture.
+//! the recording fake. Every snapshot is a fixture, except in
+//! `records_hold_no_argv_or_cwd`, which reads the one process it starts.
 
 use std::cell::RefCell;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -10,7 +13,9 @@ use serde_json::Value;
 
 use super::alert::{ALERTS_FILE, Files, NoNotify, Notified, Notifier, TRACES_FILE, persist};
 use super::config::{self, ENFORCE_REFUSED, Limits};
-use super::procs::{parse_linux_rollup, parse_linux_stat, parse_linux_status, parse_procargs};
+use super::procs::{
+    SystemProcs, parse_linux_rollup, parse_linux_stat, parse_linux_status, parse_procargs,
+};
 use super::protect::{Table, Verdict};
 use super::signal::{self, Clock, Recheck, Sig, Signaller};
 use super::*;
@@ -445,10 +450,8 @@ fn owned_descendant_is_eligible() {
         vec![(50, "zsh".to_string()), (20, "claude".to_string())]
     );
     let r = verdict(&mac, 81);
-    assert_eq!(
-        (r.reason, r.session, r.repo.as_deref()),
-        (None, None, Some(REPO))
-    );
+    // No session: the repository match alone makes it eligible.
+    assert_eq!((r.reason, r.session), (None, None));
 }
 
 // --- sanity -------------------------------------------------------------------------
@@ -896,6 +899,166 @@ fn incident_parses_as_incident_v1() {
     let inc = crate::explain::parse_incident(&text).unwrap();
     assert_eq!(inc.kind, "watchdog.soft");
     assert_eq!(inc.id, a.id());
+}
+
+/// #89: an incident written before argv, cwd and repo were dropped still reads.
+#[test]
+fn incident_with_old_trace_fields_still_parses() {
+    let trace = serde_json::json!({
+        "v": 1, "kind": "soft", "scope": "process", "pid": 52, "name": "python3",
+        "argv": "python3 job.py", "cwd": "/work/repo/sub", "repo": "/work/repo",
+    });
+    let old = serde_json::json!({
+        "v": 1, "id": "wd-soft-52-1052-0", "kind": "watchdog.soft",
+        "observed_at": "2026-12-01T00:00:00Z",
+        "evidence": [{
+            "id": "trace", "source": "agentdog watchdog", "excerpt": trace.to_string(),
+        }],
+    });
+    let inc = crate::explain::parse_incident(&old.to_string()).unwrap();
+    assert_eq!(inc.id, "wd-soft-52-1052-0");
+    assert!(inc.evidence[0].excerpt.contains("python3"));
+}
+
+/// Every file name and content under `dir`, as one text.
+fn all_text(dir: &std::path::Path) -> String {
+    let mut out = String::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        out.push_str(&format!("{}\n", path.display()));
+        if path.is_dir() {
+            out.push_str(&all_text(&path));
+        } else {
+            out.push_str(&String::from_utf8_lossy(&std::fs::read(&path).unwrap()));
+        }
+    }
+    out
+}
+
+/// #89: a real process with a marker argument, in a marker folder that is also a
+/// configured repository, alerts soft and hard in both modes; no record holds a marker.
+/// The enforce path runs against the recording fake, so nothing is signalled.
+#[test]
+fn records_hold_no_argv_or_cwd() {
+    const ARG: &str = "marker-argument-89";
+    const FOLDER: &str = "marker-folder-89";
+    let t = TempDir::new("wd-records");
+    let work = t.path().join("work").join(FOLDER);
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    // It waits on stdin, so closing the pipe (a panic does too) ends it without a signal.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "echo ready; read x", "sh", ARG])
+        .current_dir(&work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
+    let pid = child.id() as i32;
+
+    // The real reading of the child and this process; the rest of the host is dropped.
+    let mut s = SystemProcs.snapshot(0).unwrap();
+    let own = s.own_pid;
+    s.procs.retain(|p| p.pid == pid || p.pid == own);
+    s.host = Host {
+        ram: Some(gib(128)),
+        swap: Some(0),
+        pressure_raw: Some(match s.os {
+            Os::Macos => 4.0,
+            Os::Linux => 100.0,
+        }),
+    };
+    s.own_uid = 1001;
+    for p in &mut s.procs {
+        p.uid = 1001;
+        if p.pid == own {
+            // An ancestor only: not graded.
+            p.argv = None;
+            p.footprint = None;
+            p.readable = false;
+        } else {
+            // The markers are in memory, so their absence from the records means something.
+            assert!(p.argv.as_ref().unwrap().iter().any(|a| a == ARG));
+            assert_eq!(p.cwd.as_deref(), work.to_str());
+            // No system rule holds it, so the enforce path is reached on any host.
+            p.exe = Some("/opt/fixture/worker".to_string());
+            p.cgroup = Some(USER_CG.to_string());
+        }
+    }
+    assert_eq!(s.procs.len(), 2);
+
+    for (mode, grade, hard) in [
+        (Mode::Observe, "soft", u64::MAX),
+        (Mode::Observe, "hard", 1),
+        (Mode::Enforce, "soft", u64::MAX),
+        (Mode::Enforce, "hard", 1),
+    ] {
+        let case = format!("{} {grade}", mode.as_str());
+        let state = t.path().join(format!("state-{}-{grade}", mode.as_str()));
+        let files = Files::new(state.join(super::service::DIR));
+        let mut wd = Watchdog::new(Config {
+            mode,
+            limits: Some(Limits {
+                soft: 1,
+                hard,
+                growth_soft: u64::MAX,
+                named_soft: Vec::new(),
+            }),
+            hard_samples: 1,
+            hard_window: 0,
+            linux_warn: Some(50.0),
+            linux_critical: Some(90.0),
+            repo_roots: vec![work.clone()],
+            ..Config::default()
+        });
+        let out = wd.tick(&s);
+        let mut n = FakeNotify::default();
+        persist(&out, &files, &mut n);
+        let rec = Recorder::default();
+        let (actions, _) = enforce_with(&wd, &out, &rec, &mut || s.clone());
+        let acts = mode == Mode::Enforce && grade == "hard";
+        assert_eq!(actions.len(), usize::from(acts), "{case}");
+
+        // Everything stored, sent or returned as an action log entry.
+        let mut text = all_text(&state);
+        for (_, line) in &n.0 {
+            text.push_str(line);
+        }
+        for a in &actions {
+            text.push_str(&a.to_json().to_string());
+        }
+        let leaked: Vec<&str> = [ARG, FOLDER]
+            .into_iter()
+            .filter(|m| text.contains(m))
+            .collect();
+        assert!(leaked.is_empty(), "{case}: {leaked:?} in {text}");
+
+        // What incident review and the alert still have.
+        let traces = lines(&files.dir.join(TRACES_FILE));
+        let tr = traces.iter().find(|t| t["pid"] == pid).unwrap();
+        assert_eq!(tr["kind"], grade);
+        assert_eq!(tr["name"], "worker");
+        assert_eq!(tr["chain"][0]["pid"], own);
+        assert!(tr["chain"][0]["name"].is_string());
+        for key in ["start", "footprint", "growth", "limit"] {
+            assert!(tr[key].is_u64(), "{case}: {key}");
+        }
+        assert_eq!(tr["pressure"], "critical");
+        assert_eq!(tr.get("protected"), Some(&Value::Null));
+        let alerts = lines(&files.dir.join(ALERTS_FILE));
+        let al = alerts.iter().find(|a| a["pid"] == pid).unwrap();
+        assert_eq!(al["name"], "worker");
+        assert!(files.dir.join(al["incident"].as_str().unwrap()).exists());
+        let who = format!("pid {pid} (worker)");
+        assert!(n.0.iter().any(|(_, l)| l.contains(&who)), "{case}");
+    }
+    drop(child.stdin.take());
+    child.wait().unwrap();
 }
 
 #[test]

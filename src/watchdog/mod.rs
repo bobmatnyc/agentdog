@@ -427,6 +427,7 @@ impl Watchdog {
             } else {
                 soft_limit
             };
+            // #89: no argv, cwd or matched repository path; a trace is written to disk.
             let trace = json!({
                 "v": 1,
                 "at": stamp(at),
@@ -436,9 +437,6 @@ impl Watchdog {
                 "start": start,
                 "name": crate::redact::redact(&name).0,
                 "chain": verdict.chain_json(),
-                "argv": protect::argv_redacted(p),
-                "cwd": p.cwd.as_deref().map(|c| crate::redact::redact(c).0),
-                "repo": verdict.repo,
                 "session": verdict.session_json(),
                 "footprint": fp,
                 "growth": growth,

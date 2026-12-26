@@ -27,7 +27,6 @@ use super::{Os, Proc, Snapshot};
 const MAX_DEPTH: usize = 64;
 /// Most ancestors kept in a trace.
 const CHAIN_MAX: usize = 16;
-const ARGV_MAX: usize = 512;
 
 #[cfg(any(test, target_os = "macos"))]
 const MACOS_SYSTEM: [&str; 6] = [
@@ -129,19 +128,6 @@ pub fn display_name(p: &Proc) -> String {
         .to_string()
 }
 
-/// argv joined, redacted and cut to 512 bytes; `None` when unreadable.
-pub fn argv_redacted(p: &Proc) -> Option<String> {
-    let mut s = crate::redact::redact(&p.argv.as_ref()?.join(" ")).0;
-    if s.len() > ARGV_MAX {
-        let mut cut = ARGV_MAX;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-    }
-    Some(s)
-}
-
 fn named_any(p: &Proc, set: &[&str]) -> bool {
     names(p).iter().any(|n| set.contains(n))
 }
@@ -181,8 +167,6 @@ pub struct Verdict {
     pub reason: Option<&'static str>,
     /// Nearest agent ancestor: (name, pid).
     pub session: Option<(String, i32)>,
-    /// Repository root holding the process's working directory.
-    pub repo: Option<String>,
     /// Ancestors up to the session or the root: (pid, name).
     pub chain: Vec<(i32, String)>,
 }
@@ -283,12 +267,11 @@ impl<'a> Table<'a> {
             .iter()
             .find(|a| is_agent(a))
             .map(|a| (display_name(a), a.pid));
-        let repo = p.cwd.as_deref().and_then(|c| {
-            repos
-                .iter()
-                .find(|r| Path::new(c).starts_with(r))
-                .map(|r| r.to_string_lossy().into_owned())
-        });
+        // #89: only whether a repository matched; its path can equal the cwd.
+        let in_repo = p
+            .cwd
+            .as_deref()
+            .is_some_and(|c| repos.iter().any(|r| Path::new(c).starts_with(r)));
         let mut chain = Vec::new();
         for a in &up {
             if chain.len() >= CHAIN_MAX {
@@ -322,7 +305,7 @@ impl<'a> Table<'a> {
             Some("watcher_tree")
         } else if is_build(p) || up.iter().any(|a| is_build(a)) {
             Some("build_tree")
-        } else if session.is_none() && repo.is_none() {
+        } else if session.is_none() && !in_repo {
             Some("owner_unknown")
         } else {
             None
@@ -330,7 +313,6 @@ impl<'a> Table<'a> {
         Verdict {
             reason,
             session,
-            repo,
             chain,
         }
     }
