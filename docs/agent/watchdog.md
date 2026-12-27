@@ -105,8 +105,9 @@ All files are under `<state dir>/watchdog/`, mode 0600. Each JSON lines file
 rotates to `<name>.1` past 8 MiB.
 
 - `traces.jsonl`: each hit and each rejected reading, with pid, start time,
-  ancestor chain to the session, redacted argv, cwd, repo, session, footprint,
-  growth, pressure and the protection rule.
+  name, ancestor chain to the session, session, footprint, growth, limit, pressure
+  and the protection rule. A process's arguments and working directory, and the
+  repository it matched, are read for the protection rules only and never written.
 - `alerts.jsonl`: each alert, with its pointer line and what the notifier said.
 - `incidents/<id>.json`: an incident v1 document per alert, for
   `agentdog explain --incident`. At most 512 are kept.
