@@ -185,7 +185,7 @@ enum Command {
     #[cfg(feature = "watchdog-proof")]
     WatchdogProof(std::path::PathBuf),
     #[cfg(feature = "watchdog-proof")]
-    WatchdogFixture(bool),
+    WatchdogFixture(String),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -227,10 +227,9 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
             Ok(Command::WatchdogProof(std::path::PathBuf::from(*dir)))
         }
         #[cfg(feature = "watchdog-proof")]
-        [
-            watchdog::proof::FIXTURE_COMMAND,
-            mode @ ("--obey" | "--ignore"),
-        ] => Ok(Command::WatchdogFixture(*mode == "--ignore")),
+        [watchdog::proof::FIXTURE_COMMAND, mode] if watchdog::proof::MODES.contains(mode) => {
+            Ok(Command::WatchdogFixture(mode.to_string()))
+        }
         _ => Err(()),
     }
 }
@@ -424,8 +423,8 @@ fn main() -> ExitCode {
             Err(e) => fail("watchdog-proof", &e, 2),
         },
         #[cfg(feature = "watchdog-proof")]
-        Ok(Command::WatchdogFixture(ignore)) => {
-            ExitCode::from(u8::try_from(watchdog::proof::fixture(ignore)).unwrap_or(1))
+        Ok(Command::WatchdogFixture(mode)) => {
+            ExitCode::from(u8::try_from(watchdog::proof::fixture(&mode)).unwrap_or(1))
         }
         Err(()) => {
             eprint!("{}", usage());
