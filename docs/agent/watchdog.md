@@ -58,8 +58,10 @@ Each look reads the pid, parent, start time, short name and footprint of every p
 It reads the path, the arguments, the working directory and, on Linux, the cgroup only
 for a process whose footprint or peak reaches the smallest configured limit, and for the
 ancestors of that process. A large process that exits in between has no path or cgroup,
-and `exe_unknown` or `cgroup_unknown` then holds it. A trace of a small process with a
-rejected reading has its short name only.
+and `exe_unknown` or `cgroup_unknown` then holds it. When an ancestor of a large process
+exits during the look, or its arguments cannot be read, `ancestor_unknown` holds the large
+process for that look, because the ancestor can be a watcher or a build. A trace of a small
+process with a rejected reading has its short name only.
 
 This prints the CPU time of a full and a cheap look on a host:
 
@@ -84,7 +86,8 @@ core on average. The report below prints the median and the longest time between
    samples across `hard_window_secs`. Host: pressure at warn is soft. Critical, or
    warn held `warn_hold_secs`, is hard.
 3. **Protection, deny by default.** See below.
-4. **Alert.** A soft hit is `fyi`, a hard hit is `blocker`. Every alert states the
+4. **Alert.** agentdog passes a soft hit as `fyi` and a hard hit as `blocker`; the host's
+   notify command can raise a soft hit to `blocker`. Every alert states the
    host pressure and whether it was normal. There is no action at any pressure in
    this build. A trace's `would_act` is true only for a hard hit on an eligible
    process with host pressure at hard.
@@ -104,9 +107,14 @@ marks go through that hold, each once per process start:
   record sends one `blocker` line and starts the cooldown again.
 - **`over_hard`.** The first look that finds a process at or over the hard limit gets a
   record, also when its soft record is still cooling, and also for a program with its own
-  soft limit. It is sent as `fyi`. A process already graded hard keeps `blocker`. The
-  words `over_hard` are in the pointer line; a record made only for the mark has an
-  incident id that starts with `wd-over-`.
+  soft limit. A record made only for the mark is sent as `fyi`, and its incident id starts
+  with `wd-over-`. A soft hit that carries the mark is sent as `blocker`, because a hard
+  limit never lowers a BLOCKER: agentdog passes `--kind fyi` for every soft hit, and the
+  host's notify command raises it. A process already graded hard keeps `blocker`. The words
+  `over_hard` are in the pointer line in all three cases.
+
+Before it is graded hard, one process can thus cause two blockers (a soft hit, then a soft
+hit over hard) and one extra `fyi` (the mark record).
 
 macOS keeps the highest footprint each process has had (`peak`). A process whose peak is
 at or over hard gets the `over_hard` mark even when no look saw it there. It gets another
@@ -129,7 +137,8 @@ alert only. Rules, first match wins:
 `watcher_tree` (cargo watch, watchexec, nodemon, entr, fswatch, watchman, any
 `--watch` or `watch` argument, and every descendant); `build_tree` (cargo, rustc,
 cc, ld, make, ninja, xcodebuild, npm, pnpm, yarn, go build, and every
-descendant); `owner_unknown`.
+descendant); `ancestor_unknown` (an ancestor exited during the look or could not be
+read); `owner_unknown`.
 
 ### git
 
