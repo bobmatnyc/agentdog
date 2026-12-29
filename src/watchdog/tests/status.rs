@@ -269,7 +269,7 @@ fn the_check_is_healthy_only_for_a_valid_recent_file() {
     // SAFETY: getuid has no failure mode.
     if unsafe { libc::getuid() } != 0 {
         std::fs::write(&file, &good).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o0)).unwrap();
         assert!(why(1_000).starts_with("unreadable"));
     }
 }
