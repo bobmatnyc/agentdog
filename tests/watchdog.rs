@@ -81,3 +81,16 @@ fn watchdog_status_follows_a_run() {
         Some(2)
     );
 }
+
+/// #91: the report script's tests, so that CI runs them.
+#[test]
+fn report_script_tests_pass() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/test_watchdog_report.py");
+    let out = Command::new("python3").arg("-B").arg(tests).output();
+    let out = out.expect("python3 runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
