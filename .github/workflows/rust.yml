@@ -5,6 +5,7 @@ on:
     paths:
       - "src/**"
       - "tests/**"
+      - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/rust.yml"
@@ -13,6 +14,7 @@ on:
     paths:
       - "src/**"
       - "tests/**"
+      - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/rust.yml"
@@ -40,6 +42,9 @@ jobs:
         run: cargo build --locked --all-targets
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      # #91: the signal proof is in no release build; here it only has to compile.
+      - name: Clippy, watchdog proof
+        run: cargo clippy --locked --all-targets --features watchdog-proof -- -D warnings
       - name: Test
         run: cargo test --locked --no-fail-fast
       - name: Cargo.lock unchanged

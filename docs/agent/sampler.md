@@ -68,7 +68,7 @@ A finding can also hold four typed fields. `line` is in `config.hidden_character
 
 A value in any other form is not stored; the finding is kept, and `redaction.dropped_fields` names the field. In a finding with a `commit` or a `stage`, the `key` also covers `commit`, `stage` and `line`, so two secrets on different lines of one file are two incidents. In every other finding, `line` is not part of the key.
 
-State directory files: `events/`, `cursors.json`, `lock`, `meta.json`, `enrolled-repos.json`, `mcp-baseline.json`, and the inventory's `inventory-baseline.json`. All are mode 0600 in a 0700 directory.
+State directory files: `events/`, `cursors.json`, `lock`, `meta.json`, `enrolled-repos.json`, `mcp-baseline.json`, `watchdog-status.json`, `watchdog/`, and the inventory's `inventory-baseline.json`. All are mode 0600 in a 0700 directory.
 
 ## New repositories
 
@@ -115,4 +115,4 @@ scripts/sample-usage.sh report usage.csv
 
 ## Watchdog
 
-`agentdog run` also runs the runaway-process watchdog, in observe mode by default. It is idle on a host with no limits. Config and rules: [watchdog.md](watchdog.md).
+`agentdog run` also runs the runaway-process watchdog, in observe mode by default. It is idle on a host with no limits. Config and rules: [watchdog.md](watchdog.md). `agentdog watchdog-status` says whether it looked recently. Its alerts are written and sent by a second thread; a stop waits up to 5 s for it, `--once` up to 120 s.
