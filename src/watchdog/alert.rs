@@ -8,11 +8,12 @@
 //! What: [`persist`] appends each trace to `traces.jsonl`, writes each alert's incident
 //! (`incidents/<id>.json`, readable by `agentdog explain --incident`), sends the pointer
 //! line through the [`Notifier`] (`fyi` for soft, `blocker` for hard) and appends the
-//! alert, with what the notifier said, to `alerts.jsonl`. Each JSON lines file is 0600
-//! and rotates to `<name>.1` past its byte limit. Every pointer line states the host
-//! pressure and whether it was normal.
+//! alert, with what the notifier said, to `alerts.jsonl`. `agentdog run` calls it on the
+//! [`super::worker`] thread. Each JSON lines file is 0600 and rotates to `<name>.1` past
+//! its byte limit. Every pointer line states the host pressure and whether it was normal.
 //! Test: `alert_line_states_pressure_normal`, `persist_routes_soft_fyi_and_hard_blocker`,
-//! `incident_parses_as_incident_v1`, `trace_file_rotates_at_its_limit`.
+//! `incident_parses_as_incident_v1`, `trace_file_rotates_at_its_limit`,
+//! `src/watchdog/tests/records.rs`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{GIB, Grade, Outcome, Pressure, stamp};
+use super::marks::Over;
+use super::{GIB, Grade, Outcome, Pressure, log, stamp};
 use crate::state;
 
 pub const TRACES_FILE: &str = "traces.jsonl";
@@ -49,6 +51,12 @@ pub struct Alert {
     pub limit: Option<u64>,
     pub protected: Option<&'static str>,
     pub would_act: bool,
+    /// #91: how the process was seen over the hard limit, if it was.
+    pub over: Option<Over>,
+    /// #91: only the `over_hard` mark made this record.
+    pub mark_only: bool,
+    /// #91: the keys the record shares with the trace.
+    pub evidence: Vec<(&'static str, Value)>,
     pub trace: Value,
 }
 
@@ -59,7 +67,13 @@ fn gib_text(b: u64) -> String {
 impl Alert {
     /// The incident id: 1-64 of `[A-Za-z0-9._:-]`.
     pub fn id(&self) -> String {
-        let (g, at) = (self.grade.as_str(), self.at);
+        // #91: its own word, so a relay that wakes someone for `soft` does not for this.
+        let g = if self.mark_only {
+            "over"
+        } else {
+            self.grade.as_str()
+        };
+        let at = self.at;
         match (self.pid, self.start) {
             (Some(pid), Some(start)) => format!("wd-{g}-{pid}-{}-{at}", start % 1_000_000_000),
             _ => format!("wd-{g}-host-{at}"),
@@ -74,6 +88,10 @@ impl Alert {
             None => "host pressure unknown".to_string(),
         };
         let what = match (self.pid, self.footprint, self.limit) {
+            // #91: a peak has no time; the footprint can be far below the limit now.
+            (Some(pid), Some(fp), Some(_)) if self.mark_only => {
+                format!("pid {pid} ({}) footprint {}", self.name, gib_text(fp))
+            }
             (Some(pid), Some(fp), Some(limit)) => format!(
                 "pid {pid} ({}) footprint {} at or over {} or growing",
                 self.name,
@@ -87,9 +105,27 @@ impl Alert {
             (None, true) => "alert only (enforce would act; this build observes)".to_string(),
             (None, false) => "alert only".to_string(),
         };
+        let head = if self.mark_only {
+            "over_hard mark".to_string()
+        } else {
+            format!("{} hit", self.grade.as_str())
+        };
+        // #91: the notify script reads the word `over_hard` here.
+        let mark = self.over.map_or(String::new(), |o| {
+            let hard = gib_text(o.hard);
+            match (o.samples, o.peak) {
+                (0, Some(k)) => format!(
+                    "over_hard: highest use {} at or over the {hard} hard limit; ",
+                    gib_text(k)
+                ),
+                (n, _) => {
+                    let s = if n == 1 { "" } else { "s" };
+                    format!("over_hard: at or over the {hard} hard limit in {n} look{s}; ")
+                }
+            }
+        });
         format!(
-            "agentdog watchdog {} hit: {what}; {pressure}; {action}; incident {}",
-            self.grade.as_str(),
+            "agentdog watchdog {head}: {what}; {mark}{pressure}; {action}; incident {}",
             self.id()
         )
     }
@@ -174,6 +210,7 @@ impl Notifier for PmNotify {
 }
 
 /// The watchdog's directory and its bounded files.
+#[derive(Debug, Clone)]
 pub struct Files {
     pub dir: PathBuf,
     pub max_bytes: u64,
@@ -217,15 +254,14 @@ impl Files {
 }
 
 fn warn(what: &str, e: &std::io::Error) {
-    eprintln!(
-        "agentdog watchdog: {what}: {}",
-        crate::redact::redact(&e.to_string()).0
-    );
+    // #92: a log line that cannot be written must not end the process.
+    log::say(&format!("agentdog watchdog: {what}: {e}"));
 }
 
 /// Writes the outcome's traces and alerts and sends each alert's pointer line; returns
-/// the alert records written. A file error is reported on stderr and does not stop the
-/// rest.
+/// the alert records written, so a shorter list means lost records. A file error is
+/// reported on stderr and does not stop the rest; it is not retried, for a retry would
+/// send the pointer line again.
 pub fn persist(out: &Outcome, files: &Files, notifier: &mut dyn Notifier) -> Vec<Value> {
     for t in &out.traces {
         if let Err(e) = files.append(TRACES_FILE, t) {
@@ -242,7 +278,7 @@ pub fn persist(out: &Outcome, files: &Files, notifier: &mut dyn Notifier) -> Vec
             }
         };
         let notified = notifier.notify(a.grade.notify_kind(), &a.line());
-        let record = json!({
+        let mut record = json!({
             "v": 1,
             "at": stamp(a.at),
             "grade": a.grade.as_str(),
@@ -260,10 +296,14 @@ pub fn persist(out: &Outcome, files: &Files, notifier: &mut dyn Notifier) -> Vec
             "incident": incident,
             "notified": notified.to_json(),
         });
-        if let Err(e) = files.append(ALERTS_FILE, &record) {
-            warn("alert not written", &e);
+        for (k, v) in &a.evidence {
+            record[*k] = v.clone();
         }
-        records.push(record);
+        // #91: a record that is not on disk is not in the list; the caller counts it.
+        match files.append(ALERTS_FILE, &record) {
+            Ok(()) => records.push(record),
+            Err(e) => warn("alert not written", &e),
+        }
     }
     records
 }

@@ -1,8 +1,13 @@
 //! Watchdog tests. No test sends a signal to any process: the only `Signaller` here is
 //! the recording fake. Every snapshot is a fixture, except in
-//! `records_hold_no_argv_or_cwd`, which reads the one process it starts.
+//! `records_hold_no_argv_or_cwd`, `git_markers_reach_no_record` and `tests/look.rs`,
+//! which read processes they start.
 
 mod look;
+mod marks;
+mod records;
+mod status;
+mod worker;
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
@@ -1085,12 +1090,18 @@ fn trace_file_rotates_at_its_limit() {
 #[test]
 fn service_is_off_without_limits_or_in_mode_off() {
     let t = TempDir::new("wd-service");
-    assert!(Service::start(Config::default(), t.path()).is_none());
+    let pass = Duration::from_secs(2);
+    assert!(Service::start(Config::default(), t.path(), pass).is_none());
     let off = Config {
         mode: Mode::Off,
         ..cfg()
     };
-    assert!(Service::start(off, t.path()).is_none());
+    // #92: with no watchdog, an old status file stays as it is and goes stale.
+    let status = t.path().join(crate::state::WATCHDOG_STATUS_FILE);
+    std::fs::write(&status, "old").unwrap();
+    assert!(Service::start(off, t.path(), pass).is_none());
+    assert_eq!(std::fs::read(&status).unwrap(), b"old");
+    assert!(!t.path().join(super::service::DIR).exists());
 }
 
 /// A fixture that records `kill_and_wait`; it never was a process.

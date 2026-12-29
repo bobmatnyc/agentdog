@@ -11,13 +11,19 @@
 //! states whether host pressure was normal. `would_act` in a trace says what an enforcing
 //! build would have done; this build has no enforce mode (config refuses it), and the code
 //! that would send a signal (`signal::terminate`) sits behind the `Signaller` trait with
-//! no production caller. Docs: docs/agent/watchdog.md.
+//! no production caller. A look reads every process cheaply and the details only of the
+//! large ones ([`procs`]), so it can run every 5 s. Docs: docs/agent/watchdog.md.
 //! Test: `src/watchdog/tests.rs`.
 
 pub mod alert;
 pub mod config;
+mod coverage;
 #[cfg(any(test, feature = "watchdog-proof"))]
 mod fixtures;
+mod git_command;
+mod hit;
+pub mod log;
+mod marks;
 mod procs;
 #[cfg(feature = "watchdog-proof")]
 pub mod proof;
@@ -26,8 +32,10 @@ mod sanity;
 pub mod service;
 #[cfg(any(test, feature = "watchdog-proof"))]
 pub mod signal;
+pub mod status;
 #[cfg(test)]
 mod tests;
+mod worker;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -37,6 +45,8 @@ use serde_json::{Value, json};
 
 pub use alert::Alert;
 pub use config::{Config, Mode};
+use hit::Hit;
+use marks::Marks;
 use sanity::Reject;
 pub use service::Service;
 
@@ -179,6 +189,10 @@ pub struct Outcome {
     pub alerts: Vec<Alert>,
     #[cfg_attr(not(any(test, feature = "watchdog-proof")), allow(dead_code))]
     pub decisions: Vec<Decision>,
+    /// #92: the process table was graded; false when a host total was missing.
+    pub graded: bool,
+    /// #91: host pressure could be read and graded, so `would_act` could be judged.
+    pub pressure_known: bool,
 }
 
 /// Per-process history, keyed by pid and reset when the start time changes.
@@ -190,6 +204,8 @@ struct Series {
     hard_since: Option<u64>,
     hard_count: u32,
     seen: u64,
+    /// #91: here, not in `cooled`, which forgets after the cooldown.
+    marks: Marks,
 }
 
 /// The observe-mode engine. See the module doc.
@@ -340,6 +356,7 @@ impl Watchdog {
             }
         };
         let pressure = self.pressure(snap);
+        (out.graded, out.pressure_known) = (true, pressure != Pressure::Unknown);
         if pressure >= Pressure::Warn {
             self.warn_since.get_or_insert(at);
         } else {
@@ -384,6 +401,7 @@ impl Watchdog {
                 hard_since: None,
                 hard_count: 0,
                 seen: tick_no,
+                marks: Marks::default(),
             });
             s.seen = tick_no;
             s.samples.push_back((at, fp));
@@ -402,6 +420,7 @@ impl Watchdog {
                 s.hard_since = None;
                 s.hard_count = 0;
             }
+            let over = s.marks.look(p.peak, cap, s.hard_count, limits.hard);
             let hard_held = s.hard_count >= self.cfg.hard_samples
                 && s.hard_since
                     .is_some_and(|t| at.saturating_sub(t) >= self.cfg.hard_window);
@@ -409,64 +428,74 @@ impl Watchdog {
             let named = limits.named_soft(&name);
             let soft_limit = named.unwrap_or(limits.soft);
             let grade = if named.is_none() && hard_held {
-                Grade::Hard
+                Some(Grade::Hard)
             } else if fp >= soft_limit || growth >= limits.growth_soft {
-                Grade::Soft
+                Some(Grade::Soft)
             } else {
-                continue;
+                None
             };
-            let verdict = table.verdict(p, &self.repos);
-            let would_act = grade == Grade::Hard && pressure_hard && verdict.reason.is_none();
-            out.decisions.push(Decision {
-                pid: p.pid,
-                start,
-                grade,
-                protected: verdict.reason,
-                would_act,
-            });
-            if self.cooling(format!("proc:{}:{start}:{}", p.pid, grade.as_str()), at) {
+            if grade.is_none() && over.is_none() {
                 continue;
             }
-            let limit = if grade == Grade::Hard {
+            let verdict = table.verdict(p, &self.repos);
+            let would_act = grade == Some(Grade::Hard) && pressure_hard && verdict.reason.is_none();
+            let (acted, mark_due) = self.series.get(&p.pid).map_or((false, false), |s| {
+                let due = |o| s.marks.due(o, at, cooldown);
+                (s.marks.acted, over.as_ref().is_some_and(due))
+            });
+            // A record is due when the grade's cooldown is over, or for a mark this
+            // process start has no record of yet.
+            let mut due = false;
+            if let Some(grade) = grade {
+                out.decisions.push(Decision {
+                    pid: p.pid,
+                    start,
+                    grade,
+                    protected: verdict.reason,
+                    would_act,
+                });
+                let key = format!("proc:{}:{start}:{}", p.pid, grade.as_str());
+                due = !self.cooling(key.clone(), at);
+                // #91: the first `would_act` is recorded even inside the cooldown, and
+                // starts the cooldown again.
+                if would_act && !due && !acted {
+                    self.cooled.insert(key, at);
+                    due = true;
+                }
+            }
+            // #91: the first look over hard is recorded even when the grade has none due.
+            let mark_only = !due && mark_due;
+            if !due && !mark_only {
+                continue;
+            }
+            if let Some(s) = self.series.get_mut(&p.pid) {
+                s.marks.recorded(over.as_ref(), would_act, at);
+            }
+            let grade = grade.unwrap_or(Grade::Soft);
+            let limit = if grade == Grade::Hard || mark_only {
                 limits.hard
             } else {
                 soft_limit
             };
-            // #89: no argv, cwd or matched repository path; a trace is written to disk.
-            let trace = json!({
-                "v": 1,
-                "at": stamp(at),
-                "kind": grade.as_str(),
-                "scope": "process",
-                "pid": p.pid,
-                "start": start,
-                "name": crate::redact::redact(&name).0,
-                "chain": verdict.chain_json(),
-                "session": verdict.session_json(),
-                "footprint": fp,
-                "growth": growth,
-                "limit": limit,
-                "pressure": pressure.as_str(),
-                "pressure_normal": pressure.normal(),
-                "protected": verdict.reason,
-                "eligible": verdict.reason.is_none(),
-                "would_act": would_act,
-                "mode": self.cfg.mode.as_str(),
-            });
-            out.alerts.push(Alert {
-                grade,
+            let alert = Hit {
+                p,
+                start,
                 at,
+                footprint: fp,
+                growth,
+                limit,
+                grade,
                 pressure,
-                pid: Some(p.pid),
-                start: Some(start),
-                name: crate::redact::redact(&name).0,
-                footprint: Some(fp),
-                limit: Some(limit),
-                protected: verdict.reason,
+                verdict: &verdict,
                 would_act,
-                trace: trace.clone(),
-            });
-            out.traces.push(trace);
+                over,
+                mark_only,
+                named_soft: named.is_some(),
+                mode: self.cfg.mode,
+            }
+            .alert();
+            out.traces.push(alert.trace.clone());
+            out.alerts.push(alert);
         }
         let tick_no = self.tick_no;
         self.series.retain(|_, s| s.seen == tick_no);
@@ -507,6 +536,9 @@ impl Watchdog {
             limit: None,
             protected: None,
             would_act: false,
+            over: None,
+            mark_only: false,
+            evidence: vec![("parent", Value::Null)],
             trace: trace.clone(),
         });
         out.traces.push(trace);

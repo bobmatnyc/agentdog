@@ -22,6 +22,8 @@ pub const LOCK_FILE: &str = "lock";
 pub const META_FILE: &str = "meta.json";
 pub const ENROLLED_FILE: &str = "enrolled-repos.json";
 pub const MCP_BASELINE_FILE: &str = "mcp-baseline.json";
+/// #92: the time of the watchdog's last look; written by `watchdog::status`.
+pub const WATCHDOG_STATUS_FILE: &str = "watchdog-status.json";
 
 /// Resolves the state directory: explicit flag, then `AGENTDOG_STATE_DIR`, then the
 /// platform default (`$XDG_STATE_HOME/agentdog` or `~/.local/state/agentdog` on Linux,
@@ -67,6 +69,18 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 
 /// Replaces `path` atomically: write a temp file (0600), fsync, rename, fsync the directory.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, bytes, true)?;
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+/// [`write_atomic`] without the syncs: a reader never sees a partial file, but a power
+/// loss can bring back the old one or none. For a file replaced every few seconds.
+// #92: `sync_all` is a full drive flush on macOS.
+pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, bytes, false)
+}
+
+fn replace(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".tmp");
@@ -79,10 +93,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .mode(0o600)
             .open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
     }
-    fs::rename(&tmp, path)?;
-    sync_dir(dir)
+    fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
@@ -134,6 +149,7 @@ mod tests {
             META_FILE,
             ENROLLED_FILE,
             MCP_BASELINE_FILE,
+            WATCHDOG_STATUS_FILE,
         ];
         let mut sorted = names.to_vec();
         sorted.sort_unstable();

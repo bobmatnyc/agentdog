@@ -73,7 +73,7 @@ impl Default for Options {
     }
 }
 
-fn absolute(p: &str) -> PathBuf {
+pub(crate) fn absolute(p: &str) -> PathBuf {
     let p = PathBuf::from(p);
     if p.is_absolute() {
         return p;
@@ -432,17 +432,18 @@ pub fn run(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(),
         Err(StoreError::Locked) => return Err((1, StoreError::Locked.to_string())),
         Err(e) => return Err((1, e.to_string())),
     };
-    let mut wd = watchdog::Service::start(wd_config, &dir);
+    let mut wd = watchdog::Service::start(wd_config, &dir, opts.interval);
     install_signals();
     let mut last_slow: Option<Instant> = None;
-    loop {
+    'run: loop {
         let slow = last_slow.is_none_or(|t| t.elapsed() >= opts.slow);
         if slow {
             last_slow = Some(Instant::now());
         }
         if let Err(e) = sampler.tick(slow) {
             // Degraded or I/O: cursors were not saved, so nothing is lost; retry next tick.
-            eprintln!("agentdog run: {}", crate::redact::redact(&e.to_string()).0);
+            // #92: a full log disk must not end the process.
+            watchdog::log::say(&format!("agentdog run: {e}"));
         }
         if let Some(w) = wd.as_mut()
             && w.due()
@@ -450,19 +451,24 @@ pub fn run(opts: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(),
             w.tick();
         }
         if opts.once {
-            return Ok(());
+            break;
         }
         let start = Instant::now();
         while start.elapsed() < opts.interval {
             if STOP.load(Ordering::SeqCst) {
-                return Ok(());
+                break 'run;
             }
             std::thread::sleep(Duration::from_millis(200).min(opts.interval));
         }
         if STOP.load(Ordering::SeqCst) {
-            return Ok(());
+            break;
         }
     }
+    // #91: alerts still queued are written now, or counted as lost.
+    if let Some(w) = wd.as_mut() {
+        w.stop(opts.once);
+    }
+    Ok(())
 }
 
 /// Parsed `events` options.
