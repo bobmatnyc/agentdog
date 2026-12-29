@@ -138,6 +138,9 @@ pub struct Proc {
     /// False when the OS refused the footprint read (another user's process): that is
     /// no reading at all, not a missing field.
     pub readable: bool,
+    /// #91: the parent exited during the look or could not be read, so a rule on it can
+    /// be missing. Set only for a large process and its ancestors.
+    pub parent_unread: bool,
 }
 
 /// Host totals and the raw pressure reading.

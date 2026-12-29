@@ -12,9 +12,11 @@
 //! `system_cgroup` outside `user@<uid>.service`), the named rules (`agent` for claude,
 //! codex and tm, `tmux`, `trusty_service`, `database`), `agent_shell` (a shell whose
 //! parent is an agent), `watcher_tree` and `build_tree` (the process or any ancestor),
-//! and `owner_unknown`. A process no rule holds is eligible, with its owner.
+//! `ancestor_unknown` (an ancestor could not be read, so the rules above may have missed
+//! it) and `owner_unknown`. A process no rule holds is eligible, with its owner.
 //! Test: `protection_rules_table`, `watcher_trees_are_protected`,
-//! `agent_child_shells_are_protected`, `owned_descendant_is_eligible`.
+//! `agent_child_shells_are_protected`, `owned_descendant_is_eligible`,
+//! `an_unreadable_ancestor_holds_the_process`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -323,6 +325,9 @@ impl<'a> Table<'a> {
             Some("watcher_tree")
         } else if is_build(p) || up.iter().any(|a| is_build(a)) {
             Some("build_tree")
+        } else if p.parent_unread || up.iter().any(|a| a.parent_unread) {
+            // #91: deny by default: what could not be read can be a watcher or a build.
+            Some("ancestor_unknown")
         } else if session.is_none() && !in_repo {
             Some("owner_unknown")
         } else {

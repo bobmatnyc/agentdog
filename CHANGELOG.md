@@ -26,7 +26,7 @@ All notable changes to AgentDog are recorded here. The format follows [Keep a Ch
 
 ### Changed
 
-- A watchdog look reads the path, arguments, working directory and cgroup only of large processes and their ancestors, so `sample_secs = 5` costs far less CPU than before. A second thread writes the records and runs the notify command, so a slow command no longer delays the next look. No config key changed. ([#91](https://github.com/bobmatnyc/agentdog/issues/91))
+- A watchdog look reads the path, arguments, working directory and cgroup only of large processes and their ancestors, so `sample_secs = 5` costs far less CPU than before. A second thread writes the records and runs the notify command, so a slow command no longer delays the next look. When an ancestor of a large process cannot be read during a look, the new rule `ancestor_unknown` holds that process. No config key changed. ([#91](https://github.com/bobmatnyc/agentdog/issues/91))
 
 ### Fixed
 

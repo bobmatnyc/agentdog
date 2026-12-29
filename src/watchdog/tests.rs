@@ -58,6 +58,7 @@ fn mk(pid: i32, ppid: i32, exe: &str) -> Proc {
         footprint: Some(gib(1)),
         peak: None,
         readable: true,
+        parent_unread: false,
     }
 }
 

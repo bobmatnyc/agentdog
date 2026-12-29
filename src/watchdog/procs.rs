@@ -15,11 +15,14 @@
 //! are read only for a process whose footprint or peak reaches `prefilter` ([`is_large`]),
 //! at once, and after the pass for that process's ancestors ([`fill_ancestors`]), whose
 //! names the protection rules need. A large process that exits before its details are
-//! read has no path or cgroup, and `exe_unknown` or `cgroup_unknown` then holds it.
+//! read has no path or cgroup, and `exe_unknown` or `cgroup_unknown` then holds it. When
+//! an ancestor of a large process exits during the look, or its arguments cannot be
+//! read, `ancestor_unknown` holds the large process.
 //! `the_cost_of_a_look` prints the CPU time of both kinds of look.
 //! Test: `a_look_skips_the_details_of_small_processes`,
-//! `ancestors_of_a_large_process_have_details`, `parse_procargs_reads_argv`, `parse_linux_stat_reads_ppid_and_start`,
-//! `parse_linux_status_and_rollup`.
+//! `ancestors_of_a_large_process_have_details`, `an_unreadable_ancestor_holds_the_process`,
+//! `a_readable_chain_is_not_held`, `parse_procargs_reads_argv`,
+//! `parse_linux_stat_reads_ppid_and_start`, `parse_linux_status_and_rollup`.
 
 use std::collections::HashMap;
 
@@ -83,21 +86,45 @@ fn is_large(p: &Proc, prefilter: u64) -> bool {
     p.footprint.max(p.peak).unwrap_or(0) >= prefilter
 }
 
-/// #91: calls `read` once on each ancestor of a large process that is not large itself.
-pub(super) fn fill_ancestors(procs: &mut [Proc], prefilter: u64, mut read: impl FnMut(&mut Proc)) {
+/// #91: calls `read` once on each ancestor of a large process that is not large itself,
+/// and sets `parent_unread` below each one that could not be read. The arguments decide:
+/// they are gone when a process has exited (empty for a Linux zombie), and with the short
+/// name they give the rules every name. A path alone can be unreadable for good, as that
+/// of another user's process is on Linux. `lost` says whether a parent that is not in
+/// `procs` was lost during the look; false for another user's process on macOS.
+pub(super) fn fill_ancestors(
+    procs: &mut [Proc],
+    prefilter: u64,
+    mut read: impl FnMut(&mut Proc),
+    lost: impl Fn(i32) -> bool,
+) {
     let at: HashMap<i32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
     let mut done: Vec<bool> = procs.iter().map(|p| is_large(p, prefilter)).collect();
     let large: Vec<usize> = (0..procs.len()).filter(|&i| done[i]).collect();
     for i in large {
-        let mut up = at.get(&procs[i].ppid).copied();
-        // One already done has its own walk, or was reached by one; a cycle ends here too.
-        while let Some(j) = up.filter(|&j| !done[j]) {
-            done[j] = true;
-            read(&mut procs[j]);
-            up = at.get(&procs[j].ppid).copied();
+        let mut child = i;
+        loop {
+            let ppid = procs[child].ppid;
+            let Some(&j) = at.get(&ppid) else {
+                procs[child].parent_unread = ppid > 1 && lost(ppid);
+                break;
+            };
+            let was_done = std::mem::replace(&mut done[j], true);
+            if !was_done {
+                read(&mut procs[j]);
+            }
+            procs[child].parent_unread = procs[j].argv.as_ref().is_none_or(Vec::is_empty);
+            // One already done has its own walk, or was reached by one; a cycle ends here.
+            if was_done {
+                break;
+            }
+            child = j;
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use macos::lost;
 
 /// Parses a `KERN_PROCARGS2` buffer: argc, the exec path, NUL padding, then argv.
 #[cfg(any(test, target_os = "macos"))]
@@ -254,7 +281,8 @@ mod linux {
             .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
             .filter_map(|pid| one(pid, prefilter))
             .collect();
-        fill_ancestors(&mut out, prefilter, details);
+        // Every process is listed here, so a parent that is missing has exited.
+        fill_ancestors(&mut out, prefilter, details, |_| true);
         out
     }
 }
@@ -371,16 +399,26 @@ mod macos {
         p.cwd = cwd(p.pid);
     }
 
-    fn one(pid: i32, prefilter: u64, args: &mut Vec<u8>) -> Option<Proc> {
+    /// Parent, uid, start time and short name.
+    fn bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {
         // SAFETY: a zeroed integer struct is valid.
         let mut bsd: libc::proc_bsdinfo = unsafe { zeroed() };
         let size = c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
         let out = (&raw mut bsd).cast();
         // SAFETY: bsd is writable for `size` bytes.
         let rc = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, out, size) };
-        if rc != size {
-            return None;
-        }
+        (rc == size).then_some(bsd)
+    }
+
+    /// #91: why the look has no entry for `pid`: false when the system refuses the read,
+    /// as it always does for another user's process; true when it exited or failed.
+    pub fn lost(pid: i32) -> bool {
+        bsdinfo(pid).is_some()
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+    }
+
+    fn one(pid: i32, prefilter: u64, args: &mut Vec<u8>) -> Option<Proc> {
+        let bsd = bsdinfo(pid)?;
         let comm: Vec<u8> = bsd.pbi_comm.iter().map(|&c| c as u8).collect();
         let start = bsd
             .pbi_start_tvsec
@@ -410,7 +448,7 @@ mod macos {
             .into_iter()
             .filter_map(|p| one(p, prefilter, &mut args))
             .collect();
-        fill_ancestors(&mut out, prefilter, |p| details(p, &mut args));
+        fill_ancestors(&mut out, prefilter, |p| details(p, &mut args), lost);
         out
     }
 }
