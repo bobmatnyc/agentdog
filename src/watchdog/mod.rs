@@ -122,6 +122,9 @@ pub struct Proc {
     pub cgroup: Option<String>,
     /// Footprint in bytes: macOS `phys_footprint`, Linux PSS plus swap.
     pub footprint: Option<u64>,
+    /// #91: the highest footprint so far (macOS `ri_lifetime_max_phys_footprint`);
+    /// `None` on Linux, which has no equal figure.
+    pub peak: Option<u64>,
     /// False when the OS refused the footprint read (another user's process): that is
     /// no reading at all, not a missing field.
     pub readable: bool,
@@ -150,6 +153,8 @@ pub struct Snapshot {
 
 /// Where snapshots come from: the OS in production, fixtures in tests.
 pub trait ProcSource {
+    /// One pass. A process under `prefilter` bytes, now and at its peak, can come
+    /// without `exe`, `argv`, `cwd` and `cgroup`, unless it is an ancestor of a larger one.
     fn snapshot(&mut self, prefilter: u64) -> Result<Snapshot, String>;
 }
 

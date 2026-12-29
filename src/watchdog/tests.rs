@@ -2,6 +2,8 @@
 //! the recording fake. Every snapshot is a fixture, except in
 //! `records_hold_no_argv_or_cwd`, which reads the one process it starts.
 
+mod look;
+
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -49,6 +51,7 @@ fn mk(pid: i32, ppid: i32, exe: &str) -> Proc {
         cwd: Some("/tmp/scratch".to_string()),
         cgroup: Some(USER_CG.to_string()),
         footprint: Some(gib(1)),
+        peak: None,
         readable: true,
     }
 }
