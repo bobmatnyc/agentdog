@@ -3,7 +3,16 @@
 //!
 //! Why: the stage 4 proofs must show that the TERM, wait, recheck, KILL path works with
 //! real signals, without any chance of reaching a process the run did not start.
-//! What: [`run`] spawns two fixtures (this binary as `watchdog-proof-fixture`, one that
+//! What: [`run`] first runs the cases in which no signal may be sent ([`withheld`]), then
+//! the two in which one must ([`signalled`]).
+//!
+//! [`withheld`] (#91): a fixture under a parent named `watchexec` is hard at critical
+//! pressure and held by `watcher_tree`; a live fixture is acted on with a wrong start
+//! time, which simulates a reused pid with real readings; the signaller is asked for a pid
+//! that is not on its list. Pass: no signal, and each fixture still has its pid and
+//! start time.
+//!
+//! [`signalled`] spawns two fixtures (this binary as `watchdog-proof-fixture`, one that
 //! obeys TERM and one that ignores it, each touching 64 MiB), records each pid with the
 //! start time read from the OS right after spawn, then runs [`Watchdog::tick`] on live
 //! snapshots and [`Watchdog::act`] with [`ProofSignaller`]. The snapshot keeps only the
@@ -12,10 +21,13 @@
 //! refuses anything that is not a recorded fixture, still a child of this process. The
 //! limits are fixed in code (16 MiB soft, 32 MiB hard, 3 samples); no config key reaches
 //! this mode, and `enforce` stays refused. Pass: the obeying fixture exits after TERM
-//! with no KILL, the ignoring one is killed after the 30 s grace.
+//! with no KILL, the ignoring one is killed after the 30 s grace, and their exit statuses
+//! say signal 15 and signal 9.
 //! Test: none in `cargo test`; the proof script `wd-proof.sh` runs it on a booked host.
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -25,21 +37,49 @@ use super::config::Limits;
 use super::fixtures::{Fixtures, record_starts};
 use super::procs::SystemProcs;
 use super::signal::{RealClock, RealSignaller, Sig, Signaller};
-use super::{Config, Os, ProcSource, Snapshot, Watchdog};
+use super::{Config, Decision, Grade, Os, Outcome, ProcSource, Snapshot, Watchdog};
 
-/// The fixture subcommand: `--obey` or `--ignore`.
+/// The fixture subcommand; its one argument is a word of [`MODES`].
 pub const FIXTURE_COMMAND: &str = "watchdog-proof-fixture";
+/// `--obey` and `--ignore` TERM; `--held` ends when its stdin closes; `--parent` starts a
+/// `--held` one and touches no memory.
+pub const MODES: [&str; 4] = ["--obey", "--ignore", "--held", "--parent"];
 const FIXTURE_BYTES: usize = 64 * 1024 * 1024;
 /// A fixture exits on its own after this long, so none can outlive a failed run.
 const FIXTURE_LIFE: Duration = Duration::from_secs(300);
 
-/// The fixture body: touch 64 MiB, optionally ignore TERM, sleep, exit.
-pub fn fixture(ignore_term: bool) -> i32 {
+/// The parent of the exempt fixture. Its end, by a signal too, closes the child's stdin,
+/// so the child cannot outlive it.
+fn parent() -> i32 {
+    let held = std::env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .args([FIXTURE_COMMAND, "--held"])
+            .stdin(Stdio::piped())
+            .spawn()
+    });
+    let Ok(mut held) = held else {
+        return 1;
+    };
+    std::thread::sleep(FIXTURE_LIFE);
+    drop(held.stdin.take());
+    i32::from(held.wait().is_err())
+}
+
+/// The fixture body: touch 64 MiB, then wait as `mode` says, and exit.
+pub fn fixture(mode: &str) -> i32 {
+    if mode == "--parent" {
+        return parent();
+    }
     let mut mem = vec![0u8; FIXTURE_BYTES];
     for i in (0..mem.len()).step_by(4096) {
         mem[i] = 1;
     }
-    if ignore_term {
+    if mode == "--held" {
+        let mut end = [0u8; 1];
+        let _ = std::io::stdin().read(&mut end);
+        return i32::from(mem[0]) - 1;
+    }
+    if mode == "--ignore" {
         // SAFETY: setting a signal disposition for this process only.
         unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     }
@@ -110,10 +150,14 @@ fn fixtures_only(spawned: &[(i32, u64)]) -> Result<Snapshot, String> {
     Ok(s)
 }
 
-fn spawn(root: &std::path::Path, mode: &str) -> Result<Child, String> {
+fn spawn(root: &Path, mode: &str) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    Command::new(exe)
-        .args([FIXTURE_COMMAND, mode])
+    let mut cmd = Command::new(exe);
+    if mode == "--parent" {
+        // The name the protection rules read; the program is this binary.
+        cmd.arg0("watchexec");
+    }
+    cmd.args([FIXTURE_COMMAND, mode])
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -122,14 +166,133 @@ fn spawn(root: &std::path::Path, mode: &str) -> Result<Child, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Ticks on live snapshots of `keep` until `ready`; `Err` after 10 looks.
+fn graded(
+    wd: &mut Watchdog,
+    keep: &[(i32, u64)],
+    ready: impl Fn(&Outcome) -> bool,
+) -> Result<Outcome, String> {
+    for _ in 0..10 {
+        let o = wd.tick(&fixtures_only(keep)?);
+        if ready(&o) {
+            return Ok(o);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Err("fixtures never graded as the case needs".to_string())
+}
+
+/// Prints one case's result and returns it.
+fn case(name: &str, pass: bool) -> bool {
+    println!("{}", json!({"case": name, "pass": pass}));
+    pass
+}
+
+/// #91: the cases in which no signal may be sent. See the module doc.
+fn withheld(root: &Path) -> Result<bool, String> {
+    let mut fx: Fixtures<Child> = Fixtures {
+        children: Vec::new(),
+    };
+    fx.children.push(spawn(root, "--obey")?);
+    fx.children.push(spawn(root, "--parent")?);
+    std::thread::sleep(Duration::from_secs(2));
+    let first = SystemProcs.snapshot(0)?;
+    let own = record_starts(&fx, &first)?;
+    let (live, parent) = (own[0], own[1]);
+    let exempt = first
+        .procs
+        .iter()
+        .find(|p| p.ppid == parent.0)
+        .and_then(|p| Some((p.pid, p.start?)))
+        .ok_or("the exempt fixture did not start")?;
+    let keep = [live, parent, exempt];
+    let mut wd = Watchdog::new(proof_config(root.to_path_buf()));
+    let find = |o: &Outcome, pid: i32| o.decisions.iter().find(|d| d.pid == pid).cloned();
+    // The live fixture is the control: the same look makes it eligible.
+    let out = graded(&mut wd, &keep, |o| {
+        find(o, live.0).is_some_and(|d| d.would_act)
+            && find(o, exempt.0).is_some_and(|d| d.grade == Grade::Hard)
+    })?;
+    let (Some(on_live), Some(on_exempt)) = (find(&out, live.0), find(&out, exempt.0)) else {
+        return Err("a fixture has no decision".to_string());
+    };
+    let mut sig = ProofSignaller {
+        spawned: keep.to_vec(),
+        log: Vec::new(),
+    };
+    let act = |d: Decision, sig: &mut ProofSignaller| -> Vec<&'static str> {
+        let one = Outcome {
+            decisions: vec![d],
+            ..Outcome::default()
+        };
+        let mut fresh = || {
+            fixtures_only(&keep).unwrap_or_else(|_| Snapshot {
+                procs: Vec::new(),
+                ..first.clone()
+            })
+        };
+        let actions = wd.act(&one, sig, &mut RealClock, &mut fresh);
+        for a in &actions {
+            println!("{}", a.to_json());
+        }
+        actions.iter().map(|a| a.outcome).collect()
+    };
+    let rule = on_exempt.protected == Some("watcher_tree") && !on_exempt.would_act;
+    let none = act(on_exempt.clone(), &mut sig).is_empty();
+    // The same decision with `would_act` set by hand: the recheck holds it too.
+    let forced = Decision {
+        would_act: true,
+        ..on_exempt
+    };
+    let held = act(forced, &mut sig) == ["aborted_before_term"];
+    let mut pass = case("exempt_process", rule && none && held && sig.log.is_empty());
+    let reused = Decision {
+        start: live.1 + 1,
+        ..on_live
+    };
+    let stopped = act(reused, &mut sig) == ["aborted_before_term"];
+    pass &= case("wrong_start_time", stopped && sig.log.is_empty());
+    // The signaller on its own: a pid it was not given, then a wrong start time for one.
+    sig.spawned.retain(|s| *s != live);
+    let refused = |r: Result<(), String>, why: &str| r.is_err_and(|e| e.contains(why));
+    let foreign = refused(sig.send(live.0, Sig::Term), "was not spawned");
+    sig.spawned.push((live.0, live.1 + 1));
+    let wrong = refused(sig.send(live.0, Sig::Term), "no longer");
+    pass &= case("foreign_pid", foreign && wrong);
+    let after = SystemProcs.snapshot(0)?;
+    let alive = |(pid, start): (i32, u64)| {
+        let mut same = after.procs.iter().filter(|p| p.pid == pid);
+        same.any(|p| p.start == Some(start))
+    };
+    pass &= case("still_alive", alive(live) && alive(exempt));
+    Ok(pass)
+}
+
+/// The signal that ended `child`, or `None` when it has not ended by one within 5 s.
+fn exit_signal(child: &mut Child) -> Option<i32> {
+    for _ in 0..50 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.signal();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
 /// Runs the proof in `root` (a scratch directory, canonicalized first); prints one JSON
-/// line per action and returns whether both outcomes were as expected. Every return,
+/// line per action and case and returns whether each was as expected. Every return,
 /// early `Err` included, drops the [`Fixtures`] guard, which kills and waits for every
 /// fixture started so far.
 pub fn run(root: PathBuf) -> Result<bool, String> {
     let root = root
         .canonicalize()
         .map_err(|e| format!("scratch {}: {e}", root.display()))?;
+    let withheld = withheld(&root)?;
+    Ok(signalled(root)? && withheld)
+}
+
+/// The TERM and KILL cases. See the module doc.
+fn signalled(root: PathBuf) -> Result<bool, String> {
     let mut fx: Fixtures<Child> = Fixtures {
         children: Vec::new(),
     };
@@ -139,16 +302,9 @@ pub fn run(root: PathBuf) -> Result<bool, String> {
     let first = SystemProcs.snapshot(0)?;
     let spawned = record_starts(&fx, &first)?;
     let mut wd = Watchdog::new(proof_config(root));
-    let mut out = None;
-    for _ in 0..10 {
-        let o = wd.tick(&fixtures_only(&spawned)?);
-        if o.decisions.iter().filter(|d| d.would_act).count() == spawned.len() {
-            out = Some(o);
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    let out = out.ok_or("fixtures never graded hard and eligible")?;
+    let out = graded(&mut wd, &spawned, |o| {
+        o.decisions.iter().filter(|d| d.would_act).count() == spawned.len()
+    })?;
     let mut sig = ProofSignaller {
         spawned: spawned.clone(),
         log: Vec::new(),
@@ -175,5 +331,8 @@ pub fn run(root: PathBuf) -> Result<bool, String> {
     let pass = by(spawned[0].0) == Some("exited_after_term")
         && by(spawned[1].0) == Some("killed")
         && sig.log.iter().all(|(_, _, r)| r.is_ok());
-    Ok(pass)
+    // #91: a failed snapshot reads as "gone", so the exit status has to agree.
+    let ended: Vec<Option<i32>> = fx.children.iter_mut().map(exit_signal).collect();
+    let signals = ended == [Some(libc::SIGTERM), Some(libc::SIGKILL)];
+    Ok(case("exit_signals", signals) && pass)
 }

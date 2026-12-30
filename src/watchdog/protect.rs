@@ -12,9 +12,11 @@
 //! `system_cgroup` outside `user@<uid>.service`), the named rules (`agent` for claude,
 //! codex and tm, `tmux`, `trusty_service`, `database`), `agent_shell` (a shell whose
 //! parent is an agent), `watcher_tree` and `build_tree` (the process or any ancestor),
-//! and `owner_unknown`. A process no rule holds is eligible, with its owner.
+//! `ancestor_unknown` (an ancestor could not be read, so the rules above may have missed
+//! it) and `owner_unknown`. A process no rule holds is eligible, with its owner.
 //! Test: `protection_rules_table`, `watcher_trees_are_protected`,
-//! `agent_child_shells_are_protected`, `owned_descendant_is_eligible`.
+//! `agent_child_shells_are_protected`, `owned_descendant_is_eligible`,
+//! `an_unreadable_ancestor_holds_the_process`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -92,7 +94,7 @@ const BUILDS: [&str; 21] = [
 const INTERPRETERS: [&str; 5] = ["node", "bun", "deno", "python", "python3"];
 
 /// The last path segment, without a login shell's leading `-`.
-fn base(s: &str) -> &str {
+pub(super) fn base(s: &str) -> &str {
     let b = s.rsplit('/').next().unwrap_or(s);
     b.strip_prefix('-').unwrap_or(b)
 }
@@ -169,6 +171,10 @@ pub struct Verdict {
     pub session: Option<(String, i32)>,
     /// Ancestors up to the session or the root: (pid, name).
     pub chain: Vec<(i32, String)>,
+    /// #91: why `chain` ends: `agent`, `root`, `unreadable`, `depth` or `cycle`.
+    pub chain_end: &'static str,
+    /// #91: the parent's pid, and its name unless the snapshot does not hold it.
+    pub parent: (i32, Option<String>),
 }
 
 impl Verdict {
@@ -179,6 +185,14 @@ impl Verdict {
             .map(|(pid, n)| json!({"pid": pid, "name": crate::redact::redact(n).0}))
             .collect();
         Value::Array(items)
+    }
+
+    /// #91: the parent, or its pid with `unreadable` when the snapshot does not hold it.
+    pub fn parent_json(&self) -> Value {
+        match &self.parent {
+            (pid, Some(n)) => json!({"pid": pid, "name": crate::redact::redact(n).0}),
+            (pid, None) => json!({"pid": pid, "name": null, "unreadable": true}),
+        }
     }
 
     pub fn session_json(&self) -> Value {
@@ -205,29 +219,33 @@ impl<'a> Table<'a> {
             by_pid,
             own_line: HashSet::new(),
         };
-        let mut own: HashSet<i32> = t.ancestors(snap.own_pid).iter().map(|p| p.pid).collect();
+        let mut own: HashSet<i32> = t.ancestors(snap.own_pid).0.iter().map(|p| p.pid).collect();
         own.insert(snap.own_pid);
         t.own_line = own;
         t
     }
 
-    /// Ancestors of `pid`, nearest first, without `pid` itself; stops at a cycle, at an
-    /// unknown parent or after `MAX_DEPTH`.
-    fn ancestors(&self, pid: i32) -> Vec<&'a Proc> {
+    /// Ancestors of `pid`, nearest first, without `pid` itself, and why the walk ended:
+    /// `cycle`, `root`, `unreadable` (the parent is not in the snapshot) or `depth`
+    /// (after `MAX_DEPTH`).
+    fn ancestors(&self, pid: i32) -> (Vec<&'a Proc>, &'static str) {
         let mut out = Vec::new();
         let mut seen = HashSet::from([pid]);
         let mut at = self.by_pid.get(&pid).map(|p| p.ppid);
         while let Some(ppid) = at {
-            if out.len() >= MAX_DEPTH || !seen.insert(ppid) {
-                break;
+            if out.len() >= MAX_DEPTH {
+                return (out, "depth");
+            }
+            if !seen.insert(ppid) {
+                return (out, "cycle");
             }
             let Some(parent) = self.by_pid.get(&ppid) else {
-                break;
+                return (out, if ppid == 0 { "root" } else { "unreadable" });
             };
             out.push(*parent);
             at = Some(parent.ppid);
         }
-        out
+        (out, "unreadable")
     }
 
     /// The OS system rules.
@@ -262,7 +280,7 @@ impl<'a> Table<'a> {
 
     /// The verdict for `p`; see the module doc for the rule order.
     pub fn verdict(&self, p: &Proc, repos: &[PathBuf]) -> Verdict {
-        let up = self.ancestors(p.pid);
+        let (up, mut chain_end) = self.ancestors(p.pid);
         let session = up
             .iter()
             .find(|a| is_agent(a))
@@ -275,10 +293,12 @@ impl<'a> Table<'a> {
         let mut chain = Vec::new();
         for a in &up {
             if chain.len() >= CHAIN_MAX {
+                chain_end = "depth";
                 break;
             }
             chain.push((a.pid, display_name(a)));
             if is_agent(a) {
+                chain_end = "agent";
                 break;
             }
         }
@@ -305,15 +325,21 @@ impl<'a> Table<'a> {
             Some("watcher_tree")
         } else if is_build(p) || up.iter().any(|a| is_build(a)) {
             Some("build_tree")
+        } else if p.parent_unread || up.iter().any(|a| a.parent_unread) {
+            // #91: deny by default: what could not be read can be a watcher or a build.
+            Some("ancestor_unknown")
         } else if session.is_none() && !in_repo {
             Some("owner_unknown")
         } else {
             None
         };
+        let parent = (p.ppid, up.first().map(|a| display_name(a)));
         Verdict {
             reason,
             session,
             chain,
+            chain_end,
+            parent,
         }
     }
 }

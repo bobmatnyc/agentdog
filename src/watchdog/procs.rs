@@ -10,10 +10,23 @@
 //! read the OS refuses (another user's process), a kernel thread and a zombie are
 //! `readable = false`: no reading at all. Nothing is
 //! written and no process is signalled.
-//! Test: `parse_procargs_reads_argv`, `parse_linux_stat_reads_ppid_and_start`,
-//! `parse_linux_status_and_rollup`.
+//! #91: a look is cheap. Every process gives its pid, parent, start time, short name and
+//! footprint. Path, arguments, folder and cgroup cost about four times as much, so they
+//! are read only for a process whose footprint or peak reaches `prefilter` ([`is_large`]),
+//! at once, and after the pass for that process's ancestors ([`fill_ancestors`]), whose
+//! names the protection rules need. A large process that exits before its details are
+//! read has no path or cgroup, and `exe_unknown` or `cgroup_unknown` then holds it. When
+//! an ancestor of a large process exits during the look, or its arguments cannot be
+//! read, `ancestor_unknown` holds the large process.
+//! `the_cost_of_a_look` prints the CPU time of both kinds of look.
+//! Test: `a_look_skips_the_details_of_small_processes`,
+//! `ancestors_of_a_large_process_have_details`, `an_unreadable_ancestor_holds_the_process`,
+//! `a_readable_chain_is_not_held`, `parse_procargs_reads_argv`,
+//! `parse_linux_stat_reads_ppid_and_start`, `parse_linux_status_and_rollup`.
 
-use super::{Host, Os, ProcSource, Snapshot, now_secs};
+use std::collections::HashMap;
+
+use super::{Host, Os, Proc, ProcSource, Snapshot, now_secs};
 use crate::health::Value;
 
 /// The live OS process table.
@@ -48,11 +61,9 @@ fn host() -> Host {
 impl ProcSource for SystemProcs {
     fn snapshot(&mut self, prefilter: u64) -> Result<Snapshot, String> {
         #[cfg(target_os = "macos")]
-        let (os, procs) = (Os::Macos, macos::procs());
+        let (os, procs) = (Os::Macos, macos::procs(prefilter));
         #[cfg(target_os = "linux")]
         let (os, procs) = (Os::Linux, linux::procs(prefilter));
-        #[cfg(target_os = "macos")]
-        let _ = prefilter;
         if procs.is_empty() {
             return Err("process table unreadable".to_string());
         }
@@ -68,6 +79,52 @@ impl ProcSource for SystemProcs {
         })
     }
 }
+
+/// #91: true when `p` can reach a limit or a mark, so its details are read. With
+/// `prefilter` 0 every process is large.
+fn is_large(p: &Proc, prefilter: u64) -> bool {
+    p.footprint.max(p.peak).unwrap_or(0) >= prefilter
+}
+
+/// #91: calls `read` once on each ancestor of a large process that is not large itself,
+/// and sets `parent_unread` below each one that could not be read. The arguments decide:
+/// they are gone when a process has exited (empty for a Linux zombie), and with the short
+/// name they give the rules every name. A path alone can be unreadable for good, as that
+/// of another user's process is on Linux. `lost` says whether a parent that is not in
+/// `procs` was lost during the look; false for another user's process on macOS.
+pub(super) fn fill_ancestors(
+    procs: &mut [Proc],
+    prefilter: u64,
+    mut read: impl FnMut(&mut Proc),
+    lost: impl Fn(i32) -> bool,
+) {
+    let at: HashMap<i32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
+    let mut done: Vec<bool> = procs.iter().map(|p| is_large(p, prefilter)).collect();
+    let large: Vec<usize> = (0..procs.len()).filter(|&i| done[i]).collect();
+    for i in large {
+        let mut child = i;
+        loop {
+            let ppid = procs[child].ppid;
+            let Some(&j) = at.get(&ppid) else {
+                procs[child].parent_unread = ppid > 1 && lost(ppid);
+                break;
+            };
+            let was_done = std::mem::replace(&mut done[j], true);
+            if !was_done {
+                read(&mut procs[j]);
+            }
+            procs[child].parent_unread = procs[j].argv.as_ref().is_none_or(Vec::is_empty);
+            // One already done has its own walk, or was reached by one; a cycle ends here.
+            if was_done {
+                break;
+            }
+            child = j;
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use macos::lost;
 
 /// Parses a `KERN_PROCARGS2` buffer: argc, the exec path, NUL padding, then argv.
 #[cfg(any(test, target_os = "macos"))]
@@ -151,7 +208,9 @@ mod linux {
     use std::io::ErrorKind;
 
     use super::super::Proc;
-    use super::{parse_linux_rollup, parse_linux_stat, parse_linux_status};
+    use super::{
+        fill_ancestors, is_large, parse_linux_rollup, parse_linux_stat, parse_linux_status,
+    };
 
     fn read(pid: i32, name: &str) -> std::io::Result<String> {
         std::fs::read_to_string(format!("/proc/{pid}/{name}"))
@@ -167,17 +226,6 @@ mod linux {
         let (comm, ppid, start) = parse_linux_stat(&read(pid, "stat").ok()?)?;
         let (uid, upper) = parse_linux_status(&read(pid, "status").ok()?);
         let uid = uid?;
-        let argv = std::fs::read(format!("/proc/{pid}/cmdline")).ok().map(|b| {
-            b.split(|&c| c == 0)
-                .filter(|w| !w.is_empty())
-                .map(|w| String::from_utf8_lossy(w).into_owned())
-                .collect::<Vec<_>>()
-        });
-        let cgroup = read(pid, "cgroup").ok().map(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix("0::"))
-                .map_or_else(|| t.trim().to_string(), str::to_string)
-        });
         let (footprint, readable) = match upper {
             // A kernel thread or a zombie has no memory to read: no reading at all.
             None => (None, false),
@@ -190,29 +238,52 @@ mod linux {
                 Err(_) => (None, true),
             },
         };
-        Some(Proc {
+        let mut p = Proc {
             pid,
             ppid,
             uid,
             start: Some(start),
             comm,
-            exe: link(pid, "exe"),
-            argv,
-            cwd: link(pid, "cwd"),
-            cgroup,
             footprint,
             readable,
-        })
+            ..Proc::default()
+        };
+        if is_large(&p, prefilter) {
+            details(&mut p);
+        }
+        Some(p)
+    }
+
+    /// Arguments, cgroup, path and folder.
+    fn details(p: &mut Proc) {
+        let pid = p.pid;
+        p.argv = std::fs::read(format!("/proc/{pid}/cmdline")).ok().map(|b| {
+            b.split(|&c| c == 0)
+                .filter(|w| !w.is_empty())
+                .map(|w| String::from_utf8_lossy(w).into_owned())
+                .collect::<Vec<_>>()
+        });
+        p.cgroup = read(pid, "cgroup").ok().map(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("0::"))
+                .map_or_else(|| t.trim().to_string(), str::to_string)
+        });
+        p.exe = link(pid, "exe");
+        p.cwd = link(pid, "cwd");
     }
 
     pub fn procs(prefilter: u64) -> Vec<Proc> {
         let Ok(rd) = std::fs::read_dir("/proc") else {
             return Vec::new();
         };
-        rd.filter_map(Result::ok)
+        let mut out: Vec<Proc> = rd
+            .filter_map(Result::ok)
             .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
             .filter_map(|pid| one(pid, prefilter))
-            .collect()
+            .collect();
+        // Every process is listed here, so a parent that is missing has exited.
+        fill_ancestors(&mut out, prefilter, details, |_| true);
+        out
     }
 }
 
@@ -223,7 +294,7 @@ mod macos {
     use std::ptr;
 
     use super::super::Proc;
-    use super::parse_procargs;
+    use super::{fill_ancestors, is_large, parse_procargs};
 
     /// `PROC_PIDVNODEPATHINFO` and its struct: two `vnode_info_path` (152-byte
     /// `vnode_info` plus a 1024-byte path), 2352 bytes in all.
@@ -281,7 +352,11 @@ mod macos {
         (rc == size).then(|| c_text(&info.cdir_path))
     }
 
-    fn argv(pid: i32, buf: &mut [u8]) -> Option<Vec<String>> {
+    fn argv(pid: i32, buf: &mut Vec<u8>) -> Option<Vec<String>> {
+        // #91: most looks read no arguments, so the buffer is made on first use.
+        if buf.is_empty() {
+            *buf = vec![0u8; ARGS_MAX];
+        }
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
         let mut len: libc::size_t = buf.len();
         // SAFETY: mib names 3 integers; buf is writable for len bytes; no new value.
@@ -301,57 +376,79 @@ mod macos {
         parse_procargs(&buf[..len.min(buf.len())])
     }
 
-    /// `(footprint, readable)` from `proc_pid_rusage`.
-    fn footprint(pid: i32) -> (Option<u64>, bool) {
+    /// `(footprint, peak, readable)` from `proc_pid_rusage`.
+    fn footprint(pid: i32) -> (Option<u64>, Option<u64>, bool) {
         // SAFETY: a zeroed integer struct is valid.
         let mut ri: libc::rusage_info_v4 = unsafe { zeroed() };
         let out = (&raw mut ri).cast();
         // SAFETY: ri is the struct for flavor RUSAGE_INFO_V4.
         let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, out) };
         if rc == 0 {
-            return (Some(ri.ri_phys_footprint), true);
+            // #91: the peak comes with the same call.
+            let peak = Some(ri.ri_lifetime_max_phys_footprint);
+            return (Some(ri.ri_phys_footprint), peak, true);
         }
         let errno = std::io::Error::last_os_error().raw_os_error();
-        (None, errno != Some(libc::EPERM))
+        (None, None, errno != Some(libc::EPERM))
     }
 
-    fn one(pid: i32, args: &mut [u8]) -> Option<Proc> {
+    /// Path, arguments and folder.
+    fn details(p: &mut Proc, args: &mut Vec<u8>) {
+        p.exe = exe(p.pid);
+        p.argv = argv(p.pid, args);
+        p.cwd = cwd(p.pid);
+    }
+
+    /// Parent, uid, start time and short name.
+    fn bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {
         // SAFETY: a zeroed integer struct is valid.
         let mut bsd: libc::proc_bsdinfo = unsafe { zeroed() };
         let size = c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
         let out = (&raw mut bsd).cast();
         // SAFETY: bsd is writable for `size` bytes.
         let rc = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, out, size) };
-        if rc != size {
-            return None;
-        }
+        (rc == size).then_some(bsd)
+    }
+
+    /// #91: why the look has no entry for `pid`: false when the system refuses the read,
+    /// as it always does for another user's process; true when it exited or failed.
+    pub fn lost(pid: i32) -> bool {
+        bsdinfo(pid).is_some()
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+    }
+
+    fn one(pid: i32, prefilter: u64, args: &mut Vec<u8>) -> Option<Proc> {
+        let bsd = bsdinfo(pid)?;
         let comm: Vec<u8> = bsd.pbi_comm.iter().map(|&c| c as u8).collect();
         let start = bsd
             .pbi_start_tvsec
             .checked_mul(1_000_000)
             .and_then(|s| s.checked_add(bsd.pbi_start_tvusec));
-        let (footprint, readable) = footprint(pid);
-        Some(Proc {
+        let (footprint, peak, readable) = footprint(pid);
+        let mut p = Proc {
             pid,
             ppid: i32::try_from(bsd.pbi_ppid).unwrap_or(0),
             uid: bsd.pbi_uid,
             start,
             comm: c_text(&comm),
-            exe: exe(pid),
-            argv: argv(pid, args),
-            cwd: cwd(pid),
-            #[cfg(test)]
-            cgroup: None,
             footprint,
+            peak,
             readable,
-        })
+            ..Proc::default()
+        };
+        if is_large(&p, prefilter) {
+            details(&mut p, args);
+        }
+        Some(p)
     }
 
-    pub fn procs() -> Vec<Proc> {
-        let mut args = vec![0u8; ARGS_MAX];
-        pids()
+    pub fn procs(prefilter: u64) -> Vec<Proc> {
+        let mut args = Vec::new();
+        let mut out: Vec<Proc> = pids()
             .into_iter()
-            .filter_map(|p| one(p, &mut args))
-            .collect()
+            .filter_map(|p| one(p, prefilter, &mut args))
+            .collect();
+        fill_ancestors(&mut out, prefilter, |p| details(p, &mut args), lost);
+        out
     }
 }

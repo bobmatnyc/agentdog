@@ -65,6 +65,10 @@ Commands:
                             logs, check agent config, and keep events in a bounded
                             store; see docs/agent/sampler.md. The watchdog in it
                             observes and alerts only; see docs/agent/watchdog.md
+  watchdog-status [--state-dir DIR]
+                            Say whether the watchdog in `run` looked recently;
+                            exit 0 healthy, 1 stale, missing or unreadable; see
+                            docs/agent/watchdog.md
   events [--state-dir DIR] [--since RFC3339] [--limit N]
                             Print stored events as JSON lines, oldest first
   git enroll --pilot --repo DIR
@@ -173,13 +177,15 @@ enum Command {
     FirstRun(first_run::Options),
     Run(sampler::Options),
     Events(sampler::EventsOptions),
+    /// #92: the check on the watchdog's status file, for this state directory.
+    WatchdogStatus(Option<std::path::PathBuf>),
     GitEnroll(git::pilot::Options),
     GitUndo(git::pilot::UndoOptions),
     /// Feature `watchdog-proof` only; not in the help text.
     #[cfg(feature = "watchdog-proof")]
     WatchdogProof(std::path::PathBuf),
     #[cfg(feature = "watchdog-proof")]
-    WatchdogFixture(bool),
+    WatchdogFixture(String),
 }
 
 /// Parses arguments after the program name; `Err` means print usage and exit 2.
@@ -208,6 +214,11 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         // #8: the sampler service and its store reader.
         ["run", ..] => sampler::parse(&args[1..]).map(Command::Run),
         ["events", ..] => sampler::parse_events(&args[1..]).map(Command::Events),
+        // #92: is the watchdog looking?
+        ["watchdog-status"] => Ok(Command::WatchdogStatus(None)),
+        ["watchdog-status", "--state-dir", dir] if !dir.is_empty() => {
+            Ok(Command::WatchdogStatus(Some(sampler::absolute(dir))))
+        }
         // #9: the one-repository pilot and its undo.
         ["git", "enroll", ..] => git::pilot::parse_enroll(&args[2..]).map(Command::GitEnroll),
         ["git", "undo", ..] => git::pilot::parse_undo(&args[2..]).map(Command::GitUndo),
@@ -216,21 +227,26 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
             Ok(Command::WatchdogProof(std::path::PathBuf::from(*dir)))
         }
         #[cfg(feature = "watchdog-proof")]
-        [
-            watchdog::proof::FIXTURE_COMMAND,
-            mode @ ("--obey" | "--ignore"),
-        ] => Ok(Command::WatchdogFixture(*mode == "--ignore")),
+        [watchdog::proof::FIXTURE_COMMAND, mode] if watchdog::proof::MODES.contains(mode) => {
+            Ok(Command::WatchdogFixture(mode.to_string()))
+        }
         _ => Err(()),
     }
 }
 
-/// Version line: package version plus the build commit when one was recorded.
-fn version_line() -> String {
+/// The package version plus the build commit when one was recorded.
+// #92: the watchdog status file names it too; the version alone can fit two builds.
+fn version_text() -> String {
     let version = env!("CARGO_PKG_VERSION");
     match option_env!("AGENTDOG_GIT_COMMIT") {
-        Some(commit) => format!("agentdog {version} ({commit})"),
-        None => format!("agentdog {version}"),
+        Some(commit) => format!("{version} ({commit})"),
+        None => version.to_string(),
     }
+}
+
+/// Version line: the program name and [`version_text`].
+fn version_line() -> String {
+    format!("agentdog {}", version_text())
 }
 
 /// Prints an error to stderr through the credential redactor and returns `code`.
@@ -373,6 +389,12 @@ fn main() -> ExitCode {
             }
             Err(message) => fail("events", &message, 1),
         },
+        // #92: the reason goes to stdout too, so a poller needs one stream.
+        Ok(Command::WatchdogStatus(dir)) => {
+            let (line, healthy) = watchdog::status::command(dir.as_deref());
+            emit(&line);
+            ExitCode::from(u8::from(!healthy))
+        }
         // #9: exit 0 when enrolled or fully undone; 1 for a refusal or a gap left by undo.
         Ok(Command::GitEnroll(opts)) => {
             let env = |k: &str| std::env::var_os(k);
@@ -401,8 +423,8 @@ fn main() -> ExitCode {
             Err(e) => fail("watchdog-proof", &e, 2),
         },
         #[cfg(feature = "watchdog-proof")]
-        Ok(Command::WatchdogFixture(ignore)) => {
-            ExitCode::from(u8::try_from(watchdog::proof::fixture(ignore)).unwrap_or(1))
+        Ok(Command::WatchdogFixture(mode)) => {
+            ExitCode::from(u8::try_from(watchdog::proof::fixture(&mode)).unwrap_or(1))
         }
         Err(()) => {
             eprint!("{}", usage());
@@ -417,7 +439,7 @@ mod tests {
 
     #[test]
     fn parse_args_accepts_known_commands_only() {
-        let cases: [(&[&str], Result<Command, ()>); 12] = [
+        let cases: [(&[&str], Result<Command, ()>); 16] = [
             (&["version"], Ok(Command::Version)),
             (&["--version"], Ok(Command::Version)),
             (&["help"], Ok(Command::Help)),
@@ -428,6 +450,13 @@ mod tests {
             (&[], Err(())),
             (&["health", "--bogus"], Err(())),
             (&["frobnicate"], Err(())),
+            (&["watchdog-status"], Ok(Command::WatchdogStatus(None))),
+            (
+                &["watchdog-status", "--state-dir", "/s"],
+                Ok(Command::WatchdogStatus(Some("/s".into()))),
+            ),
+            (&["watchdog-status", "--state-dir"], Err(())),
+            (&["watchdog-status", "--bogus"], Err(())),
             (
                 &["inventory", "--text"],
                 Ok(Command::Inventory(inventory::Options {
