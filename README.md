@@ -40,6 +40,8 @@ The executable is `target/release/agentdog`. Run it:
 
 `models` lists the models used on this machine with prompt, request and token counts from Claude Code and Codex session logs, and the models a local Ollama or llama-server holds. A count it cannot know is `unknown`, never 0. It keeps no prompt text and writes no file. See [docs/agent/models.md](docs/agent/models.md).
 
+`collect` reads host metrics and counts model requests every 5 s until it is stopped, and serves them on `127.0.0.1` only, as JSON and as Prometheus text. See [docs/agent/collector.md](docs/agent/collector.md).
+
 `first-run` detects Claude Code and Codex from local files only, never runs either, and starts on local rules. It writes no file and, in this version, makes no model call on any answer. See [docs/agent/first-run.md](docs/agent/first-run.md).
 
 `explain` is off by default: it prints an incident's redacted evidence and, only when a provider is configured, asks it for an explanation. See [docs/agent/explain-config.md](docs/agent/explain-config.md).

@@ -104,11 +104,11 @@ pub struct Scan {
 
 /// Token counts one model request reported.
 #[derive(Debug, Clone, Copy, Default)]
-struct Usage {
-    input: Option<u64>,
-    output: Option<u64>,
-    cache_read: Option<u64>,
-    cache_creation: Option<u64>,
+pub(super) struct Usage {
+    pub(super) input: Option<u64>,
+    pub(super) output: Option<u64>,
+    pub(super) cache_read: Option<u64>,
+    pub(super) cache_creation: Option<u64>,
 }
 
 impl Usage {
@@ -402,21 +402,26 @@ fn record(line: &[u8], out: &mut Dir, rows: &mut Rows, seen: &mut Seen, pending:
     }
 }
 
-fn request(v: &Value, ts: Option<&str>, rows: &mut Rows, seen: &mut Seen, pending: &mut Pending) {
+/// The key, model and usage of an `assistant` record that names a model request.
+// #97: shared with `live`.
+pub(super) fn request_of(v: &Value) -> Option<(Option<u64>, &str, Usage)> {
     let m = &v["message"];
-    let Some(model) = m["model"]
+    let model = m["model"]
         .as_str()
-        .filter(|s| !s.is_empty() && *s != "<synthetic>")
-    else {
-        return;
-    };
+        .filter(|s| !s.is_empty() && *s != "<synthetic>")?;
     let ids = [m["id"].as_str(), v["requestId"].as_str()];
     let key = if ids.iter().any(Option::is_some) {
         Some(hash_of(&ids))
     } else {
         v["uuid"].as_str().map(|u| hash_of(&[None, None, Some(u)]))
     };
-    let usage = Usage::of(&m["usage"]);
+    Some((key, model, Usage::of(&m["usage"])))
+}
+
+fn request(v: &Value, ts: Option<&str>, rows: &mut Rows, seen: &mut Seen, pending: &mut Pending) {
+    let Some((key, model, usage)) = request_of(v) else {
+        return;
+    };
     // #32: a streamed request repeats on one record per content block; early records
     // can carry a placeholder `output_tokens`, so the latest record's usage wins.
     if let Some(&i) = key.and_then(|k| seen.requests.get(&k)) {

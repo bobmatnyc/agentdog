@@ -3,6 +3,7 @@
 //! Collectors only read; they never write, create or delete anything on the host.
 // See #1
 
+use std::ffi::CStr;
 use std::io;
 use std::mem::MaybeUninit;
 use std::time::SystemTime;
@@ -12,7 +13,7 @@ use crate::health::{Measurement, Reason, Report, Value};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("agentdog supports macOS and Linux only");
@@ -93,6 +94,9 @@ pub(crate) fn cpu_count() -> Measurement {
 pub(crate) struct RootFs {
     pub frsize: u64,
     pub blocks: u64,
+    /// Free blocks, those kept for the administrator included.
+    // #97: used space is the total less these.
+    pub bfree: u64,
     pub bavail: u64,
     pub files: u64,
     pub favail: u64,
@@ -100,9 +104,15 @@ pub(crate) struct RootFs {
 
 /// Calls `statvfs("/")`.
 pub(crate) fn statvfs_root() -> Result<RootFs, Reason> {
+    statvfs_at(c"/")
+}
+
+/// Calls `statvfs(path)`.
+// #97: on macOS the collector reads the data volume.
+pub(crate) fn statvfs_at(path: &CStr) -> Result<RootFs, Reason> {
     let mut buf = MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: the path is a valid NUL-terminated string and buf is writable for one statvfs.
-    let rc = unsafe { libc::statvfs(c"/".as_ptr(), buf.as_mut_ptr()) };
+    let rc = unsafe { libc::statvfs(path.as_ptr(), buf.as_mut_ptr()) };
     if rc != 0 {
         return Err(last_os_reason());
     }
@@ -111,6 +121,7 @@ pub(crate) fn statvfs_root() -> Result<RootFs, Reason> {
     Ok(RootFs {
         frsize: to_u64(s.f_frsize),
         blocks: to_u64(s.f_blocks),
+        bfree: to_u64(s.f_bfree),
         bavail: to_u64(s.f_bavail),
         files: to_u64(s.f_files),
         favail: to_u64(s.f_favail),
