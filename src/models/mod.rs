@@ -13,6 +13,8 @@
 
 mod claude;
 mod codex;
+// #97: the same records, one line at a time, for `collect`.
+pub(crate) mod live;
 mod probe;
 // #38: first-run's session-directory signal, in its own file so it can be checked for
 // network and exec code on its own.

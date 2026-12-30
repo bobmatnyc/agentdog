@@ -49,7 +49,7 @@ pub struct Tokens {
 
 impl Tokens {
     /// `None` unless both `input_tokens` and `output_tokens` are present.
-    fn of(u: &Value) -> Option<Tokens> {
+    pub(super) fn of(u: &Value) -> Option<Tokens> {
         Some(Tokens {
             input: u["input_tokens"].as_u64()?,
             output: u["output_tokens"].as_u64()?,
@@ -76,7 +76,7 @@ impl Tokens {
     /// The increase from `prev` to `self`, a later cumulative sample. A total that went
     /// down restarted, so all of it is new.
     // #33: cumulative samples repeat; adding them, or every `last_token_usage`, double counts.
-    fn since(&self, prev: &Tokens) -> Tokens {
+    pub(super) fn since(&self, prev: &Tokens) -> Tokens {
         if self.input < prev.input || self.output < prev.output {
             return *self;
         }
@@ -296,13 +296,13 @@ fn read_file<R: BufRead>(r: R, out: &mut Scan, seen: &mut Seen) -> std::io::Resu
 
 /// Whether a line, judged by its first `HEAD` bytes, may be a record read here. A line
 /// that does not show the `payload` key there is parsed to be safe.
-fn wanted(line: &[u8]) -> bool {
+pub(super) fn wanted(line: &[u8]) -> bool {
     let head = &line[..line.len().min(HEAD)];
     !claude::contains(head, b"\"payload\":") || WANTED.iter().any(|w| claude::contains(head, w))
 }
 
 /// A model name made safe to print, or `None` when absent or empty.
-fn name(v: &Value) -> Option<String> {
+pub(super) fn name(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(clean)
 }
 

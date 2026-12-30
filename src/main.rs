@@ -11,6 +11,8 @@ mod account;
 // #8: the Claude Code pilot, the event store and the sampler.
 mod claude_log;
 mod collect;
+// #97: host metrics and inference counts on a loopback port.
+mod collector;
 mod event;
 mod explain;
 // #38: detection, consent and the decline path.
@@ -65,6 +67,10 @@ Commands:
                             logs, check agent config, and keep events in a bounded
                             store; see docs/agent/sampler.md. The watchdog in it
                             observes and alerts only; see docs/agent/watchdog.md
+  collect [--port N]        Collect host metrics and inference counts every 5 s until
+                            stopped and serve them on 127.0.0.1 only (port 18463):
+                            /v1/sample (JSON) and /metrics (Prometheus); see
+                            docs/agent/collector.md
   watchdog-status [--state-dir DIR]
                             Say whether the watchdog in `run` looked recently;
                             exit 0 healthy, 1 stale, missing or unreadable; see
@@ -177,6 +183,8 @@ enum Command {
     FirstRun(first_run::Options),
     Run(sampler::Options),
     Events(sampler::EventsOptions),
+    /// #97: the port.
+    Collect(u16),
     /// #92: the check on the watchdog's status file, for this state directory.
     WatchdogStatus(Option<std::path::PathBuf>),
     GitEnroll(git::pilot::Options),
@@ -214,6 +222,8 @@ fn parse_args(args: &[String]) -> Result<Command, ()> {
         // #8: the sampler service and its store reader.
         ["run", ..] => sampler::parse(&args[1..]).map(Command::Run),
         ["events", ..] => sampler::parse_events(&args[1..]).map(Command::Events),
+        // #97: the collector is a process of its own.
+        ["collect", ..] => collector::parse(&args[1..]).map(Command::Collect),
         // #92: is the watchdog looking?
         ["watchdog-status"] => Ok(Command::WatchdogStatus(None)),
         ["watchdog-status", "--state-dir", dir] if !dir.is_empty() => {
@@ -389,6 +399,14 @@ fn main() -> ExitCode {
             }
             Err(message) => fail("events", &message, 1),
         },
+        // #97: exit 0 on a clean stop; 1 when the port is taken.
+        Ok(Command::Collect(port)) => {
+            let env = |k: &str| std::env::var_os(k);
+            match collector::run(port, &env) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => fail("collect", &message, code),
+            }
+        }
         // #92: the reason goes to stdout too, so a poller needs one stream.
         Ok(Command::WatchdogStatus(dir)) => {
             let (line, healthy) = watchdog::status::command(dir.as_deref());
@@ -439,7 +457,7 @@ mod tests {
 
     #[test]
     fn parse_args_accepts_known_commands_only() {
-        let cases: [(&[&str], Result<Command, ()>); 16] = [
+        let cases: [(&[&str], Result<Command, ()>); 20] = [
             (&["version"], Ok(Command::Version)),
             (&["--version"], Ok(Command::Version)),
             (&["help"], Ok(Command::Help)),
@@ -450,6 +468,10 @@ mod tests {
             (&[], Err(())),
             (&["health", "--bogus"], Err(())),
             (&["frobnicate"], Err(())),
+            (&["collect"], Ok(Command::Collect(18463))),
+            (&["collect", "--port", "9"], Ok(Command::Collect(9))),
+            (&["collect", "--port", "0"], Err(())),
+            (&["collect", "--port"], Err(())),
             (&["watchdog-status"], Ok(Command::WatchdogStatus(None))),
             (
                 &["watchdog-status", "--state-dir", "/s"],

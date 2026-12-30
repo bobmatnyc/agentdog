@@ -13,7 +13,7 @@ use crate::parse::{decode_c_string, decode_timeval_secs, decode_uint, decode_xsw
 const SWAPUSAGE: &str = "macos:sysctl vm.swapusage";
 
 /// Reads a sysctl value by name into a byte buffer; never sets a value.
-fn sysctl(name: &CStr) -> Result<Vec<u8>, Reason> {
+pub(crate) fn sysctl(name: &CStr) -> Result<Vec<u8>, Reason> {
     let mut len: libc::size_t = 0;
     // SAFETY: a null old-value pointer asks only for the size; no new value is passed.
     let rc =
@@ -48,7 +48,7 @@ pub fn os_version() -> String {
 }
 
 /// 1, 5 and 15 minute load averages from `getloadavg(3)`.
-fn load_averages() -> Result<[f64; 3], Reason> {
+pub(crate) fn load_averages() -> Result<[f64; 3], Reason> {
     let mut avg = [0f64; 3];
     // SAFETY: avg is writable for the 3 doubles requested.
     let n = unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) };
@@ -61,17 +61,27 @@ fn load_averages() -> Result<[f64; 3], Reason> {
 
 /// Available memory: free plus inactive pages from `host_statistics64`, times the page size.
 fn available_memory() -> Result<u64, Reason> {
+    available_memory_on(host_port())
+}
+
+/// The host port. Each call adds a reference to it, so a loop asks once and keeps it.
+// libc marks mach_host_self deprecated in favour of the mach2 crate, which this project
+// does not take as a dependency; the Mach call itself is stable.
+#[allow(deprecated)]
+pub(crate) fn host_port() -> libc::mach_port_t {
+    // SAFETY: returns a send right to the host port and touches no caller memory.
+    unsafe { libc::mach_host_self() }
+}
+
+/// [`available_memory`] with the host port given.
+// #97: the collector reads this every 5 s for weeks.
+pub(crate) fn available_memory_on(host: libc::mach_port_t) -> Result<u64, Reason> {
     // SAFETY: sysconf takes an integer selector and has no memory side effects.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let page = u64::try_from(page)
         .ok()
         .filter(|&p| p > 0)
         .ok_or(Reason::ReadError)?;
-    // libc marks mach_host_self deprecated in favour of the mach2 crate, which this
-    // project does not take as a dependency; the Mach call itself is stable.
-    #[allow(deprecated)]
-    // SAFETY: returns a send right to the host port and touches no caller memory.
-    let host = unsafe { libc::mach_host_self() };
     let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: stats is writable for `count` integer_t words, the size the kernel is told.
@@ -93,7 +103,7 @@ fn available_memory() -> Result<u64, Reason> {
 }
 
 /// Seconds since boot, from `kern.boottime` and the current time.
-fn uptime_seconds() -> Result<u64, Reason> {
+pub(crate) fn uptime_seconds() -> Result<u64, Reason> {
     let buf = sysctl(c"kern.boottime")?;
     let boot = decode_timeval_secs(&buf).ok_or(Reason::ReadError)?;
     let boot = u64::try_from(boot).map_err(|_| Reason::ReadError)?;
