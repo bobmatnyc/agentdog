@@ -23,6 +23,9 @@ pub const UNSEEN: &str = "not visible to this user";
 /// Room for rounding, so the first of 12 points is not lost.
 const SLACK: f64 = 1.0;
 
+/// Name and value of one series of `history`.
+type Series = (&'static str, fn(&Point) -> Option<f64>);
+
 /// Why there is no reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Missing {
@@ -124,7 +127,7 @@ pub fn render(ring: &Ring, ai: &View, host: &str, now: f64) -> Result<String, Mi
     s.push('{');
     key(&mut s, "time");
     list(&mut s, &points, |s, p| num(s, p.at - last.at));
-    let series: [(&str, fn(&Point) -> Option<f64>); 9] = [
+    let series: [Series; 9] = [
         ("cpu", |p| Some(p.cpu)),
         ("gpu", |p| p.gpu),
         ("ram", |p| p.ram),

@@ -24,6 +24,8 @@ const CORE_SERIES: usize = 256;
 const APP_SERIES: usize = 20;
 
 type State = Result<(), Reason>;
+/// Name, help text and value of a counter kept per client, provider and model.
+type Family = (&'static str, &'static str, fn(&Counts) -> u64);
 
 struct Page {
     out: String,
@@ -226,7 +228,7 @@ fn inference(p: &mut Page, ai: &View) {
     // `agentdog_inference_source_state`.
     let any = ai.states.iter().find(|(_, s)| s.is_ok());
     let state = any.or(ai.states.first()).map_or(Ok(()), |(_, s)| *s);
-    let families: [(&'static str, &str, fn(&Counts) -> u64); 6] = [
+    let families: [Family; 6] = [
         (
             "agentdog_gen_ai_requests_total",
             "Model requests in the logs of the agent clients.",
