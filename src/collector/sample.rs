@@ -212,7 +212,10 @@ fn inference(s: &mut String, ai: &View, now: f64) {
         let _ = write!(s, "[{at:.3},\"{client}\",{input},{output}]");
     });
     key(s, "model_receipts");
-    list(s, &ai.receipts, |s, r| {
+    // The reader takes no null for input and output, so a request without them is left
+    // out; `/metrics` counts it as one without usage.
+    let known = ai.receipts.iter().filter(|r| r.usage.known);
+    list(s, known, |s, r| {
         let u = &r.usage;
         let _ = write!(s, "[{:.3},\"{}\",{},{},", r.at, r.client, u.input, u.output);
         match &r.model {

@@ -24,7 +24,8 @@ fn safe(s: &str) -> Option<String> {
     if s.is_empty()
         || s.contains(['@', '\\', '=', '~'])
         || s.contains("://")
-        || s.split([' ', ',', '/']).any(address)
+        || s.split([' ', ',', '/'])
+            .any(|w| address(w) || w.split_once(':').is_some_and(|(_, rest)| address(rest)))
         || !crate::redact::redact(s).1.is_empty()
     {
         return None;
@@ -41,8 +42,23 @@ pub fn program(s: &str) -> String {
 }
 
 /// A model name: at most `vendor/model`. A model file's path and a cloud resource name
-/// with its account number are `other`.
+/// with its account number are `other`. So is a model file, which the user named, and of
+/// a fine-tuned model (`ft:base:organisation:project:id`) only `ft:base` is left.
 pub fn model(s: &str) -> String {
+    let s = s.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.contains(".gguf") {
+        return OTHER.to_string();
+    }
+    // ASCII case does not move a position.
+    let tuned = lower.starts_with("ft:").then_some(0);
+    let s = match tuned.or_else(|| lower.find("/ft:").map(|i| i + 1)) {
+        Some(at) => match s[at + 3..].find(':') {
+            Some(end) => &s[..at + 3 + end],
+            None => s,
+        },
+        None => s,
+    };
     let odd = s.starts_with(['/', '.']) || s.matches('/').count() > 1 || s.starts_with("arn:");
     let long_number = s
         .split(|c: char| !c.is_ascii_digit())

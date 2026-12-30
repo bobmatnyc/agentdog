@@ -4,7 +4,7 @@
 //! `agentdog models` does, so the record rules stay in `claude` and `codex`.
 //! What: [`line`] turns one line into at most one [`Event`]. An event holds numbers, a
 //! hash of the request's id, a model and a provider name; no other text of the line.
-//! Test: the unit tests below and `src/collector/tests/inference.rs`.
+//! Test: `src/collector/tests/inference.rs`.
 // #97: docs/agent/collector.md#inference is the contract.
 
 use std::ffi::OsString;
@@ -36,6 +36,8 @@ pub struct Usage {
 pub enum Event {
     /// A line of a request. Claude repeats a request, and a later line can hold more.
     Request {
+        /// Time of the record in milliseconds since the Unix epoch, when it has one.
+        at: Option<i64>,
         key: Option<u64>,
         model: Option<String>,
         provider: String,
@@ -43,6 +45,7 @@ pub enum Event {
     },
     /// An API error the log marks, with a kind from [`ERRORS`].
     Error {
+        at: Option<i64>,
         key: Option<u64>,
         kind: &'static str,
     },
@@ -110,10 +113,12 @@ pub fn line(
     }
     let v: Value = serde_json::from_slice(line).map_err(|_| ())?;
     // Both end in `Z`; the first 19 characters are date and time to the second.
-    let old = claude::timestamp(&v).is_some_and(|t| t.get(..19) < since.get(..19));
+    let time = claude::timestamp(&v);
+    let old = time.as_ref().is_some_and(|t| t.get(..19) < since.get(..19));
+    let at = time.as_deref().and_then(crate::time::parse_ms);
     let event = match client {
-        Client::Claude => claude_event(&v),
-        Client::Codex => codex_event(&v, session),
+        Client::Claude => claude_event(&v, at),
+        Client::Codex => codex_event(&v, at, session),
     };
     if old {
         session.held = None;
@@ -121,13 +126,14 @@ pub fn line(
     Ok(event.filter(|_| !old))
 }
 
-fn claude_event(v: &Value) -> Option<Event> {
+fn claude_event(v: &Value, at: Option<i64>) -> Option<Event> {
     if v["type"] != "assistant" {
         return None;
     }
     if v["isApiErrorMessage"] == true {
         let kind = v["error"].as_str().unwrap_or("");
         return Some(Event::Error {
+            at,
             key: v["uuid"].as_str().map(|u| claude::hash_of(&[Some(u)])),
             kind: ERRORS.into_iter().find(|k| *k == kind).unwrap_or("other"),
         });
@@ -145,6 +151,7 @@ fn claude_event(v: &Value) -> Option<Event> {
     let input = [u.input, u.cache_read, u.cache_creation];
     let input = input.into_iter().flatten().fold(0, u64::saturating_add);
     Some(Event::Request {
+        at,
         key,
         model: Some(super::clean(model)),
         provider: provider.to_string(),
@@ -158,7 +165,7 @@ fn claude_event(v: &Value) -> Option<Event> {
     })
 }
 
-fn codex_event(v: &Value, s: &mut Session) -> Option<Event> {
+fn codex_event(v: &Value, at: Option<i64>, s: &mut Session) -> Option<Event> {
     let p = &v["payload"];
     match (v["type"].as_str()?, p["type"].as_str()) {
         ("session_meta", _) => {
@@ -178,7 +185,7 @@ fn codex_event(v: &Value, s: &mut Session) -> Option<Event> {
                 .as_str()
                 .map(|id| claude::hash_of(&[Some(id)]));
             let model = codex::name(&p["model"]).or_else(|| s.model.clone());
-            Some(s.request(key, model, Tokens::of(&p["usage"])))
+            Some(s.request(at, key, model, Tokens::of(&p["usage"])))
         }
         ("event_msg", Some("token_count")) if !s.records => {
             let total = Tokens::of(&p["info"]["total_token_usage"])?;
@@ -190,7 +197,12 @@ fn codex_event(v: &Value, s: &mut Session) -> Option<Event> {
             if new.input == 0 && new.output == 0 {
                 return None; // a repeated sample
             }
-            let next = s.request(None, s.model.clone(), Some(new));
+            // A sample has no id. Its time and its running total know a copy in another file.
+            let ids = [total.input, total.output].map(|n| n.to_string());
+            let key = v["timestamp"]
+                .as_str()
+                .map(|t| claude::hash_of(&[Some(t), Some(&ids[0]), Some(&ids[1])]));
+            let next = s.request(at, key, s.model.clone(), Some(new));
             s.held.replace(next)
         }
         _ => None,
@@ -198,10 +210,17 @@ fn codex_event(v: &Value, s: &mut Session) -> Option<Event> {
 }
 
 impl Session {
-    fn request(&self, key: Option<u64>, model: Option<String>, t: Option<Tokens>) -> Event {
+    fn request(
+        &self,
+        at: Option<i64>,
+        key: Option<u64>,
+        model: Option<String>,
+        t: Option<Tokens>,
+    ) -> Event {
         let known = t.is_some();
         let t = t.unwrap_or_default();
         Event::Request {
+            at,
             key,
             model,
             provider: self.provider.clone().unwrap_or_default(),

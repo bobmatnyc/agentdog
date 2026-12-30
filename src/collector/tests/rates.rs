@@ -160,6 +160,7 @@ fn labels_hold_no_path_address_or_key() {
         ("peer 10.1.2.3", "other"),
         ("[fe80::1]:22", "other"),
         ("user@place", "other"),
+        ("peer:10.0.0.1", "other"),
         ("", "other"),
     ] {
         assert_eq!(label::program(text), want, "{text}");
@@ -172,6 +173,11 @@ fn labels_hold_no_path_address_or_key() {
         ("/data/models/x.gguf", "other"),
         ("arn:aws:bedrock:eu:123456789012:profile/x", "other"),
         ("http://10.0.0.1/x", "other"),
+        ("ft:gpt-4o:my-org:my-project:id", "ft:gpt-4o"),
+        ("openai/FT:gpt-4o:my-org::id", "openai/FT:gpt-4o"),
+        ("ft:gpt-4o", "ft:gpt-4o"),
+        ("models/my-project.gguf", "other"),
+        ("my-project.GGUF:latest", "other"),
     ] {
         assert_eq!(label::model(text), want, "{text}");
     }

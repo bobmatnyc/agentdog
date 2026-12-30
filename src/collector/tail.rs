@@ -7,7 +7,9 @@
 //! to its size then; a file that appears later is read from its start. A file that grew
 //! is read, at most `BUDGET` bytes per tick over all files; the rest waits for the next
 //! tick and shows in [`Tail::behind`]. A file is known by device and inode, so moving it
-//! changes nothing. Only a path of a file that grew is kept, in memory only.
+//! changes nothing. It is forgotten after two complete sweeps without it: a sweep in which
+//! a folder could not be listed proves nothing. Only a path of a file that grew is kept,
+//! in memory only.
 //! Test: `src/collector/tests/inference.rs`.
 // See #97
 
@@ -43,6 +45,8 @@ struct Known {
     /// The rest of a line that is too long is passed over.
     skipping: bool,
     sweep: u32,
+    /// Complete sweeps in a row that did not find it. One can miss a file that moves.
+    missed: u8,
 }
 
 struct Hot {
@@ -60,6 +64,8 @@ struct Hot {
 struct Walk {
     waiting: Vec<(Client, PathBuf, usize)>,
     open: Option<(Client, ReadDir, usize)>,
+    /// No folder of this sweep failed or was left out.
+    whole: bool,
 }
 
 pub struct Tail {
@@ -75,6 +81,8 @@ pub struct Tail {
     /// Lines passed over because they are too long, and files past a limit.
     pub skipped_lines: u64,
     pub skipped_files: u64,
+    /// Folders that could not be listed and logs that could not be read, each time.
+    pub read_errors: u64,
 }
 
 impl Tail {
@@ -86,6 +94,7 @@ impl Tail {
             walk: Walk {
                 waiting: Vec::new(),
                 open: None,
+                whole: true,
             },
             sweep: 0,
             tick: 0,
@@ -93,6 +102,7 @@ impl Tail {
             buf: Vec::new(),
             skipped_lines: 0,
             skipped_files: 0,
+            read_errors: 0,
         }
     }
 
@@ -150,7 +160,7 @@ impl Tail {
                 continue;
             }
             // A failed read is tried again in the next tick.
-            let _ = lines(
+            let read = lines(
                 h,
                 &mut k,
                 &mut budget,
@@ -158,6 +168,9 @@ impl Tail {
                 &mut self.skipped_lines,
                 &mut f,
             );
+            if let Err(e) = read {
+                self.read_errors += u64::from(e.kind() != ErrorKind::NotFound);
+            }
             self.known.insert(h.id, k);
         }
     }
@@ -167,8 +180,9 @@ impl Tail {
         let (known, tick) = (&mut self.known, self.tick);
         self.hot.retain_mut(|h| {
             // A file that is gone, or a link in its place, is dropped.
-            let Ok(m) = std::fs::symlink_metadata(&h.path) else {
-                return false;
+            let m = match std::fs::symlink_metadata(&h.path) {
+                Ok(m) => m,
+                Err(e) => return e.kind() != ErrorKind::NotFound,
             };
             if !m.is_file() || (m.dev(), m.ino()) != h.id {
                 return false;
@@ -192,6 +206,7 @@ impl Tail {
         let first = !self.searched();
         if self.walk.open.is_none() && self.walk.waiting.is_empty() {
             self.sweep = self.sweep.wrapping_add(1).max(1);
+            self.walk.whole = true;
             let roots = self.roots.iter().rev();
             self.walk.waiting = roots.map(|(c, p)| (*c, p.clone(), 0)).collect();
         }
@@ -203,8 +218,9 @@ impl Tail {
                     self.finish();
                     return;
                 };
-                if let Ok(list) = std::fs::read_dir(path) {
-                    self.walk.open = Some((client, list, depth));
+                match std::fs::read_dir(path) {
+                    Ok(list) => self.walk.open = Some((client, list, depth)),
+                    Err(e) => self.failed(&e),
                 }
                 continue;
             };
@@ -213,25 +229,55 @@ impl Tail {
                 self.walk.open = None;
                 continue;
             };
-            let Ok(entry) = entry else { continue };
-            let Ok(kind) = entry.file_type() else {
-                continue;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.walk.open = None;
+                    self.failed(&e);
+                    continue;
+                }
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) => {
+                    self.failed(&e);
+                    continue;
+                }
             };
             if kind.is_dir() {
-                if depth < DEPTH && self.walk.waiting.len() < FOLDERS {
+                if self.walk.waiting.len() >= FOLDERS {
+                    self.walk.whole = false;
+                } else if depth < DEPTH {
                     self.walk.waiting.push((client, entry.path(), depth + 1));
                 }
             } else if kind.is_file() && entry.file_name().as_encoded_bytes().ends_with(b".jsonl") {
-                if let Ok(m) = entry.metadata() {
-                    self.found(client, (m.dev(), m.ino()), m.len(), || entry.path());
+                match entry.metadata() {
+                    Ok(m) => self.found(client, (m.dev(), m.ino()), m.len(), || entry.path()),
+                    Err(e) => self.failed(&e),
                 }
             }
         }
     }
 
+    /// Notes that this sweep may lack files. What is gone since it was named lacks nothing.
+    fn failed(&mut self, e: &std::io::Error) {
+        if e.kind() != ErrorKind::NotFound {
+            self.walk.whole = false;
+            self.read_errors += 1;
+        }
+    }
+
     fn finish(&mut self) {
         let sweep = self.sweep;
-        self.known.retain(|_, k| k.sweep == sweep);
+        if self.walk.whole {
+            self.known.retain(|_, k| {
+                k.missed += u8::from(k.sweep != sweep);
+                k.missed < 2
+            });
+            // Its session goes with it: a file read again from its start needs a new one.
+            let known = &self.known;
+            self.hot.retain(|h| known.contains_key(&h.id));
+        }
         if sweep == 1 {
             // `searched` holds from here on, also when the next sweep begins later.
             self.sweep = 2;
@@ -254,13 +300,14 @@ impl Tail {
                 // The size can fall inside a line that is being written.
                 skipping: offset > 0 && !self.searched(),
                 sweep,
+                missed: 0,
             };
             self.known.insert(id, known);
         }
         let Some(k) = self.known.get_mut(&id) else {
             return;
         };
-        k.sweep = sweep;
+        (k.sweep, k.missed) = (sweep, 0);
         if size == k.offset || self.hot.iter().any(|h| h.id == id) {
             return;
         }

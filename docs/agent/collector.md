@@ -68,7 +68,9 @@ The last 60 s as up to 12 points of 5 s, in one compact JSON object. This is a r
 - `cpu`, `ram`, `gpu` and `disk_percent` are percent. An app's CPU is percent of one core. `rx`, `tx`, `read`, `write` are bytes per second, and `tokens_in`, `tokens_out` tokens per second. `available`, `capacity` and `free` are bytes.
 - Numbers have at most two decimals, times up to three. A value above 0 reads at least 0.01. Bytes and tokens in counts are whole.
 - `apps` has the 5 largest programs and one entry `not visible to this user`: the host's CPU less that of every process this user may read. It also holds processes that began or ended within the interval.
-- `model_receipts` has one row per request of the last 2 minutes, at most 256: time, client, input, output, model, cache read, cache write. Its time is when the request was read from the log.
+- `model_receipts` has one row per request of the last 2 minutes, at most 256: time, client, input, output, model, cache read, cache write. Its time is that of the log record. A request without a token count is not in the list: this format has no null there. `agentdog_gen_ai_requests_without_usage_total` counts it.
+- `ai_events` has the input and output tokens of each interval and client. Use that is found in a log more than 11 s after its record goes to the interval of the record here, and into the counters of `/metrics`. It is not in `tokens_in` and `tokens_out`, so a log that is found late gives no peak in the present, and the interval it belongs to reads too low there.
+- `tokens_in` and `tokens_out` are `null` until the first search for the logs is over, and for an interval with a request that did not give its use.
 - `null` in a series, or for `gpu`, is a value that could not be read, never a 0.
 
 When a value that a reader needs cannot be read, the answer is 503 with its name and the reason, here on a host whose memory counters fail:
@@ -81,7 +83,7 @@ The field `history` has the reason `starting` before the first complete interval
 
 ## What is not measured
 
-A value that is not there is `unsupported`, `permission_denied` or `read_error`, never 0. `agentdog_metric_state` on `/metrics` gives the present state of each family.
+A value that is not there is `unsupported`, `permission_denied` or `read_error`, never 0. On `/metrics` it can also be `starting`, before there is a first value, or `stale`: when the newest look at the host is older than 15 s, the page gives no value except the start time and the sample's age. `agentdog_metric_state` on `/metrics` gives the present state of each family.
 
 | Value | macOS | Linux |
 | --- | --- | --- |
@@ -105,11 +107,15 @@ What is counted, and how:
 
 Requests come from the logs that [`agentdog models`](models.md) reads, with the same record rules. At the start only the sizes of the existing logs are noted. New lines count from then on, once per request although the logs repeat it, and a record older than the start is a copy and does not count.
 
+The newest 8,192 requests are remembered, to tell a copy in a resumed session's new file from a new request. A record that is no newer than the newest forgotten one and is not remembered can be a copy: it is not counted, but shown in `agentdog_collector_log_requests_too_old_total`.
+
+A folder that cannot be listed, or a log that cannot be read, is tried again and counted in `agentdog_collector_log_read_errors_total`. What was read of a file stays known. A file is forgotten only after two complete searches in a row without it, so while a folder fails, no file is.
+
 - Input tokens include those read from and written to the cache, for both clients.
 - The Claude log names no provider. It is `aws.bedrock` or `gcp.vertex_ai` where the message id says so, else `anthropic`.
 - Codex names its provider and model at the start of a session or turn. In a session that was open before the start, the provider is `unknown`, and the model is until the next turn.
-- An older Codex version logs only a running total. There, each increase counts as one request.
-- A model name that is a path, an address or a cloud resource name is `other`. So is a provider that the user named.
+- An older Codex version logs only a running total. There, each increase counts as one request, known by its time and total.
+- A model name that is a path, an address or a cloud resource name is `other`. So is a `.gguf` file, and a provider that the user named. Of a fine-tuned model only `ft:` and the base model are left.
 - A line over 1 MiB is passed over and counted. At most 4 MiB are read every 5 s; `agentdog_collector_log_bytes_behind` shows what is left for the next interval.
 
 ## `/metrics`
@@ -164,5 +170,7 @@ curl -sS --max-time 5 http://127.0.0.1:18463/metrics | awk '/^(agentdog_system_l
 | `agentdog_collector_intervals_dropped_total` | |
 | `agentdog_collector_log_lines_skipped_total` | |
 | `agentdog_collector_log_files_skipped_total` | |
+| `agentdog_collector_log_read_errors_total` | |
+| `agentdog_collector_log_requests_too_old_total` | |
 
-`agentdog_metric_state` has one line per family above, with the labels `metric` and `state`. A family that cannot be read has only that line.
+`agentdog_metric_state` has one line per family above, with the labels `metric` and `state`. A family that cannot be read has only that line. A token family has no line for a model whose requests never gave that count.

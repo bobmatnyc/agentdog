@@ -2,16 +2,20 @@
 //!
 //! Why: the logs repeat one request over several lines and can copy it to another file.
 //! What: a request is counted at its first line. A later line adds only what its usage
-//! has more. Requests are remembered by a hash, the newest `SEEN` of them. Counts are
-//! kept per client, provider and model, at most `SERIES`; past that they go to `other`.
+//! has more. Requests are remembered by a hash, the newest `SEEN` of them by the time of
+//! their record. One that is no newer than the newest forgotten one can be a copy, so it
+//! is not counted but shown in [`View::too_old`]. Counts are kept per client, provider
+//! and model, at most `SERIES`; past that they go to `other`. A request belongs to the
+//! time of its record: one that is found late raises the counters, not the present rate.
 //! Test: `src/collector/tests/inference.rs`.
 // See #97
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::label;
+use super::rates::PERIOD;
 use super::tail::Tail;
 use crate::health::Reason;
 use crate::models::live::{self, Client, Event, Usage};
@@ -22,6 +26,9 @@ const SERIES: usize = 64;
 const RECEIPTS: usize = 256;
 /// Seconds a request stays in `model_receipts`, and a sum in `ai_events`.
 const KEEP: f64 = 120.0;
+/// A record up to this old counts for the present interval. A Codex sample is held for
+/// one interval, so it is always older than one.
+const FRESH: f64 = 2.0 * PERIOD + 1.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Series {
@@ -40,6 +47,17 @@ pub struct Counts {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Whether a request gave input, output, cache read, cache write. Without one, the
+    /// 0 above means "not known".
+    given: [bool; 4],
+}
+
+impl Counts {
+    /// Input, output, cache read or cache write, or `None` when no request gave it.
+    pub fn tokens(&self, i: usize) -> Option<u64> {
+        let n = [self.input, self.output, self.cache_read, self.cache_write][i];
+        (n > 0 || self.given[i]).then_some(n)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +85,10 @@ pub struct View {
     pub behind: u64,
     pub skipped_lines: u64,
     pub skipped_files: u64,
+    /// Failed reads of a folder or a log.
+    pub read_errors: u64,
+    /// Requests and errors that are older than the memory reaches, and not counted.
+    pub too_old: u64,
 }
 
 impl Default for View {
@@ -82,6 +104,8 @@ impl Default for View {
             behind: 0,
             skipped_lines: 0,
             skipped_files: 0,
+            read_errors: 0,
+            too_old: 0,
         }
     }
 }
@@ -89,13 +113,46 @@ impl Default for View {
 #[derive(Default)]
 struct Book {
     seen: HashMap<u64, (Usage, Series)>,
-    order: VecDeque<u64>,
+    /// Record time in milliseconds and key of every entry of `seen`.
+    order: BTreeSet<(i64, u64)>,
+    /// The newest time that was forgotten.
+    floor: Option<i64>,
+    too_old: u64,
     counts: BTreeMap<Series, Counts>,
     errors: BTreeMap<&'static str, u64>,
     receipts: VecDeque<Receipt>,
     bad_lines: u64,
     /// Tokens of this tick per client: Claude, Codex; input, output.
     tick: [[u64; 2]; 2],
+    /// A request of this tick did not say how many tokens it used.
+    unsure: bool,
+    /// Tokens of older intervals: how many intervals ago, client, input and output.
+    late: BTreeMap<(u32, usize), [u64; 2]>,
+}
+
+/// When a record is from: wall clock in milliseconds, and seconds before this look.
+#[derive(Clone, Copy)]
+struct When {
+    ms: i64,
+    age: f64,
+}
+
+impl When {
+    /// A record without a time, or from the future, is from now.
+    fn of(at: Option<i64>, now: i64) -> When {
+        let ms = at.unwrap_or(now).min(now);
+        let age = now.saturating_sub(ms) as f64 / 1000.0;
+        When { ms, age }
+    }
+
+    /// Whole intervals since then; 0 for the present one.
+    fn back(self) -> u32 {
+        if self.age <= FRESH {
+            0
+        } else {
+            (self.age / PERIOD) as u32
+        }
+    }
 }
 
 pub struct Inference {
@@ -126,10 +183,15 @@ impl Inference {
     }
 
     /// Reads what is new and returns the input and output tokens of this interval, or
-    /// `None` when there is no log to read.
+    /// `None` when they are not known: there is no log to read, the first search for the
+    /// logs is not over, or a request did not give its usage.
     pub fn poll(&mut self, at: f64) -> Option<[u64; 2]> {
         let (book, since) = (&mut self.book, self.since.as_str());
-        book.tick = [[0; 2]; 2];
+        (book.tick, book.unsure) = ([[0; 2]; 2], false);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        // The logs that the first search has not found yet may have grown.
+        let searched = self.tail.searched();
         self.tail.poll(|client, session, line| {
             let event = match line {
                 Some(l) => live::line(client, l, since, session).unwrap_or_else(|()| {
@@ -139,7 +201,7 @@ impl Inference {
                 None => session.rest(),
             };
             if let Some(e) = event {
-                book.add(client, e, at);
+                book.add(client, e, at, now);
             }
         });
         for (client, state) in &mut self.states {
@@ -153,13 +215,31 @@ impl Inference {
             self.events.pop_front();
         }
         let tick = self.book.tick;
-        for (client, sum) in [Client::Claude, Client::Codex].into_iter().zip(tick) {
+        for ((back, client), sum) in std::mem::take(&mut self.book.late) {
+            self.event(at - f64::from(back) * PERIOD, CLIENTS[client], sum);
+        }
+        for (client, sum) in CLIENTS.into_iter().zip(tick) {
             if sum != [0, 0] {
-                self.events.push_back((at, client_name(client), sum));
+                self.event(at, client, sum);
             }
         }
         let any = self.states.iter().any(|(_, s)| s.is_ok());
-        any.then(|| std::array::from_fn(|i| tick[0][i].saturating_add(tick[1][i])))
+        let known = any && searched && !self.book.unsure;
+        known.then(|| std::array::from_fn(|i| tick[0][i].saturating_add(tick[1][i])))
+    }
+
+    /// Adds tokens to the client's entry of that interval. The entries stay in order.
+    fn event(&mut self, at: f64, client: Client, sum: [u64; 2]) {
+        let name = client_name(client);
+        let same = |e: &&mut (f64, &str, [u64; 2])| e.1 == name && (e.0 - at).abs() < PERIOD / 2.0;
+        if let Some(e) = self.events.iter_mut().find(same) {
+            for (slot, n) in e.2.iter_mut().zip(sum) {
+                *slot = slot.saturating_add(n);
+            }
+            return;
+        }
+        let place = self.events.partition_point(|e| e.0 <= at);
+        self.events.insert(place, (at, name, sum));
     }
 
     pub fn view(&self) -> View {
@@ -173,10 +253,15 @@ impl Inference {
             behind: self.tail.behind(),
             skipped_lines: self.tail.skipped_lines.saturating_add(self.book.bad_lines),
             skipped_files: self.tail.skipped_files,
+            read_errors: self.tail.read_errors,
+            too_old: self.book.too_old,
         }
     }
 }
 
+const CLIENTS: [Client; 2] = [Client::Claude, Client::Codex];
+
+/// Place in [`CLIENTS`].
 fn index(c: Client) -> usize {
     match c {
         Client::Claude => 0,
@@ -192,7 +277,7 @@ fn grown(old: &Usage, new: &Usage) -> (Usage, Usage) {
         output: new.output.saturating_sub(old.output),
         cache_read: more(new.cache_read, old.cache_read),
         cache_write: more(new.cache_write, old.cache_write),
-        known: new.known,
+        known: old.known || new.known,
     };
     let top = Usage {
         input: old.input.max(new.input),
@@ -205,29 +290,36 @@ fn grown(old: &Usage, new: &Usage) -> (Usage, Usage) {
 }
 
 impl Book {
-    fn add(&mut self, client: Client, event: Event, at: f64) {
+    fn add(&mut self, client: Client, event: Event, at: f64, now: i64) {
         match event {
-            Event::Error { key, kind } => {
-                if key.is_none_or(|k| self.first(k, Usage::default(), None)) {
+            Event::Error { at, key, kind } => {
+                let when = When::of(at, now);
+                let repeated = key.is_some_and(|k| self.seen.contains_key(&k));
+                if !repeated && self.first(key, when, Usage::default(), None) {
                     *self.errors.entry(kind).or_default() += 1;
                 }
             }
             Event::Request {
+                at: time,
                 key,
                 model,
                 provider,
                 usage,
             } => {
+                let when = When::of(time, now);
                 if let Some(k) = key
                     && let Some((old, series)) = self.seen.get_mut(&k)
                 {
                     let (gain, top) = grown(old, &usage);
+                    // Of a request that did not give its usage before, nothing was shown.
+                    let shown = if old.known { gain } else { top };
                     *old = top;
                     if let Some(r) = self.receipts.iter_mut().rev().find(|r| r.key == key) {
                         r.usage = top;
                     }
                     let series = series.clone();
-                    self.count(client, &series, &gain, 0);
+                    self.count(&series, &gain, 0);
+                    self.show(client, &shown, when);
                     return;
                 }
                 let model = model.map(|m| label::model(&m));
@@ -236,41 +328,54 @@ impl Book {
                     provider: label::provider(&provider),
                     model: model.clone().unwrap_or_else(|| label::UNKNOWN.to_string()),
                 });
-                if let Some(k) = key {
-                    self.first(k, usage, Some(&series));
+                if !self.first(key, when, usage, Some(&series)) {
+                    return;
                 }
-                self.count(client, &series, &usage, 1);
-                if self.receipts.len() >= RECEIPTS {
-                    self.receipts.pop_front();
-                }
-                self.receipts.push_back(Receipt {
-                    at,
+                self.count(&series, &usage, 1);
+                self.show(client, &usage, when);
+                let receipt = Receipt {
+                    at: at - when.age,
                     client: client_name(client),
                     model,
                     usage,
                     key,
-                });
+                };
+                // In the order of their times, so that the oldest one makes room.
+                let place = self.receipts.partition_point(|r| r.at <= receipt.at);
+                self.receipts.insert(place, receipt);
+                if self.receipts.len() > RECEIPTS {
+                    self.receipts.pop_front();
+                }
             }
         }
     }
 
-    /// Remembers `key`; false when it was known.
-    fn first(&mut self, key: u64, usage: Usage, series: Option<&Series>) -> bool {
-        if self.seen.contains_key(&key) {
+    /// Remembers a new `key`; false when it can be one that is forgotten already.
+    fn first(
+        &mut self,
+        key: Option<u64>,
+        when: When,
+        usage: Usage,
+        series: Option<&Series>,
+    ) -> bool {
+        if self.floor.is_some_and(|f| when.ms <= f) {
+            self.too_old += 1;
             return false;
         }
-        if self.order.len() >= SEEN
-            && let Some(old) = self.order.pop_front()
-        {
-            self.seen.remove(&old);
-        }
+        let Some(key) = key else { return true };
         let series = series.cloned().unwrap_or(Series {
             client: "",
             provider: label::UNKNOWN,
             model: String::new(),
         });
-        self.order.push_back(key);
+        self.order.insert((when.ms, key));
         self.seen.insert(key, (usage, series));
+        if self.order.len() > SEEN
+            && let Some((ms, old)) = self.order.pop_first()
+        {
+            self.seen.remove(&old);
+            self.floor = self.floor.max(Some(ms));
+        }
         true
     }
 
@@ -285,11 +390,26 @@ impl Book {
         }
     }
 
-    fn count(&mut self, client: Client, series: &Series, u: &Usage, requests: u64) {
-        let tick = &mut self.tick[index(client)];
-        for (slot, n) in tick.iter_mut().zip([u.input, u.output]) {
+    /// Adds known tokens to the interval they belong to.
+    fn show(&mut self, client: Client, u: &Usage, when: When) {
+        let (back, client) = (when.back(), index(client));
+        if !u.known {
+            self.unsure |= back == 0;
+            return;
+        }
+        let slots = if back == 0 {
+            &mut self.tick[client]
+        } else if when.age <= KEEP && [u.input, u.output] != [0, 0] {
+            self.late.entry((back, client)).or_default()
+        } else {
+            return;
+        };
+        for (slot, n) in slots.iter_mut().zip([u.input, u.output]) {
             *slot = slot.saturating_add(n);
         }
+    }
+
+    fn count(&mut self, series: &Series, u: &Usage, requests: u64) {
         if !self.counts.contains_key(series) {
             self.counts.insert(series.clone(), Counts::default());
         }
@@ -297,6 +417,14 @@ impl Book {
             return;
         };
         c.requests += requests;
+        for (slot, given) in c.given.iter_mut().zip([
+            u.known,
+            u.known,
+            u.cache_read.is_some(),
+            u.cache_write.is_some(),
+        ]) {
+            *slot |= given;
+        }
         c.without_usage += u64::from(requests > 0 && !u.known);
         for (slot, n) in [
             (&mut c.input, u.input),

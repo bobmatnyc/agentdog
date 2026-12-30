@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use super::super::inference::{Counts, Inference, View};
 use super::super::metrics;
@@ -13,9 +13,13 @@ use super::super::tail::LINE;
 use super::ring;
 use crate::health::Reason;
 
-const TIME: &str = "2026-12-30T12:00:00.000Z";
 /// Planted in every place of a record that must not be passed on.
 const MARK: &str = "PRIVATE_FIXTURE_97";
+
+/// The time of a record written that many seconds ago. The collector starts 10 hours ago.
+fn ago(seconds: u64) -> String {
+    crate::time::rfc3339(SystemTime::now() - Duration::from_secs(seconds))
+}
 
 struct Home {
     dir: PathBuf,
@@ -35,9 +39,7 @@ impl Home {
         before(&dir);
         let home: OsString = dir.clone().into();
         let env = move |k: &str| (k == "HOME").then(|| home.clone());
-        // Records of TIME are new, those of the day before are copies.
-        let start = UNIX_EPOCH + Duration::from_secs(1_798_588_800);
-        assert!(crate::time::rfc3339(start).starts_with("2026-12-30T00"));
+        let start = SystemTime::now() - Duration::from_secs(10 * 3600);
         let mut h = Home {
             dir,
             at: 100.0,
@@ -88,7 +90,7 @@ fn append(path: &Path, text: &str) {
 }
 
 fn claude(id: &str, output: u64) -> String {
-    claude_at(TIME, id, output)
+    claude_at(&ago(0), id, output)
 }
 
 fn claude_at(time: &str, id: &str, output: u64) -> String {
@@ -98,7 +100,8 @@ fn claude_at(time: &str, id: &str, output: u64) -> String {
 }
 
 fn codex(kind: &str, payload: &str) -> String {
-    format!(r#"{{"timestamp":"{TIME}","type":"{kind}","payload":{payload}}}"#) + "\n"
+    let time = ago(0);
+    format!(r#"{{"timestamp":"{time}","type":"{kind}","payload":{payload}}}"#) + "\n"
 }
 
 fn codex_start() -> String {
@@ -146,7 +149,7 @@ fn a_request_on_several_lines_counts_once_with_its_final_usage() {
     let outputs: Vec<u64> = v.receipts.iter().map(|r| r.usage.output).collect();
     assert_eq!(outputs, [9, 3]);
     // A resumed session copies its records to a new file, old ones and recent ones.
-    let copy = claude_at("2026-12-29T23:59:59.000Z", "m0", 50) + &claude("m2", 3);
+    let copy = claude_at(&ago(11 * 3600), "m0", 50) + &claude("m2", 3);
     append(&h.dir.join(".claude/projects/p/copy.jsonl"), &copy);
     h.poll();
     assert_eq!(h.sum(), [2, 190, 12]);
@@ -221,9 +224,10 @@ fn a_huge_line_is_passed_over_and_the_rest_is_caught_up() {
 #[test]
 fn claude_errors_count_once_and_are_no_request() {
     let mut h = Home::new("error", |_| ());
+    let time = ago(0);
     let error = |uuid: &str, kind: &str| {
         format!(
-            r#"{{"type":"assistant","timestamp":"{TIME}","uuid":"{uuid}","isApiErrorMessage":true,"error":"{kind}","message":{{"id":"x","model":"<synthetic>","content":[{{"type":"text","text":"{MARK}"}}],"usage":{{"input_tokens":0,"output_tokens":0}}}}}}"#
+            r#"{{"type":"assistant","timestamp":"{time}","uuid":"{uuid}","isApiErrorMessage":true,"error":"{kind}","message":{{"id":"x","model":"<synthetic>","content":[{{"type":"text","text":"{MARK}"}}],"usage":{{"input_tokens":0,"output_tokens":0}}}}}}"#
         ) + "\n"
     };
     let lines = [
@@ -307,4 +311,177 @@ fn memory_of_requests_and_series_is_bounded() {
     let v = h.view();
     assert_eq!(h.sum()[0], 500);
     assert!(v.counts.len() <= 65 && v.receipts.len() == 256);
+}
+
+/// The page of `/metrics` for what is counted so far.
+fn page(h: &Home) -> String {
+    metrics::render(&ring(3, 2), &h.view(), 1.0, 1016.0)
+}
+
+/// Puts a plain file in place of `folder`, which cannot be listed then, also by root.
+fn block(folder: &Path) -> PathBuf {
+    let aside = folder.with_extension("aside");
+    fs::rename(folder, &aside).unwrap();
+    File::create(folder).unwrap();
+    aside
+}
+
+#[test]
+fn a_failed_listing_forgets_no_file() {
+    let mut h = Home::new("listing", |_| ());
+    let folder = h.dir.join(".codex/sessions");
+    append(&h.codex(), &(codex_start() + &codex_count(500, 11)));
+    for _ in 0..3 {
+        h.poll();
+    }
+    append(&h.codex(), &codex_count(513, 13));
+    append(&h.codex(), "{\"type\":\"turn_context\" broken\n");
+    for _ in 0..3 {
+        h.poll();
+    }
+    assert_eq!(h.sum(), [2, 24, 24]);
+    let aside = block(&folder);
+    for _ in 0..4 {
+        h.poll();
+    }
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&aside, &folder).unwrap();
+    // The file keeps its place: its broken line is not read a second time.
+    for _ in 0..3 {
+        h.poll();
+    }
+    assert_eq!(h.sum(), [2, 24, 24]);
+    assert_eq!(h.view().skipped_lines, 1);
+    append(&h.codex(), &codex_count(520, 7));
+    for _ in 0..3 {
+        h.poll();
+    }
+    assert_eq!(h.sum(), [3, 31, 31]);
+    // The failure itself is shown.
+    let page = page(&h);
+    let line = page
+        .lines()
+        .find_map(|l| l.strip_prefix("agentdog_collector_log_read_errors_total "));
+    assert!(line.and_then(|n| n.parse().ok()) >= Some(4), "{line:?}");
+}
+
+#[test]
+fn a_file_that_is_missed_once_keeps_its_place() {
+    let mut h = Home::new("missed", |_| ());
+    // Without an id, nothing but the place in the file prevents a second count.
+    let line = claude("m1", 5)
+        .replace("\"requestId\"", "\"x\"")
+        .replace("\"id\"", "\"y\"")
+        .replace("\"uuid\"", "\"z\"");
+    append(&h.claude(), &line);
+    h.poll();
+    assert_eq!(h.sum()[0], 1);
+    let away = h.dir.join("away");
+    // One complete sweep without it: it can have moved past the reader.
+    fs::rename(h.claude(), &away).unwrap();
+    h.poll();
+    fs::rename(&away, h.claude()).unwrap();
+    h.poll();
+    h.poll();
+    assert_eq!(h.sum()[0], 1);
+    // After more of them it is gone, and what comes back is a new file.
+    fs::rename(h.claude(), &away).unwrap();
+    for _ in 0..3 {
+        h.poll();
+    }
+    fs::rename(&away, h.claude()).unwrap();
+    h.poll();
+    assert_eq!(h.sum()[0], 2);
+}
+
+#[test]
+fn a_copy_of_a_request_that_is_forgotten_is_not_counted() {
+    let mut h = Home::new("copies", |_| ());
+    let line = |n: u64| claude_at(&ago(9000 - n), &format!("m{n}"), 1);
+    let text: Vec<String> = (0..8300).map(line).collect();
+    append(&h.claude(), &text.concat());
+    for _ in 0..3 {
+        h.poll();
+    }
+    assert_eq!(h.sum()[0], 8300);
+    // A session resumed much later copies the oldest and the newest requests.
+    let copies = text[..20].concat() + &text[8290..].concat();
+    append(&h.dir.join(".claude/projects/p/copy.jsonl"), &copies);
+    h.poll();
+    h.poll();
+    assert_eq!(h.sum()[0], 8300);
+    let shown = "\nagentdog_collector_log_requests_too_old_total 20\n";
+    assert!(page(&h).contains(shown));
+    append(&h.claude(), &claude("new", 1));
+    h.poll();
+    assert_eq!(h.sum()[0], 8301);
+}
+
+#[test]
+fn a_copied_codex_sample_is_not_counted_again() {
+    let mut h = Home::new("fork", |_| ());
+    let text = codex_start() + &codex_count(500, 11) + &codex_count(513, 13);
+    append(&h.codex(), &text);
+    h.poll();
+    h.poll();
+    append(&h.codex().with_file_name("copy.jsonl"), &text);
+    h.poll();
+    h.poll();
+    assert_eq!(h.sum(), [2, 24, 24]);
+}
+
+#[test]
+fn tokens_are_unknown_during_the_first_search() {
+    let mut h = Home::new("search", |dir| {
+        for n in 0..6000 {
+            File::create(dir.join(format!(".claude/projects/p/old{n}.jsonl"))).unwrap();
+        }
+    });
+    assert!(!h.view().searched);
+    // The search ends in this interval, so it is not known as a whole.
+    assert_eq!(h.poll(), None);
+    assert!(h.view().searched);
+    assert_eq!(h.poll(), Some([0, 0]));
+}
+
+#[test]
+fn a_request_without_usage_is_not_zero_tokens() {
+    let mut h = Home::new("unknown", |_| ());
+    let silent = claude("m1", 5).replace("\"usage\"", "\"none\"");
+    append(&h.claude(), &silent);
+    assert_eq!(h.poll(), None);
+    let v = h.view();
+    let text = render(&ring(3, 2), &v, "h", 1016.0).unwrap();
+    assert!(text.contains("\"model_receipts\":[]"), "{text}");
+    assert!(v.events.is_empty());
+    let page = page(&h);
+    let labels = "{agentdog_client=\"Claude\",gen_ai_provider_name=\"anthropic\",gen_ai_request_model=\"fixture-model\"}";
+    let without = format!("agentdog_gen_ai_requests_without_usage_total{labels} 1\n");
+    assert!(page.contains(&without), "{page}");
+    for name in [
+        "gen_ai_client_inference_usage_input_tokens_total",
+        "gen_ai_client_inference_usage_output_tokens_total",
+        "agentdog_gen_ai_cache_read_input_tokens_total",
+    ] {
+        assert!(!page.contains(&format!("{name}{labels}")), "{page}");
+    }
+    // A later line of the same request can still give it.
+    append(&h.claude(), &claude("m1", 5));
+    assert_eq!(h.poll(), Some([95, 5]));
+    assert_eq!(h.poll(), Some([0, 0]));
+}
+
+#[test]
+fn a_request_found_late_is_no_present_use() {
+    let mut h = Home::new("late", |_| ());
+    let text = claude_at(&ago(60), "m1", 7) + &claude_at(&ago(3600), "m2", 8);
+    append(&h.claude(), &text);
+    assert_eq!(h.poll(), Some([0, 0]));
+    assert_eq!(h.sum(), [2, 190, 15]);
+    let v = h.view();
+    let receipts: Vec<f64> = v.receipts.iter().map(|r| h.at - r.at).collect();
+    assert!(receipts.len() == 1 && (59.0..63.0).contains(&receipts[0]));
+    let events: Vec<_> = v.events.iter().map(|e| (h.at - e.0, e.2)).collect();
+    assert!(events.len() == 1 && (54.0..63.0).contains(&events[0].0));
+    assert_eq!(events[0].1, [95, 7]);
 }

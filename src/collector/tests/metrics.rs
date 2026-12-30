@@ -196,7 +196,7 @@ fn what_cannot_be_read_is_a_state_and_no_value() {
 }
 
 #[test]
-fn the_page_is_bounded_and_old_rates_are_left_out() {
+fn the_page_is_bounded() {
     let mut e = extra();
     e.apps = (0..500)
         .map(|n| (std::sync::Arc::from(format!("p{n}")), 1.0))
@@ -205,8 +205,39 @@ fn the_page_is_bounded_and_old_rates_are_left_out() {
     r.take(look(1, 1024), extra(), 64);
     r.take(look(2, 1024), e, 64);
     assert!(read(&render(&r, &View::default(), 1.0, 1011.0)).len() < 1200);
-    let late = read(&render(&r, &View::default(), 1.0, 1100.0));
-    let has = |name: &str| late.keys().any(|(n, _)| n == name);
-    assert!(!has("agentdog_app_cpu_utilization_ratio"));
-    assert!(has("system_cpu_time_seconds_total"));
+}
+
+/// Before the first look, and when the looks have stopped, each family has its state and
+/// none that comes from a look has a value.
+#[test]
+fn no_value_without_a_present_look() {
+    let named = |page: &str| -> BTreeSet<String> {
+        let all = read(page);
+        let states = all.keys().filter(|(n, _)| n == "agentdog_metric_state");
+        states.map(|(_, l)| l[0].1.clone()).collect()
+    };
+    let (r, v) = (ring(4, 2), view("m"));
+    let fresh = render(&r, &v, 1.0, 1035.0);
+    assert!(fresh.contains("\nsystem_memory_limit_bytes "));
+    let empty = Ring::default();
+    let cases = [
+        (render(&empty, &View::default(), 1.0, 3.0), "starting"),
+        (render(&r, &v, 1.0, 1035.5), "stale"),
+    ];
+    for (page, state) in &cases {
+        assert_eq!(named(page), named(&fresh), "{state}");
+        let mut with_value = BTreeSet::new();
+        for (name, labels) in read(page).into_keys() {
+            if name != "agentdog_metric_state" {
+                with_value.insert(name);
+            } else if labels[1].1 != "supported" {
+                assert_eq!(labels[1].1, *state, "{labels:?}");
+            }
+        }
+        with_value.remove("agentdog_collector_sample_age_seconds");
+        assert_eq!(
+            with_value.into_iter().collect::<Vec<_>>(),
+            ["process_start_time_seconds"]
+        );
+    }
 }
