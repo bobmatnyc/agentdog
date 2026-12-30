@@ -49,7 +49,7 @@ pub struct Counts {
     pub cache_write: u64,
     /// Whether a request gave input, output, cache read, cache write. Without one, the
     /// 0 above means "not known".
-    given: [bool; 4],
+    pub(super) given: [bool; 4],
 }
 
 impl Counts {
