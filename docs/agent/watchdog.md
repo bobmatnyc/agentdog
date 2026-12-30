@@ -60,8 +60,11 @@ for a process whose footprint or peak reaches the smallest configured limit, and
 ancestors of that process. A large process that exits in between has no path or cgroup,
 and `exe_unknown` or `cgroup_unknown` then holds it. When an ancestor of a large process
 exits during the look, or its arguments cannot be read, `ancestor_unknown` holds the large
-process for that look, because the ancestor can be a watcher or a build. A trace of a small
-process with a rejected reading has its short name only.
+process for that look, because the ancestor can be a watcher or a build. On macOS another
+user's ancestor ends the chain and does not hold the process. On Linux with `/proc` mounted
+with `hidepid`, a parent of another user is missing from the look, so processes of an SSH
+session are always held. A trace of a small process with a rejected reading has its short
+name only.
 
 This prints the CPU time of a full and a cheap look on a host:
 
@@ -137,8 +140,9 @@ alert only. Rules, first match wins:
 `watcher_tree` (cargo watch, watchexec, nodemon, entr, fswatch, watchman, any
 `--watch` or `watch` argument, and every descendant); `build_tree` (cargo, rustc,
 cc, ld, make, ninja, xcodebuild, npm, pnpm, yarn, go build, and every
-descendant); `ancestor_unknown` (an ancestor exited during the look or could not be
-read); `owner_unknown`.
+descendant); `ancestor_unknown` (an ancestor exited during the look or its arguments could
+not be read; [The cost of a look](#the-cost-of-a-look) gives the macOS and `hidepid` cases);
+`owner_unknown`.
 
 ### git
 
