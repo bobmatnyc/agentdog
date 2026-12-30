@@ -11,6 +11,7 @@
 //! `fixtures_that_ignore_term_are_killed_after_one_shared_limit`,
 //! `ended_fixture_gets_no_signal`, `fixture_that_cannot_be_stopped_ends_the_wait`.
 
+use std::io::Write;
 use std::time::Duration;
 
 use super::Snapshot;
@@ -47,13 +48,21 @@ impl<F: Fixture> Fixtures<F> {
 
 impl<F: Fixture> Drop for Fixtures<F> {
     fn drop(&mut self) {
-        stop(&mut self.children, &mut std::thread::sleep);
+        for pid in stop(&mut self.children, &mut std::thread::sleep) {
+            // Not `eprintln!`: it panics when stderr cannot be written.
+            let _ = writeln!(
+                std::io::stderr(),
+                "watchdog-proof: fixture still running after KILL: pid {pid}"
+            );
+        }
     }
 }
 
 /// Stops every fixture: TERM to all, one shared wait of [`STOP_LIMIT`], then KILL to those
 /// still running and the same wait again, so a fixture that cannot be stopped ends it too.
-pub fn stop<F: Fixture>(children: &mut [F], sleep: &mut dyn FnMut(Duration)) {
+/// Returns the pids still running after that.
+pub fn stop<F: Fixture>(children: &mut [F], sleep: &mut dyn FnMut(Duration)) -> Vec<i32> {
+    let mut left = Vec::new();
     for sig in [Sig::Term, Sig::Kill] {
         for c in children.iter_mut() {
             if c.running() {
@@ -63,12 +72,14 @@ pub fn stop<F: Fixture>(children: &mut [F], sleep: &mut dyn FnMut(Duration)) {
         let mut waited = Duration::ZERO;
         loop {
             // Asks every child each time, so each one that has exited is reaped.
-            let mut left = false;
+            left.clear();
             for c in children.iter_mut() {
-                left |= c.running();
+                if c.running() {
+                    left.push(c.pid());
+                }
             }
-            if !left {
-                return;
+            if left.is_empty() {
+                return left;
             }
             if waited >= STOP_LIMIT {
                 break;
@@ -77,6 +88,7 @@ pub fn stop<F: Fixture>(children: &mut [F], sleep: &mut dyn FnMut(Duration)) {
             waited += STOP_POLL;
         }
     }
+    left
 }
 
 /// `(pid, start)` for every fixture, from `snap`; `Err` when one is not in it.
