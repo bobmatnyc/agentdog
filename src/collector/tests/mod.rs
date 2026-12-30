@@ -6,6 +6,7 @@ mod inference;
 mod metrics;
 mod rates;
 mod sample;
+mod tree;
 
 use std::sync::Arc;
 

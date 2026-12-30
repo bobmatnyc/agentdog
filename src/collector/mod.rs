@@ -10,6 +10,7 @@
 // #97: docs/agent/collector.md is the contract.
 
 mod apps;
+mod folders;
 mod http;
 mod inference;
 #[cfg(target_os = "macos")]
@@ -198,6 +199,9 @@ pub fn run(port: u16, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(), (u8,
         {
             let mut s = lock(&state);
             raw = s.ring.take(raw, extra, host::TICK_BITS);
+            for (at, tokens) in ai.late() {
+                s.ring.add_late(at, tokens);
+            }
             s.ai = view;
         }
         next += period;

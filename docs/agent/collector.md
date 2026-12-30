@@ -69,8 +69,8 @@ The last 60 s as up to 12 points of 5 s, in one compact JSON object. This is a r
 - Numbers have at most two decimals, times up to three. A value above 0 reads at least 0.01. Bytes and tokens in counts are whole.
 - `apps` has the 5 largest programs and one entry `not visible to this user`: the host's CPU less that of every process this user may read. It also holds processes that began or ended within the interval.
 - `model_receipts` has one row per request of the last 2 minutes, at most 256: time, client, input, output, model, cache read, cache write. Its time is that of the log record. A request without a token count is not in the list: this format has no null there. `agentdog_gen_ai_requests_without_usage_total` counts it.
-- `ai_events` has the input and output tokens of each interval and client. Use that is found in a log more than 11 s after its record goes to the interval of the record here, and into the counters of `/metrics`. It is not in `tokens_in` and `tokens_out`, so a log that is found late gives no peak in the present, and the interval it belongs to reads too low there.
-- `tokens_in` and `tokens_out` are `null` until the first search for the logs is over, and for an interval with a request that did not give its use.
+- `ai_events` has the input and output tokens of each interval and client. Use that is found late is added to the interval of its record, here and in `tokens_in` and `tokens_out`, as long as that interval is kept. It gives no peak in the present.
+- `tokens_in` and `tokens_out` are `null` for an interval in which use can have been missed, and for one with a request that did not give its use. `agentdog_metric_state` gives the reason; see [Inference](#inference).
 - `null` in a series, or for `gpu`, is a value that could not be read, never a 0.
 
 When a value that a reader needs cannot be read, the answer is 503 with its name and the reason, here on a host whose memory counters fail:
@@ -105,11 +105,33 @@ What is counted, and how:
 
 ## Inference
 
-Requests come from the logs that [`agentdog models`](models.md) reads, with the same record rules. At the start only the sizes of the existing logs are noted. New lines count from then on, once per request although the logs repeat it, and a record older than the start is a copy and does not count.
+Requests come from the logs that [`agentdog models`](models.md) reads, with the same record rules. At the start only the sizes of the logs changed in the last day are noted. New lines count from then on, once per request although the logs repeat it, and a record older than the start is a copy and does not count.
 
 The newest 8,192 requests are remembered, to tell a copy in a resumed session's new file from a new request. A record that is no newer than the newest forgotten one and is not remembered can be a copy: it is not counted, but shown in `agentdog_collector_log_requests_too_old_total`.
 
-A folder that cannot be listed, or a log that cannot be read, is tried again and counted in `agentdog_collector_log_read_errors_total`. What was read of a file stays known. A file is forgotten only after two complete searches in a row without it, so while a folder fails, no file is.
+A folder that cannot be listed, or a log that cannot be read, is tried again and counted in `agentdog_collector_log_read_errors_total`. What was read of a file stays known. A file is forgotten after two sweeps in a row that listed its folder and did not find it, so while its folder fails, it is not.
+
+How soon a change shows:
+
+| Change | Shows within | In a large tree |
+| --- | --- | --- |
+| New lines in one of the 256 logs that grew last | 5 s | the same |
+| New log in a folder that is new or changed in the last day | 15 s | the same up to 12,000 such folders |
+| New log in another folder | 15 s up to 3,000 folders | 5 s more per 1,000 folders: 60 s for 12,000 |
+| New lines in another log | 60 s up to about 12,000 folder entries | 1 min more per 12,000 entries |
+
+A new log changes its folder's modification time, so one call per folder finds it. New lines in an old log do not, so only a sweep through all folders finds them. The work per tick has a bound, which keeps the cost of a large tree low and makes the sweep longer.
+
+While use can be missed, `tokens_in` and `tokens_out` are `null`, also when this lasts, and the request, token and error families have one of these states. Their values are still given; they are a lower bound.
+
+| State | Reason |
+| --- | --- |
+| `searching` | The first search for the logs is not over. |
+| `behind` | A folder or an old log waits longer than 15 s or 60 s for its look, or new lines wait to be read. In a tree above the sizes in the table this is the normal state. |
+| `unreadable` | A folder or a log cannot be read. |
+| `limit` | More than 250,000 logs changed since the day before the start, or there are more than 60,000 folders. |
+
+The folders come from `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `HOME`. A service that launchd or systemd starts does not see what a shell profile sets, so set the first two in the service's own definition if you use them.
 
 - Input tokens include those read from and written to the cache, for both clients.
 - The Claude log names no provider. It is `aws.bedrock` or `gcp.vertex_ai` where the message id says so, else `anthropic`.
@@ -172,5 +194,6 @@ curl -sS --max-time 5 http://127.0.0.1:18463/metrics | awk '/^(agentdog_system_l
 | `agentdog_collector_log_files_skipped_total` | |
 | `agentdog_collector_log_read_errors_total` | |
 | `agentdog_collector_log_requests_too_old_total` | |
+| `agentdog_collector_log_calls_total` | `call`: `stat` or `list` |
 
-`agentdog_metric_state` has one line per family above, with the labels `metric` and `state`. A family that cannot be read has only that line. A token family has no line for a model whose requests never gave that count.
+`agentdog_metric_state` has one line per family above, with the labels `metric` and `state`. A family that cannot be read has only that line; the one exception is a lower bound, as said under [Inference](#inference). A token family has no line for a model whose requests never gave that count.

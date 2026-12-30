@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::label;
 use super::rates::PERIOD;
-use super::tail::Tail;
+use super::tail::{Limits, Tail};
 use crate::health::Reason;
 use crate::models::live::{self, Client, Event, Usage};
 
@@ -26,9 +26,8 @@ const SERIES: usize = 64;
 const RECEIPTS: usize = 256;
 /// Seconds a request stays in `model_receipts`, and a sum in `ai_events`.
 const KEEP: f64 = 120.0;
-/// A record up to this old counts for the present interval. A Codex sample is held for
-/// one interval, so it is always older than one.
-const FRESH: f64 = 2.0 * PERIOD + 1.0;
+/// Intervals back to the last look at a folder, when it turns out to be unreadable.
+const LOOKED: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Series {
@@ -81,6 +80,10 @@ pub struct View {
     pub states: [(Client, Result<(), Reason>); 2],
     /// Every log that was there at the start is found.
     pub searched: bool,
+    /// Whether all use is known, or why not.
+    pub complete: Result<(), &'static str>,
+    /// Calls for the state of a file or folder, and for the list of a folder.
+    pub calls: [u64; 2],
     /// Bytes written to the logs and not read yet.
     pub behind: u64,
     pub skipped_lines: u64,
@@ -101,6 +104,8 @@ impl Default for View {
             events: VecDeque::new(),
             states: [(Client::Claude, none), (Client::Codex, none)],
             searched: false,
+            complete: Err("searching"),
+            calls: [0; 2],
             behind: 0,
             skipped_lines: 0,
             skipped_files: 0,
@@ -126,8 +131,9 @@ struct Book {
     tick: [[u64; 2]; 2],
     /// A request of this tick did not say how many tokens it used.
     unsure: bool,
-    /// Tokens of older intervals: how many intervals ago, client, input and output.
-    late: BTreeMap<(u32, usize), [u64; 2]>,
+    /// Tokens of older intervals: how many intervals ago, client, input and output;
+    /// `None` when a request of that interval did not give them.
+    late: BTreeMap<(u32, usize), Option<[u64; 2]>>,
 }
 
 /// When a record is from: wall clock in milliseconds, and seconds before this look.
@@ -147,11 +153,7 @@ impl When {
 
     /// Whole intervals since then; 0 for the present one.
     fn back(self) -> u32 {
-        if self.age <= FRESH {
-            0
-        } else {
-            (self.age / PERIOD) as u32
-        }
+        (self.age / PERIOD) as u32
     }
 }
 
@@ -161,6 +163,9 @@ pub struct Inference {
     book: Book,
     states: [(Client, Result<(), Reason>); 2],
     events: VecDeque<(f64, &'static str, [u64; 2])>,
+    /// End and tokens of older intervals that this look found.
+    late: Vec<(f64, Option<[u64; 2]>)>,
+    complete: Result<(), &'static str>,
 }
 
 pub fn client_name(c: Client) -> &'static str {
@@ -172,19 +177,36 @@ pub fn client_name(c: Client) -> &'static str {
 
 impl Inference {
     pub fn new(env: &dyn Fn(&str) -> Option<OsString>, start: SystemTime) -> Inference {
+        Inference::with(env, start, Limits::default())
+    }
+
+    pub fn with(
+        env: &dyn Fn(&str) -> Option<OsString>,
+        start: SystemTime,
+        limits: Limits,
+    ) -> Inference {
+        let since = start.duration_since(UNIX_EPOCH);
+        let since = since.map_or(0, |d| d.as_secs() as i64);
         let none = Err(Reason::Unsupported);
         Inference {
-            tail: Tail::new(live::roots(env)),
+            tail: Tail::new(live::roots(env), since, limits),
             since: crate::time::rfc3339(start),
             book: Book::default(),
             states: [(Client::Claude, none), (Client::Codex, none)],
             events: VecDeque::new(),
+            late: Vec::new(),
+            complete: Err("searching"),
         }
     }
 
+    /// Use of older intervals that the last [`Inference::poll`] found.
+    pub fn late(&mut self) -> Vec<(f64, Option<[u64; 2]>)> {
+        std::mem::take(&mut self.late)
+    }
+
     /// Reads what is new and returns the input and output tokens of this interval, or
-    /// `None` when they are not known: there is no log to read, the first search for the
-    /// logs is not over, or a request did not give its usage.
+    /// `None` when they are not known: there is no log to read, use can be missed as
+    /// [`Tail::complete`] says, or a request did not give its usage.
     pub fn poll(&mut self, at: f64) -> Option<[u64; 2]> {
         let (book, since) = (&mut self.book, self.since.as_str());
         (book.tick, book.unsure) = ([[0; 2]; 2], false);
@@ -215,16 +237,28 @@ impl Inference {
             self.events.pop_front();
         }
         let tick = self.book.tick;
+        self.late.clear();
         for ((back, client), sum) in std::mem::take(&mut self.book.late) {
-            self.event(at - f64::from(back) * PERIOD, CLIENTS[client], sum);
+            let end = at - f64::from(back) * PERIOD;
+            self.late.push((end, sum));
+            if let Some(sum) = sum.filter(|s| *s != [0, 0]) {
+                self.event(end, CLIENTS[client], sum);
+            }
         }
+        let complete = self.tail.complete();
+        if self.complete.is_ok() && complete.is_err() {
+            // The use since the last look at the place that fails is not known either.
+            let ends = (1..LOOKED).map(|n| (at - f64::from(n) * PERIOD, None));
+            self.late.extend(ends);
+        }
+        self.complete = complete;
         for (client, sum) in CLIENTS.into_iter().zip(tick) {
             if sum != [0, 0] {
                 self.event(at, client, sum);
             }
         }
         let any = self.states.iter().any(|(_, s)| s.is_ok());
-        let known = any && searched && !self.book.unsure;
+        let known = any && searched && complete.is_ok() && !self.book.unsure;
         known.then(|| std::array::from_fn(|i| tick[0][i].saturating_add(tick[1][i])))
     }
 
@@ -250,10 +284,12 @@ impl Inference {
             events: self.events.clone(),
             states: self.states,
             searched: self.tail.searched(),
+            complete: self.complete,
+            calls: self.tail.calls(),
             behind: self.tail.behind(),
             skipped_lines: self.tail.skipped_lines.saturating_add(self.book.bad_lines),
             skipped_files: self.tail.skipped_files,
-            read_errors: self.tail.read_errors,
+            read_errors: self.tail.read_errors(),
             too_old: self.book.too_old,
         }
     }
@@ -393,16 +429,23 @@ impl Book {
     /// Adds known tokens to the interval they belong to.
     fn show(&mut self, client: Client, u: &Usage, when: When) {
         let (back, client) = (when.back(), index(client));
+        if when.age > KEEP {
+            return;
+        }
         if !u.known {
-            self.unsure |= back == 0;
+            if back == 0 {
+                self.unsure = true;
+            } else {
+                self.late.insert((back, client), None);
+            }
             return;
         }
         let slots = if back == 0 {
             &mut self.tick[client]
-        } else if when.age <= KEEP && [u.input, u.output] != [0, 0] {
-            self.late.entry((back, client)).or_default()
         } else {
-            return;
+            let late = self.late.entry((back, client)).or_insert(Some([0; 2]));
+            let Some(slots) = late else { return };
+            slots
         };
         for (slot, n) in slots.iter_mut().zip([u.input, u.output]) {
             *slot = slot.saturating_add(n);

@@ -60,6 +60,13 @@ impl Page {
         state.is_ok()
     }
 
+    /// Gives the family just started this state instead: its values are a lower bound.
+    fn at_least(&mut self, state: State) {
+        if let (Some(last), Err(_)) = (self.states.last_mut(), state) {
+            last.1 = state;
+        }
+    }
+
     fn line(&mut self, name: &str, labels: &[(&str, &str)], v: impl std::fmt::Display) {
         self.out.push_str(name);
         for (i, (k, value)) in labels.iter().enumerate() {
@@ -301,6 +308,7 @@ fn inference(p: &mut Page, ai: &View) {
     ];
     for (name, help, get) in families {
         if p.family(name, "counter", help, state) {
+            p.at_least(ai.complete);
             for (s, c) in &ai.counts {
                 // No request of this model gave this count: it is not known, not 0.
                 let Some(n) = get(c) else { continue };
@@ -319,6 +327,7 @@ fn inference(p: &mut Page, ai: &View) {
     let state = state.map_err(Reason::as_str);
     let help = "API errors that the Claude log marks; the Codex log marks none.";
     if p.family(name, "counter", help, state) {
+        p.at_least(ai.complete);
         for (kind, n) in &ai.errors {
             let labels = [
                 ("agentdog_client", client_name(Client::Claude)),
@@ -388,6 +397,13 @@ fn own(p: &mut Page, ring: &Ring, ai: &View) {
     ] {
         if p.family(name, "counter", help, Ok(())) {
             p.line(name, &[], v);
+        }
+    }
+    let name = "agentdog_collector_log_calls_total";
+    let help = "Calls that look for new and longer logs: states and folder lists.";
+    if p.family(name, "counter", help, Ok(())) {
+        for (call, n) in ["stat", "list"].into_iter().zip(ai.calls) {
+            p.line(name, &[("call", call)], n);
         }
     }
 }

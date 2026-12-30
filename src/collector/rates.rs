@@ -173,6 +173,17 @@ impl Ring {
         old
     }
 
+    /// Adds tokens that were found late to the point that ends at `at`, if it is still
+    /// kept. `None`, or a point whose use is not known, stays unknown.
+    pub fn add_late(&mut self, at: f64, tokens: Option<[u64; 2]>) {
+        let near = |p: &&mut Point| (p.at - at).abs() < PERIOD / 2.0;
+        if let Some(p) = self.points.iter_mut().find(near) {
+            for (i, slot) in p.tokens.iter_mut().enumerate() {
+                *slot = slot.zip(tokens).map(|(v, n)| v + n[i] as f64 / PERIOD);
+            }
+        }
+    }
+
     /// Adds each core's share of the elapsed time, so the size of a tick is not needed.
     fn add_cpu(&mut self, cores: &[Ticks], elapsed: f64) {
         if self.cpu_seconds.len() < cores.len() {

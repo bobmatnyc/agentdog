@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use super::super::inference::{Counts, Inference, View};
 use super::super::metrics;
 use super::super::sample::render;
-use super::super::tail::LINE;
+use super::super::tail::{LINE, Limits};
 use super::ring;
 use crate::health::Reason;
 
@@ -17,19 +17,23 @@ use crate::health::Reason;
 const MARK: &str = "PRIVATE_FIXTURE_97";
 
 /// The time of a record written that many seconds ago. The collector starts 10 hours ago.
-fn ago(seconds: u64) -> String {
+pub fn ago(seconds: u64) -> String {
     crate::time::rfc3339(SystemTime::now() - Duration::from_secs(seconds))
 }
 
-struct Home {
-    dir: PathBuf,
-    at: f64,
-    ai: Inference,
+pub struct Home {
+    pub dir: PathBuf,
+    pub at: f64,
+    pub ai: Inference,
 }
 
 impl Home {
     /// `before` runs before the collector starts.
-    fn new(tag: &str, before: impl FnOnce(&Path)) -> Home {
+    pub fn new(tag: &str, before: impl FnOnce(&Path)) -> Home {
+        Home::with(tag, Limits::default(), before)
+    }
+
+    pub fn with(tag: &str, limits: Limits, before: impl FnOnce(&Path)) -> Home {
         let dir =
             std::env::temp_dir().join(format!("agentdog-collect-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -43,13 +47,13 @@ impl Home {
         let mut h = Home {
             dir,
             at: 100.0,
-            ai: Inference::new(&env, start),
+            ai: Inference::with(&env, start, limits),
         };
         h.poll();
         h
     }
 
-    fn claude(&self) -> PathBuf {
+    pub fn claude(&self) -> PathBuf {
         self.dir.join(".claude/projects/p/s.jsonl")
     }
 
@@ -57,17 +61,17 @@ impl Home {
         self.dir.join(".codex/sessions/2026/12/30/r.jsonl")
     }
 
-    fn poll(&mut self) -> Option<[u64; 2]> {
+    pub fn poll(&mut self) -> Option<[u64; 2]> {
         self.at += 5.0;
         self.ai.poll(self.at)
     }
 
-    fn view(&self) -> View {
+    pub fn view(&self) -> View {
         self.ai.view()
     }
 
     /// Input and output tokens and requests over all series.
-    fn sum(&self) -> [u64; 3] {
+    pub fn sum(&self) -> [u64; 3] {
         let v = self.view();
         let sum = |f: fn(&Counts) -> u64| v.counts.values().map(f).sum::<u64>();
         [sum(|c| c.requests), sum(|c| c.input), sum(|c| c.output)]
@@ -80,7 +84,13 @@ impl Drop for Home {
     }
 }
 
-fn append(path: &Path, text: &str) {
+/// Sets the modification time of a file or folder to that many seconds ago.
+pub fn set_age(path: &Path, seconds: u64) {
+    let time = SystemTime::now() - Duration::from_secs(seconds);
+    File::open(path).unwrap().set_modified(time).unwrap();
+}
+
+pub fn append(path: &Path, text: &str) {
     let mut f = File::options()
         .create(true)
         .append(true)
@@ -89,11 +99,11 @@ fn append(path: &Path, text: &str) {
     f.write_all(text.as_bytes()).unwrap();
 }
 
-fn claude(id: &str, output: u64) -> String {
+pub fn claude(id: &str, output: u64) -> String {
     claude_at(&ago(0), id, output)
 }
 
-fn claude_at(time: &str, id: &str, output: u64) -> String {
+pub fn claude_at(time: &str, id: &str, output: u64) -> String {
     format!(
         r#"{{"type":"assistant","timestamp":"{time}","uuid":"{MARK}","cwd":"/{MARK}","sessionId":"{MARK}","requestId":"{MARK}{id}","message":{{"id":"{id}","model":"fixture-model","content":[{{"type":"text","text":"{MARK}"}}],"usage":{{"input_tokens":10,"cache_read_input_tokens":80,"cache_creation_input_tokens":5,"output_tokens":{output}}}}}}}"#
     ) + "\n"
@@ -314,12 +324,12 @@ fn memory_of_requests_and_series_is_bounded() {
 }
 
 /// The page of `/metrics` for what is counted so far.
-fn page(h: &Home) -> String {
+pub fn page(h: &Home) -> String {
     metrics::render(&ring(3, 2), &h.view(), 1.0, 1016.0)
 }
 
 /// Puts a plain file in place of `folder`, which cannot be listed then, also by root.
-fn block(folder: &Path) -> PathBuf {
+pub fn block(folder: &Path) -> PathBuf {
     let aside = folder.with_extension("aside");
     fs::rename(folder, &aside).unwrap();
     File::create(folder).unwrap();
@@ -432,10 +442,17 @@ fn a_copied_codex_sample_is_not_counted_again() {
 
 #[test]
 fn tokens_are_unknown_during_the_first_search() {
-    let mut h = Home::new("search", |dir| {
+    let limits = Limits {
+        entries: 5000,
+        ..Limits::default()
+    };
+    let mut h = Home::with("search", limits, |dir| {
+        let folder = dir.join(".claude/projects/p");
         for n in 0..6000 {
-            File::create(dir.join(format!(".claude/projects/p/old{n}.jsonl"))).unwrap();
+            File::create(folder.join(format!("old{n}.jsonl"))).unwrap();
         }
+        // A folder that changed just now would be listed once more.
+        set_age(&folder, 60);
     });
     assert!(!h.view().searched);
     // The search ends in this interval, so it is not known as a whole.
