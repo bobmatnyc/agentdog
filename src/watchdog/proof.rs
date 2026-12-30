@@ -281,7 +281,7 @@ fn exit_signal(child: &mut Child) -> Option<i32> {
 
 /// Runs the proof in `root` (a scratch directory, canonicalized first); prints one JSON
 /// line per action and case and returns whether each was as expected. Every return,
-/// early `Err` included, drops the [`Fixtures`] guard, which kills and waits for every
+/// early `Err` included, drops the [`Fixtures`] guard, which stops and reaps every
 /// fixture started so far.
 pub fn run(root: PathBuf) -> Result<bool, String> {
     let root = root

@@ -9,7 +9,7 @@ mod records;
 mod status;
 mod worker;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
@@ -1105,30 +1105,114 @@ fn service_is_off_without_limits_or_in_mode_off() {
     assert!(!t.path().join(super::service::DIR).exists());
 }
 
-/// A fixture that records `kill_and_wait`; it never was a process.
-struct FakeFixture(i32, Rc<RefCell<Vec<i32>>>);
+/// What the fixtures were sent, each with the time slept until then.
+#[derive(Default)]
+struct StopLog {
+    slept: Cell<Duration>,
+    sent: RefCell<Vec<(i32, Sig, Duration)>>,
+}
 
-impl super::fixtures::Fixture for FakeFixture {
-    fn pid(&self) -> i32 {
-        self.0
-    }
+/// A fixture that records its signals; it never was a process.
+struct FakeFixture {
+    pid: i32,
+    running: bool,
+    /// The signals that end it.
+    ends_on: &'static [Sig],
+    log: Rc<StopLog>,
+}
 
-    #[cfg(feature = "watchdog-proof")]
-    fn reap(&mut self) {}
-
-    fn kill_and_wait(&mut self) {
-        self.1.borrow_mut().push(self.0);
+impl FakeFixture {
+    fn new(pid: i32, ends_on: &'static [Sig], log: &Rc<StopLog>) -> Self {
+        Self {
+            pid,
+            running: true,
+            ends_on,
+            log: log.clone(),
+        }
     }
 }
 
+impl super::fixtures::Fixture for FakeFixture {
+    fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    fn running(&mut self) -> bool {
+        self.running
+    }
+
+    fn send(&mut self, sig: Sig) {
+        let at = self.log.slept.get();
+        self.log.sent.borrow_mut().push((self.pid, sig, at));
+        self.running &= !self.ends_on.contains(&sig);
+    }
+}
+
+/// Runs `stop` with a sleep that only counts; returns the pids still running.
+fn stop_fixtures(children: &mut [FakeFixture], log: &StopLog) -> Vec<i32> {
+    super::fixtures::stop(children, &mut |d| log.slept.set(log.slept.get() + d))
+}
+
 #[test]
-fn early_return_kills_and_waits_every_fixture() {
-    let log = Rc::new(RefCell::new(Vec::new()));
+fn fixture_that_ends_on_term_gets_no_kill() {
+    let log = Rc::new(StopLog::default());
+    let mut fx = [FakeFixture::new(7001, &[Sig::Term, Sig::Kill], &log)];
+    assert!(stop_fixtures(&mut fx, &log).is_empty());
+    assert_eq!(*log.sent.borrow(), [(7001, Sig::Term, Duration::ZERO)]);
+    assert_eq!(log.slept.get(), Duration::ZERO);
+}
+
+#[test]
+fn fixtures_that_ignore_term_are_killed_after_one_shared_limit() {
+    let log = Rc::new(StopLog::default());
+    let mut fx = [
+        FakeFixture::new(7001, &[Sig::Kill], &log),
+        FakeFixture::new(7002, &[Sig::Term, Sig::Kill], &log),
+        FakeFixture::new(7003, &[Sig::Kill], &log),
+    ];
+    assert!(stop_fixtures(&mut fx, &log).is_empty());
+    let limit = Duration::from_secs(2);
+    assert_eq!(
+        *log.sent.borrow(),
+        [
+            (7001, Sig::Term, Duration::ZERO),
+            (7002, Sig::Term, Duration::ZERO),
+            (7003, Sig::Term, Duration::ZERO),
+            (7001, Sig::Kill, limit),
+            (7003, Sig::Kill, limit),
+        ]
+    );
+    assert_eq!(log.slept.get(), limit);
+}
+
+#[test]
+fn ended_fixture_gets_no_signal() {
+    let log = Rc::new(StopLog::default());
+    let mut fx = [FakeFixture::new(7001, &[], &log)];
+    fx[0].running = false;
+    assert!(stop_fixtures(&mut fx, &log).is_empty());
+    assert!(log.sent.borrow().is_empty());
+    assert_eq!(log.slept.get(), Duration::ZERO);
+}
+
+/// A failed signal and a process that does not end look the same to `stop`.
+#[test]
+fn fixture_that_cannot_be_stopped_ends_the_wait() {
+    let log = Rc::new(StopLog::default());
+    let mut fx = [FakeFixture::new(7001, &[], &log)];
+    assert_eq!(stop_fixtures(&mut fx, &log), [7001]);
+    assert_eq!(log.sent.borrow().len(), 2);
+    assert_eq!(log.slept.get(), super::fixtures::STOP_LIMIT * 2);
+}
+
+#[test]
+fn early_return_stops_every_fixture() {
+    let log = Rc::new(StopLog::default());
     let attempt = || -> Result<Vec<(i32, u64)>, String> {
         let fx = super::fixtures::Fixtures {
             children: vec![
-                FakeFixture(7001, log.clone()),
-                FakeFixture(7002, log.clone()),
+                FakeFixture::new(7001, &[Sig::Term], &log),
+                FakeFixture::new(7002, &[Sig::Term], &log),
             ],
         };
         // Neither fixture is in the snapshot: the early `Err` drops the guard.
@@ -1136,7 +1220,13 @@ fn early_return_kills_and_waits_every_fixture() {
     };
     let err = attempt().unwrap_err();
     assert!(err.contains("7001"), "{err}");
-    assert_eq!(*log.borrow(), vec![7001, 7002]);
+    assert_eq!(
+        *log.sent.borrow(),
+        [
+            (7001, Sig::Term, Duration::ZERO),
+            (7002, Sig::Term, Duration::ZERO),
+        ]
+    );
 }
 
 // --- parsers ------------------------------------------------------------------------
